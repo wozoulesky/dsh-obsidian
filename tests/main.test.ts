@@ -142,9 +142,21 @@ vi.mock("../src/transport/muxStream", () => {
       this.serviceDownValue = false;
       this.rebindCalls.push(url);
     }
-    open(_ep: string, _args: unknown, signal?: AbortSignal): AsyncIterable<unknown> {
+    open(ep: string, args: unknown, signal?: AbortSignal): AsyncIterable<unknown> {
       return {
         async *[Symbol.asyncIterator]() {
+          if (ep === "session/follow") {
+            const req = (args as { request?: { address?: { sessionId?: string } } })?.request;
+            const sessionId = req?.address?.sessionId ?? "s1";
+            yield {
+              type: "snapshot",
+              header: { version: 1, id: sessionId, createdAt: 1 },
+              cursor: 0,
+              records: [],
+              hasMore: false,
+              projections: { asOfSeq: 1, values: { title: `会话 ${sessionId}` } },
+            };
+          }
           await new Promise<void>((resolve) => {
             if (signal?.aborted) {
               resolve();
@@ -275,7 +287,8 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     mux.onState?.("connected");
     expect(events).toBe(2);
 
-    // 情况 1：当前地址恢复可达 -> 不扫描，直接 mux.start + refresh，返回 true
+    // 情况 1：断开后当前地址恢复可达 -> 不扫描，直接 mux.start + refresh，返回 true
+    mux.onState?.("reconnecting");
     const startBefore = mux.started;
     await expect(plugin.runtime.retryConnection()).resolves.toBe(true);
     expect(mux.started).toBe(startBefore + 1);
@@ -404,6 +417,73 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       request: { toolName: "write_file" },
     });
     expect(state.notices.at(-1)).toContain("write_file");
+
+    plugin.onunload();
+  });
+
+  it("openSession 完成后立即将 currentId 写入受保护集合，>32 条后台 baseline 投影不会驱逐当前会话", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
+
+    await plugin.onload();
+    await flush();
+
+    await plugin.runtime.manager.openSession("opened-s1");
+    expect(plugin.runtime.store.getView("opened-s1")?.title).toBe("会话 opened-s1");
+
+    // 紧接着到达包含 >32 个后台会话的 baseline 投影：currentId 必须受保护而不被 LRU 驱逐
+    const projections: Record<string, { asOfSeq: number; values: Record<string, unknown> }> = {};
+    for (let i = 0; i < 40; i++) {
+      projections[`bg-base-${i}`] = { asOfSeq: 1, values: { title: `后台 ${i}` } };
+    }
+    plugin.runtime.store.applyControlFrame({
+      type: "baseline",
+      value: { projections },
+    });
+
+    expect(plugin.runtime.store.getView("opened-s1")?.title).toBe("会话 opened-s1");
+    plugin.onunload();
+  });
+
+  it("retryConnection 扫描期间若连接已恢复或后台已切换地址，不重复调用 applyBaseUrl", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(false);
+
+    let resolveScan1!: (url: string | null) => void;
+    const findSpy = vi
+      .spyOn(plugin, "findWorkingDshUrl")
+      .mockImplementationOnce(() => new Promise<string | null>((r) => (resolveScan1 = r)));
+
+    await plugin.onload();
+    // 让 bootstrapConnection 停在第一次 findWorkingDshUrl 之前：用新一次 retryConnection 测并发换址
+    resolveScan1(null);
+    await flush();
+
+    // 场景 A：retryConnection 扫描中，后台已完成热切到 53111
+    let resolveRetryScanA!: (url: string | null) => void;
+    findSpy.mockImplementationOnce(() => new Promise<string | null>((r) => (resolveRetryScanA = r)));
+    const applySpy = vi.spyOn(plugin, "applyBaseUrl");
+
+    const retryA = plugin.runtime.retryConnection();
+    await flush();
+    await plugin.applyBaseUrl("http://127.0.0.1:53111", plugin.runtime.i18n, { notify: false });
+    applySpy.mockClear();
+
+    resolveRetryScanA("http://127.0.0.1:54444");
+    await expect(retryA).resolves.toBe(true);
+    expect(applySpy).not.toHaveBeenCalled();
+    expect(plugin.settings.values.dshUrl).toBe("http://127.0.0.1:53111");
+
+    // 场景 B：retryConnection 扫描中，mux 已在当前地址连上
+    let resolveRetryScanB!: (url: string | null) => void;
+    findSpy.mockImplementationOnce(() => new Promise<string | null>((r) => (resolveRetryScanB = r)));
+    const retryB = plugin.runtime.retryConnection();
+    await flush();
+    state.muxInstances[0].onState?.("connected");
+
+    resolveRetryScanB("http://127.0.0.1:54444");
+    await expect(retryB).resolves.toBe(true);
+    expect(applySpy).not.toHaveBeenCalled();
 
     plugin.onunload();
   });

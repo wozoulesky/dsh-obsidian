@@ -344,14 +344,20 @@ export default class DshPlugin extends Plugin {
         const runtime = this.runtime;
         resetRefindCooldown(this.refindState);
         const currentUrl = runtime.client.baseUrlForTest;
+        const staleOrConnected = () =>
+          runtime.muxState === "connected" || !sameUrl(runtime.client.baseUrlForTest, currentUrl);
         if (await this.probeDshUrl(currentUrl)) {
           if (this.disposed) return false;
+          if (staleOrConnected()) return true;
           runtime.mux.start();
           runtime.manager.refresh().catch((err) => console.error("[dsh-bridge] 重连刷新会话列表失败:", err));
           return true;
         }
+        if (this.disposed) return false;
+        if (staleOrConnected()) return true;
         const found = await this.findWorkingDshUrl(currentUrl, true);
         if (this.disposed) return false;
+        if (staleOrConnected()) return true;
         if (found !== null) {
           await this.applyBaseUrl(found, runtime.i18n, { notify: true, previous: currentUrl });
           return true;

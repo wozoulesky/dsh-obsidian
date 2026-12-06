@@ -297,8 +297,8 @@ export class SessionManager {
           "DSH follow stream first frame is not a snapshot"
         );
       }
-      this.deps.store.applyFollowSnapshot(sessionId, frame);
       this.currentId = sessionId;
+      this.deps.store.applyFollowSnapshot(sessionId, frame);
       this.consumeFollow(sessionId, controller, iterator);
     } catch (err) {
       controller.abort();
