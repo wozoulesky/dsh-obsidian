@@ -161,3 +161,53 @@ export class ApprovalCenter {
     return this.clientId;
   }
 }
+
+export interface BackgroundNoticeState {
+  approvalIds: Set<string>;
+  questionIds: Set<string>;
+}
+
+export interface BackgroundNoticeDescriptor {
+  key: "approval.bgNotice" | "question.bgNotice";
+  params?: { toolName: string };
+}
+
+export function createBackgroundNoticeState(): BackgroundNoticeState {
+  return { approvalIds: new Set<string>(), questionIds: new Set<string>() };
+}
+
+function pruneResolvedIds(tracked: Set<string>, active: ReadonlyArray<{ eventId: string }>): void {
+  if (tracked.size === 0) return;
+  const activeIds = new Set(active.map((item) => item.eventId));
+  for (const id of tracked) {
+    if (!activeIds.has(id)) tracked.delete(id);
+  }
+}
+
+/**
+ * 同步后台审批/提问去重状态并返回面板不可见时应弹出的 Notice 描述。
+ * 先按当前仍待决的 eventId 修剪已解决项防泄漏；仅在面板不可见时按 eventId 首次提醒一次。
+ */
+export function collectBackgroundNotices(
+  state: BackgroundNoticeState,
+  pendingApprovals: readonly PendingApproval[],
+  pendingQuestions: readonly PendingQuestion[],
+  panelVisible: boolean
+): BackgroundNoticeDescriptor[] {
+  pruneResolvedIds(state.approvalIds, pendingApprovals);
+  pruneResolvedIds(state.questionIds, pendingQuestions);
+  if (panelVisible) return [];
+
+  const notices: BackgroundNoticeDescriptor[] = [];
+  for (const p of pendingApprovals) {
+    if (state.approvalIds.has(p.eventId)) continue;
+    state.approvalIds.add(p.eventId);
+    notices.push({ key: "approval.bgNotice", params: { toolName: p.toolName } });
+  }
+  for (const q of pendingQuestions) {
+    if (state.questionIds.has(q.eventId)) continue;
+    state.questionIds.add(q.eventId);
+    notices.push({ key: "question.bgNotice" });
+  }
+  return notices;
+}

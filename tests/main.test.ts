@@ -1,0 +1,410 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const state = vi.hoisted(() => ({
+  notices: [] as string[],
+  viewsRegistered: [] as string[],
+  commandsAdded: [] as string[],
+  ribbonIconsAdded: 0,
+  settingTabsAdded: 0,
+  domListeners: [] as Array<{ target: unknown; type: string; handler: () => void }>,
+  leaves: [] as Array<{ view: unknown }>,
+  savedData: [] as unknown[],
+  initialSettings: {
+    dshUrl: "http://127.0.0.1:3080",
+    inlineEditSessionId: "inline-s1",
+  } as Record<string, unknown>,
+  muxInstances: [] as Array<{
+    baseUrl: string;
+    stopped: boolean;
+    started: number;
+    serviceDownValue: boolean;
+    onState?: (s: "connected" | "reconnecting") => void;
+    onRefused?: () => void;
+    rebindCalls: string[];
+  }>,
+}));
+
+vi.mock("obsidian", () => {
+  class Plugin {
+    app = {
+      vault: {
+        adapter: {
+          read: vi.fn(async () => {
+            throw new Error("missing");
+          }),
+          write: vi.fn(async () => {}),
+          getBasePath: () => "/vault",
+        },
+      },
+      workspace: {
+        getLeavesOfType: vi.fn(() => state.leaves),
+        getRightLeaf: vi.fn(() => null),
+        revealLeaf: vi.fn(async () => {}),
+      },
+    };
+    manifest = { id: "dsh-obsidian", dir: ".obsidian/plugins/dsh-obsidian" };
+    async loadData() {
+      return { ...state.initialSettings };
+    }
+    async saveData(data: unknown) {
+      state.savedData.push(JSON.parse(JSON.stringify(data)));
+    }
+    addStatusBarItem() {
+      return { setText: vi.fn() };
+    }
+    registerView(type: string) {
+      state.viewsRegistered.push(type);
+    }
+    addRibbonIcon() {
+      state.ribbonIconsAdded += 1;
+    }
+    addCommand(cmd: { id: string }) {
+      state.commandsAdded.push(cmd.id);
+    }
+    addSettingTab() {
+      state.settingTabsAdded += 1;
+    }
+    registerDomEvent(target: unknown, type: string, handler: () => void) {
+      state.domListeners.push({ target, type, handler });
+    }
+  }
+  class ItemView {}
+  class PluginSettingTab {}
+  class Modal {}
+  class FuzzySuggestModal {}
+  class Setting {}
+  class TFile {}
+  class TFolder {}
+  class Notice {
+    constructor(msg?: string) {
+      if (typeof msg === "string") state.notices.push(msg);
+    }
+  }
+  const MarkdownRenderer = { render: vi.fn(async () => {}) };
+  return {
+    Plugin,
+    ItemView,
+    PluginSettingTab,
+    Modal,
+    FuzzySuggestModal,
+    Setting,
+    Notice,
+    TFile,
+    TFolder,
+    MarkdownRenderer,
+    getLanguage: () => "zh",
+    requireApiVersion: () => true,
+  };
+});
+
+vi.mock("../src/transport/muxStream", () => {
+  class RemoteStreamError extends Error {
+    constructor(readonly code: string, message: string) {
+      super(message);
+      this.name = "RemoteStreamError";
+    }
+  }
+  class RemoteStreamCarrierError extends Error {
+    constructor(message: string) {
+      super(message);
+      this.name = "RemoteStreamCarrierError";
+    }
+  }
+  class RemoteMuxTransport {
+    stopped = false;
+    started = 0;
+    serviceDownValue = false;
+    rebindCalls: string[] = [];
+    onState?: (s: "connected" | "reconnecting") => void;
+    onRefused?: () => void;
+
+    constructor(
+      public baseUrl: string,
+      opts: { onState?: (s: "connected" | "reconnecting") => void; onRefused?: () => void } = {}
+    ) {
+      this.onState = opts.onState;
+      this.onRefused = opts.onRefused;
+      state.muxInstances.push(this);
+    }
+    get serviceDown(): boolean {
+      return this.serviceDownValue;
+    }
+    start(): void {
+      this.stopped = false;
+      this.started += 1;
+      this.onState?.("reconnecting");
+    }
+    stop(): void {
+      this.stopped = true;
+    }
+    rebindBaseUrl(url: string): void {
+      this.baseUrl = url;
+      this.serviceDownValue = false;
+      this.rebindCalls.push(url);
+    }
+    open(_ep: string, _args: unknown, signal?: AbortSignal): AsyncIterable<unknown> {
+      return {
+        async *[Symbol.asyncIterator]() {
+          await new Promise<void>((resolve) => {
+            if (signal?.aborted) {
+              resolve();
+              return;
+            }
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        },
+      };
+    }
+  }
+  return { RemoteMuxTransport, RemoteStreamError, RemoteStreamCarrierError };
+});
+
+import DshPlugin from "../src/main";
+import { REFIND_FAILURES, REFIND_MAX_MISSES } from "../src/core/refind";
+import { SessionManager } from "../src/core/sessionManager";
+
+const flush = () => new Promise((r) => setTimeout(r, 0));
+
+describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与后台提醒", () => {
+  let refreshSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    state.notices.length = 0;
+    state.viewsRegistered.length = 0;
+    state.commandsAdded.length = 0;
+    state.ribbonIconsAdded = 0;
+    state.settingTabsAdded = 0;
+    state.domListeners.length = 0;
+    state.leaves = [];
+    state.savedData.length = 0;
+    state.muxInstances.length = 0;
+    state.initialSettings = { dshUrl: "http://127.0.0.1:3080", inlineEditSessionId: "inline-s1" };
+    refreshSpy = vi.spyOn(SessionManager.prototype, "refresh").mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("onload 非阻塞：探测挂起时仍立即注册视图/命令/设置页并在后台热切到新端口", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    let resolveProbe!: (ok: boolean) => void;
+    vi.spyOn(plugin, "probeDshUrl").mockImplementation(
+      () => new Promise<boolean>((resolve) => (resolveProbe = resolve))
+    );
+    const findSpy = vi.spyOn(plugin, "findWorkingDshUrl").mockResolvedValue("http://127.0.0.1:53123");
+
+    await plugin.onload();
+
+    // onload 必须立刻完成注册，绝不等待网络探测
+    expect(state.viewsRegistered).toEqual(["dsh-chat"]);
+    expect(state.commandsAdded).toEqual(["open-panel", "new-session", "inline-edit"]);
+    expect(state.ribbonIconsAdded).toBe(1);
+    expect(state.settingTabsAdded).toBe(1);
+    expect(plugin.runtime).toBeDefined();
+    expect(typeof plugin.runtime.onConnectionChange).toBe("function");
+    expect(typeof plugin.runtime.retryConnection).toBe("function");
+
+    // 挂钩 resetCapabilities 观测
+    const resetCapSpy = vi.spyOn(plugin.runtime.manager, "resetCapabilities");
+    const connChanges: number[] = [];
+    const unsub = plugin.runtime.onConnectionChange(() => connChanges.push(connChanges.length + 1));
+
+    resolveProbe(false);
+    await flush();
+    await flush();
+
+    expect(findSpy).toHaveBeenCalledWith("http://127.0.0.1:3080", true);
+    expect(plugin.settings.values.dshUrl).toBe("http://127.0.0.1:53123");
+    expect(state.muxInstances[0].rebindCalls).toEqual(["http://127.0.0.1:53123"]);
+    expect(resetCapSpy).toHaveBeenCalledTimes(1);
+    expect(connChanges.length).toBeGreaterThanOrEqual(1);
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(state.notices.at(-1)).toContain("53123");
+
+    unsub();
+    plugin.onunload();
+  });
+
+  it("onunload 后设置 disposed 守卫且彻底清理全部监听器", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    let resolveProbe!: (ok: boolean) => void;
+    vi.spyOn(plugin, "probeDshUrl").mockImplementation(
+      () => new Promise<boolean>((resolve) => (resolveProbe = resolve))
+    );
+    const applySpy = vi.spyOn(plugin, "applyBaseUrl");
+    const connListener = vi.fn();
+
+    await plugin.onload();
+    plugin.runtime.onConnectionChange(connListener);
+
+    // 卸载后再完成异步探测：不得触发热切换
+    plugin.onunload();
+    resolveProbe(false);
+    await flush();
+    expect(applySpy).not.toHaveBeenCalled();
+
+    // 卸载后 approvals / store 变更与 onConnectionChange 不得再触达监听器
+    plugin.runtime.approvals.ingest({
+      type: "waterfall",
+      eventId: "e-after-unload",
+      event: "approval/request",
+      agentId: "s1",
+      request: { toolName: "bash" },
+    });
+    expect(state.notices).toHaveLength(0);
+    state.muxInstances[0].onState?.("connected");
+    expect(connListener).not.toHaveBeenCalled();
+  });
+
+  it("onState 与 onRefused 均通知 onConnectionChange；retryConnection 优先探当前地址并回退发现", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    const probeSpy = vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
+    const findSpy = vi.spyOn(plugin, "findWorkingDshUrl").mockResolvedValue("http://127.0.0.1:54444");
+
+    await plugin.onload();
+    await flush();
+    const mux = state.muxInstances[0];
+
+    let events = 0;
+    plugin.runtime.onConnectionChange(() => (events += 1));
+
+    mux.serviceDownValue = true;
+    mux.onRefused?.();
+    expect(events).toBe(1);
+    mux.onState?.("connected");
+    expect(events).toBe(2);
+
+    // 情况 1：当前地址恢复可达 -> 不扫描，直接 mux.start + refresh，返回 true
+    const startBefore = mux.started;
+    await expect(plugin.runtime.retryConnection()).resolves.toBe(true);
+    expect(mux.started).toBe(startBefore + 1);
+    expect(findSpy).not.toHaveBeenCalled();
+
+    // 情况 2：当前地址不可达且探测到新端口 -> applyBaseUrl 热切，返回 true
+    probeSpy.mockResolvedValue(false);
+    await expect(plugin.runtime.retryConnection()).resolves.toBe(true);
+    expect(plugin.settings.values.dshUrl).toBe("http://127.0.0.1:54444");
+
+    // 情况 3：全不可达 -> 返回 false
+    findSpy.mockResolvedValue(null);
+    await expect(plugin.runtime.retryConnection()).resolves.toBe(false);
+
+    plugin.onunload();
+  });
+
+  it("window focus 解除退避冷却并在 5s 节流窗内防重，仅在未连接时触发自愈", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(false);
+    const findSpy = vi.spyOn(plugin, "findWorkingDshUrl").mockResolvedValue(null);
+
+    await plugin.onload();
+    await flush();
+    findSpy.mockClear();
+
+    const mux = state.muxInstances[0];
+    // 模拟已进入冷却（givenUp=true）
+    for (let i = 0; i < REFIND_FAILURES + REFIND_MAX_MISSES * 3; i++) {
+      mux.onRefused?.();
+    }
+    await flush();
+    findSpy.mockClear();
+
+    const focusListener = state.domListeners.find((d) => d.type === "focus");
+    expect(focusListener).toBeDefined();
+
+    // 若已连接，focus 不应触发发现
+    mux.onState?.("connected");
+    focusListener?.handler();
+    await flush();
+    expect(findSpy).not.toHaveBeenCalled();
+
+    // 断开后首次 focus 立即解除冷却并扫描
+    let nowMs = 10_000;
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    mux.onState?.("reconnecting");
+    focusListener?.handler();
+    await flush();
+    expect(findSpy).toHaveBeenCalledTimes(1);
+
+    // 5s 节流窗内再次 focus 不重复扫描
+    nowMs = 12_000;
+    focusListener?.handler();
+    await flush();
+    expect(findSpy).toHaveBeenCalledTimes(1);
+
+    // 超过 5s 后再次 focus 放行
+    nowMs = 15_500;
+    focusListener?.handler();
+    await flush();
+    expect(findSpy).toHaveBeenCalledTimes(2);
+
+    plugin.onunload();
+  });
+
+  it("面板不可见时对每条新审批/提问只发一次全局 Notice，面板可见时不重复发且保护当前/内联会话不被 LRU 淘汰", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
+
+    await plugin.onload();
+    await flush();
+
+    // 1. 内联编辑会话受保护（不被 LRU 淘汰）
+    const store = plugin.runtime.store;
+    store.applyProjection("inline-s1", "title", "内联", 1);
+    for (let i = 0; i < 40; i++) {
+      store.applyProjection(`bg-${i}`, "title", `会话 ${i}`, 1);
+    }
+    expect(store.getView("inline-s1")?.title).toBe("内联");
+
+    // 2. 无可见 DshChatView：审批与提问各发一次 Notice，同一 eventId 不重复
+    state.leaves = [];
+    plugin.runtime.approvals.ingest({
+      type: "waterfall",
+      eventId: "a1",
+      event: "approval/request",
+      agentId: "s1",
+      request: { toolName: "bash" },
+    });
+    plugin.runtime.approvals.ingest({
+      type: "waterfall",
+      eventId: "a1",
+      event: "approval/request",
+      agentId: "s1",
+      request: { toolName: "bash" },
+    });
+    plugin.runtime.approvals.ingest({
+      type: "waterfall",
+      eventId: "q1",
+      event: "user-questions/request",
+      agentId: "s1",
+      request: { questions: [] },
+    });
+    expect(state.notices).toHaveLength(2);
+    expect(state.notices[0]).toContain("bash");
+
+    // 3. 有可见 DshChatView（isPanelVisible() === true）：新审批不弹全局 Notice
+    state.leaves = [{ view: { isPanelVisible: () => true } }];
+    plugin.runtime.approvals.ingest({
+      type: "waterfall",
+      eventId: "a2",
+      event: "approval/request",
+      agentId: "s1",
+      request: { toolName: "read_file" },
+    });
+    expect(state.notices).toHaveLength(2);
+
+    // 4. 叶子存在但被隐藏（isPanelVisible() === false）：新审批触发 Notice
+    state.leaves = [{ view: { isPanelVisible: () => false } }];
+    plugin.runtime.approvals.ingest({
+      type: "waterfall",
+      eventId: "a3",
+      event: "approval/request",
+      agentId: "s1",
+      request: { toolName: "write_file" },
+    });
+    expect(state.notices.at(-1)).toContain("write_file");
+
+    plugin.onunload();
+  });
+});
