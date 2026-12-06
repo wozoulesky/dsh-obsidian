@@ -119,11 +119,22 @@ export const DSH_CLI_URL = "http://127.0.0.1:3080";
 /** 端口反解区间（含两端；无 off-by-one，1024 与 65535 都参与）。 */
 export const DSH_PORT_RANGE_FIRST = 1024;
 export const DSH_PORT_RANGE_LAST = 65535;
-/** 系统分配（临时）端口段的保守默认值；macOS 当前 `49152–65535`，Linux/Windows 大体相同。 */
-const EPHEMERAL_RANGE_FIRST = 49152;
-const DEFAULT_MAX_SCAN_MS = 2000;
-const SCAN_CONCURRENCY = 1024;
-const SCAN_TIMEOUT_MS = 120;
+/** 各平台默认临时端口段；macOS/Windows 为 `49152–65535`，Linux 为 `32768–60999`。 */
+const EPHEMERAL_RANGE_DEFAULT_FIRST = 49152;
+const EPHEMERAL_RANGE_LINUX_FIRST = 32768;
+const EPHEMERAL_RANGE_LINUX_LAST = 60999;
+const DEFAULT_MAX_SCAN_MS = 2500;
+const POOL_CONCURRENCY = 256;
+const SCAN_TIMEOUT_MS = 80;
+const FINGERPRINT_TIMEOUT_MS = 500;
+const DEFAULT_PROC_NET_TCP_PATHS = ["/proc/net/tcp", "/proc/net/tcp6"];
+const PROC_TCP_LOOPBACK_ADDRS = new Set([
+  "0100007F", // 127.0.0.1
+  "00000000", // 0.0.0.0
+  "00000000000000000000000001000000", // ::1 (LE)
+  "00000000000000000000000000000000", // ::
+  "0000000000000000FFFF00000100007F", // ::ffff:127.0.0.1 (LE)
+]);
 
 /** Chromium Cookie 库里的 cookie 名前缀（`dsh-auth-` + base64url(sha256(authority))）。 */
 const AUTH_COOKIE_PREFIX = "dsh-auth-";
@@ -204,6 +215,22 @@ interface NetSocketLike {
 }
 interface NetLike {
   connect(options: { host: string; port: number }): NetSocketLike;
+}
+interface HttpIncomingMessageLike {
+  statusCode?: number;
+  headers: Record<string, string | string[] | undefined>;
+  resume(): void;
+}
+interface HttpClientRequestLike {
+  on(event: string, cb: () => void): void;
+  destroy(): void;
+  end(): void;
+}
+interface HttpLike {
+  request(
+    options: { host: string; port: number; path: string; method: string },
+    cb: (res: HttpIncomingMessageLike) => void
+  ): HttpClientRequestLike;
 }
 
 function loadModule<T>(name: string): T | null {
@@ -296,56 +323,160 @@ function probePort(port: number): Promise<boolean> {
   });
 }
 
-/**
- * 扫描临时端口段，返回**有人监听**的端口（降序）。
- * 只做 TCP connect，不发 HTTP、不判「是不是 DSH」——指纹与鉴权验证统一交给 `probeDshUrl`。
- */
-async function defaultScanPorts(first: number, last: number): Promise<number[]> {
-  const all: number[] = [];
-  for (let port = first; port <= last; port++) all.push(port);
-  const listening: number[] = [];
-  for (let index = 0; index < all.length; index += SCAN_CONCURRENCY) {
-    const slice = all.slice(index, index + SCAN_CONCURRENCY);
-    const results = await Promise.all(slice.map((port) => probePort(port)));
-    results.forEach((ok, offset) => {
-      if (ok) listening.push(slice[offset]);
-    });
+function resolvePlatform(platform?: string): string {
+  if (platform) return platform;
+  const os = loadModule<OsLike>("os");
+  if (!os) return "darwin";
+  try {
+    return os.platform() || "darwin";
+  } catch {
+    return "darwin";
   }
+}
+
+/**
+ * 按平台返回系统默认临时端口段（ephemeral range）。
+ * Linux 为 `32768–60999`；macOS / Windows 为 `49152–65535`。
+ */
+export function defaultEphemeralRange(platform?: string): { first: number; last: number } {
+  if (resolvePlatform(platform) === "linux") {
+    return { first: EPHEMERAL_RANGE_LINUX_FIRST, last: EPHEMERAL_RANGE_LINUX_LAST };
+  }
+  return { first: EPHEMERAL_RANGE_DEFAULT_FIRST, last: DSH_PORT_RANGE_LAST };
+}
+
+/**
+ * 从 Linux `/proc/net/tcp` 或 `/proc/net/tcp6` 内容中解析监听在回环/通配地址上的合法端口（降序、去重）。
+ * 只保留 `st === "0A"`（`TCP_LISTEN`），忽略非监听连接、非回环地址及 `<1024` 特权端口。
+ */
+export function portsFromProcNetTcp(content: string): number[] {
+  const ports = new Set<number>();
+  for (const line of content.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const cols = trimmed.split(/\s+/u);
+    if (cols.length < 4) continue;
+    if (cols[3].toUpperCase() !== "0A") continue;
+    const localParts = cols[1].split(":");
+    if (localParts.length !== 2) continue;
+    const [addrHex, portHex] = localParts;
+    if (!PROC_TCP_LOOPBACK_ADDRS.has(addrHex.toUpperCase())) continue;
+    if (!/^[0-9A-Fa-f]{1,4}$/u.test(portHex)) continue;
+    const port = Number.parseInt(portHex, 16);
+    if (isValidPort(port)) ports.add(port);
+  }
+  return Array.from(ports).sort((a, b) => b - a);
+}
+
+/**
+ * 用零凭据 `HEAD /` 验证本地端口是否为 DSH 服务。
+ *
+ * DSH 鉴权中间件对未认证请求固定返回 `401` + `Cache-Control: no-store`，
+ * 借此在无需 Cookie 的情况下排除同机其他本地 HTTP 服务。绝不抛错。
+ */
+export function fingerprintDshPort(port: number, opts?: { timeoutMs?: number }): Promise<boolean> {
+  if (!isValidPort(port)) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const http = loadModule<HttpLike>("http");
+    if (!http) {
+      resolve(false);
+      return;
+    }
+    const timeoutMs = opts?.timeoutMs ?? FINGERPRINT_TIMEOUT_MS;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let req: HttpClientRequestLike | null = null;
+    const done = (match: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimer(timer);
+      timer = null;
+      try {
+        req?.destroy();
+      } catch {
+        /* 尽力而为 */
+      }
+      resolve(match);
+    };
+    timer = setTimer(() => done(false), timeoutMs);
+    try {
+      req = http.request({ host: "127.0.0.1", port, path: "/", method: "HEAD" }, (res) => {
+        try {
+          res.resume();
+        } catch {
+          /* 尽力而为 */
+        }
+        const cacheControl = String(res.headers["cache-control"] ?? "").toLowerCase();
+        done(res.statusCode === 401 && cacheControl.includes("no-store"));
+      });
+      req.on("error", () => done(false));
+      req.end();
+    } catch {
+      done(false);
+    }
+  });
+}
+
+/**
+ * 滑动窗口并发扫描临时端口段，返回**有人监听**的端口（降序）。
+ *
+ * 256 个 worker 各自拉取下一个端口：`ECONNREFUSED` 立即释放槽位继续推进，
+ * 避免固定分批等待个别挂起端口。
+ */
+async function defaultScanPorts(first: number, last: number, shouldStop?: () => boolean): Promise<number[]> {
+  if (first > last) return [];
+  const listening: number[] = [];
+  let next = first;
+  const workerCount = Math.min(POOL_CONCURRENCY, last - first + 1);
+  const worker = async (): Promise<void> => {
+    while (next <= last && !shouldStop?.()) {
+      const port = next++;
+      if (await probePort(port)) {
+        listening.push(port);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
   return listening.sort((a, b) => b - a);
 }
 
 export interface DiscoverDshUrlsOptions {
   /** Cookie 库路径（默认各平台标准路径）；传 `[]` 表示不读文件。 */
   cookieFilePaths?: string[];
-  /** 是否允许 TCP 扫描兜底（默认 false：扫描 ≈1.3–1.9 s，只该在失败路径/诊断按钮里开）。 */
+  /** 是否允许 TCP 扫描兜底（默认 false：只该在失败路径/诊断按钮里开）。 */
   scan?: boolean;
   /** 注入的读文件实现（单测用）；默认 `fs.readFile`。 */
   readFile?: (path: string) => Promise<Buffer>;
-  /** 注入的时钟（单测用）；用于把 Cookie 反解耗时计入总预算。 */
+  /** 注入的时钟（单测用）；用于把前序探测耗时计入总预算。 */
   now?: () => number;
   /**
-   * 整个发现流程（Cookie 反解 + 扫描）的总时长上限，默认 2000 ms。
-   * Cookie 已花掉的时间会从扫描预算里扣掉；超时即放弃扫描并返回已有结果，绝不拖挂插件。
+   * 整个发现流程（前序文件读 + 扫描）的总时长上限，默认 2500 ms。
+   * 已花掉的时间会从扫描预算里扣掉；超时即放弃扫描并返回已有结果，绝不拖挂插件。
    */
   maxScanMs?: number;
-  /** 注入的扫描实现（单测用）；默认纯 `net` 连接扫描。 */
+  /** 注入的扫描实现（单测用）；默认纯 `net` 滑动窗口扫描。 */
   scanPorts?: () => Promise<number[]>;
-  /** 扫描端口区间（默认临时端口段 49152–65535）。 */
+  /** 扫描端口区间（默认按平台取临时端口段）。 */
   scanRange?: { first: number; last: number };
+  /** 平台覆盖值（单测用，如 `"linux"` / `"darwin"` / `"win32"`）；默认 `os.platform()`。 */
+  platform?: string;
+  /** Linux `/proc/net/tcp` 路径列表（单测用）；默认 `["/proc/net/tcp", "/proc/net/tcp6"]`。 */
+  procNetTcpPaths?: string[];
+  /** 注入的端口指纹校验函数（单测用）；默认 `fingerprintDshPort`。 */
+  fingerprintPort?: (port: number) => Promise<boolean>;
 }
 
 /**
- * 发现桌面端 DSH 的真实端口（DSH 0.2.1+ 用 `--port 0`，端口每次启动都变）。
+ * 发现桌面端 DSH 的真实端口（DSH 0.2.1+ 用 `--port 0`，端口每次启动都变；0.2.2+ 不再向 Cookie 写端口）。
  *
- * 分级（见 docs/audit-2026-10-17-port.md §6/§7）：
- * - **L2（默认路径）**：反解 Chromium Cookie 库 → 端口。纯文件读 + 哈希，≈0.2–0.5 s，零外部命令。
- * - **L3（兜底，需 `scan: true`）**：TCP 扫描临时端口段，≈1.3–1.9 s，受 `maxScanMs` 封顶。
- *   Cookie 已经解出端口时**不扫描**（省掉 1.3 s+）。
+ * 分级（零外部命令）：
+ * - **Linux `/proc/net/tcp` + `/proc/net/tcp6`**：直接读内核监听表 + `HEAD /` 401 指纹过滤，命中后跳过 Cookie 与扫描。
+ * - **Cookie 库（0.2.1 向后兼容）**：纯文件字节扫描反解 `dsh-auth-*`；命中后跳过扫描。
+ * - **滑动窗口 TCP 扫描（兜底，需 `scan: true`）**：256 并发扫平台临时端口段，并用 `HEAD /` 401 指纹过滤非 DSH 端口，受 `maxScanMs` 封顶。
  *
- * 不做任何 HTTP 请求、不验证端口是否真是 DSH：调用方应把结果交给 `probeDshUrl` 逐个验证
- * （该函数按 authority 重签 cookie，天然支持任意端口）。任何 IO/平台异常都吞掉，绝不抛。
+ * 任何 IO/平台/网络异常都吞掉，绝不抛。
  *
- * @returns 按优先级排序的候选 URL（Cookie 新端口在前，同源降序），失败返回 `[]`。
+ * @returns 按优先级降序排列的候选 URL，失败返回 `[]`。
  *          不含静态 19387/3080——那两个由 `candidateDshUrls` 提供，调用方合并后需去重。
  */
 export async function discoverDshUrls(opts: DiscoverDshUrlsOptions = {}): Promise<string[]> {
@@ -358,12 +489,56 @@ export async function discoverDshUrls(opts: DiscoverDshUrlsOptions = {}): Promis
   }
 }
 
-/** 端口发现主体（与 URL 拼装分离，便于单测与复用）。 */
-async function discoverDshPorts(opts: DiscoverDshUrlsOptions): Promise<number[]> {
-  const now = opts.now ?? Date.now;
-  const startedAt = now();
+/** 并发执行 DSH 指纹过滤，保留命中端口（降序、去重）。 */
+async function filterPortsByFingerprint(
+  ports: number[],
+  fingerprint: (port: number) => Promise<boolean>
+): Promise<number[]> {
+  const candidates = Array.from(new Set(ports.filter(isValidPort))).sort((a, b) => b - a);
+  if (candidates.length === 0) return [];
+  const results = await Promise.all(
+    candidates.map((port) =>
+      Promise.resolve()
+        .then(() => fingerprint(port))
+        .then(
+          (ok) => ok === true,
+          () => false
+        )
+    )
+  );
+  return candidates.filter((_, index) => results[index]);
+}
+
+async function discoverProcNetTcpPorts(
+  opts: DiscoverDshUrlsOptions,
+  platform: string,
+  readFile: (path: string) => Promise<Buffer>,
+  fingerprint: (port: number) => Promise<boolean>
+): Promise<number[]> {
+  const shouldCheck =
+    opts.procNetTcpPaths !== undefined ||
+    (platform === "linux" && (opts.platform === "linux" || opts.readFile === undefined));
+  if (!shouldCheck) return [];
+  const procPaths = opts.procNetTcpPaths ?? DEFAULT_PROC_NET_TCP_PATHS;
+  const rawPorts = new Set<number>();
+  for (const path of procPaths) {
+    try {
+      const buffer = await readFile(path);
+      for (const port of portsFromProcNetTcp(buffer.toString("utf8"))) {
+        rawPorts.add(port);
+      }
+    } catch {
+      // 文件不存在或无权限 → 换下一条路径，不抛
+    }
+  }
+  return filterPortsByFingerprint(Array.from(rawPorts), fingerprint);
+}
+
+async function discoverCookiePorts(
+  opts: DiscoverDshUrlsOptions,
+  readFile: (path: string) => Promise<Buffer>
+): Promise<number[]> {
   const found = new Set<number>();
-  const readFile = opts.readFile ?? defaultReadFile;
   const paths = opts.cookieFilePaths ?? defaultCookieFilePaths();
   for (const path of paths) {
     try {
@@ -374,31 +549,56 @@ async function discoverDshPorts(opts: DiscoverDshUrlsOptions): Promise<number[]>
       // 文件不存在（CLI 场景 / 用户清了 cookie / 平台不同）→ 换下一条路径，不抛
     }
   }
-  const cookiePorts = Array.from(found).sort((a, b) => b - a);
-  if (cookiePorts.length > 0) return cookiePorts; // 已有精确结果，不浪费 1.3 s 扫描
+  return Array.from(found).sort((a, b) => b - a);
+}
+
+/** 端口发现主体（与 URL 拼装分离，便于单测与复用）。 */
+async function discoverDshPorts(opts: DiscoverDshUrlsOptions): Promise<number[]> {
+  const now = opts.now ?? Date.now;
+  const startedAt = now();
+  const readFile = opts.readFile ?? defaultReadFile;
+  const platform = resolvePlatform(opts.platform);
+  const fingerprint = opts.fingerprintPort ?? fingerprintDshPort;
+
+  const procPorts = await discoverProcNetTcpPorts(opts, platform, readFile, fingerprint);
+  if (procPorts.length > 0) return procPorts;
+
+  const cookiePorts = await discoverCookiePorts(opts, readFile);
+  if (cookiePorts.length > 0) return cookiePorts; // 已有精确结果，不浪费扫描时间
   if (opts.scan !== true) return [];
 
-  // 总预算含 Cookie 反解耗时：反解已经花掉多少，就只把剩下的留给扫描。
+  // 总预算含前序读取耗时：已花掉多少，就只把剩下的留给扫描。
   const limit = Math.max(0, (opts.maxScanMs ?? DEFAULT_MAX_SCAN_MS) - (now() - startedAt));
-  const scanned = await scanWithBudget(opts, limit);
-  const merged = new Set<number>(cookiePorts);
-  for (const port of scanned) if (isValidPort(port)) merged.add(port);
-  return Array.from(merged).sort((a, b) => b - a);
+  const scanned = await scanWithBudget(opts, limit, platform);
+  const validScanned = Array.from(new Set(scanned.filter(isValidPort))).sort((a, b) => b - a);
+  if (validScanned.length === 0) return [];
+
+  // 兼容仅注入 mock scanPorts 而不传 fingerprintPort 的既有单测；生产路径必跑指纹校验。
+  if (opts.scanPorts !== undefined && opts.fingerprintPort === undefined) {
+    return validScanned;
+  }
+  return filterPortsByFingerprint(validScanned, fingerprint);
 }
 
 /** 在 `limit` 毫秒预算内跑扫描；超时/抛错一律降级为空结果。 */
-async function scanWithBudget(opts: DiscoverDshUrlsOptions, limit: number): Promise<number[]> {
+async function scanWithBudget(opts: DiscoverDshUrlsOptions, limit: number, platform: string): Promise<number[]> {
   if (limit <= 0) return [];
-  const range = opts.scanRange ?? { first: EPHEMERAL_RANGE_FIRST, last: DSH_PORT_RANGE_LAST };
-  const runner = opts.scanPorts ?? (() => defaultScanPorts(range.first, range.last));
+  let stopped = false;
+  const range = opts.scanRange ?? defaultEphemeralRange(platform);
+  const runner = opts.scanPorts ?? (() => defaultScanPorts(range.first, range.last, () => stopped));
   let timer: ReturnType<typeof setTimeout> | null = null;
   const timeout = new Promise<number[]>((resolve) => {
-    timer = setTimer(() => resolve([]), limit);
+    timer = setTimer(() => {
+      stopped = true;
+      resolve([]);
+    }, limit);
   });
   try {
     const scanned = await Promise.race([Promise.resolve().then(runner), timeout]);
+    stopped = true;
     return Array.isArray(scanned) ? scanned : [];
   } catch {
+    stopped = true;
     return [];
   } finally {
     clearTimer(timer);
@@ -484,4 +684,19 @@ export async function firstReachableDshUrl(
   );
   const index = results.findIndex(Boolean);
   return index === -1 ? null : candidates[index];
+}
+
+/**
+ * 把操作异常格式化为可读提示：已知连接/鉴权/版本故障附加对应 `diag.*` 处置建议，
+ * 未知错误只保留原始错误消息，不编造结论。
+ */
+export function formatDshActionError(
+  actionKey: string,
+  err: unknown,
+  t: (key: string, params?: Record<string, string | number>) => string
+): string {
+  const raw = describeUnknown(err);
+  const hintKey = failureHintKeyFor(raw);
+  const message = hintKey ? `${t(hintKey)} (${raw})` : raw;
+  return t(actionKey, { message });
 }

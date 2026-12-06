@@ -1,4 +1,5 @@
 import { createHash as refCreateHash } from "node:crypto";
+import * as http from "node:http";
 import { describe, expect, it, vi } from "vitest";
 import {
   DSH_CLI_URL,
@@ -6,10 +7,14 @@ import {
   candidateDshUrls,
   classifyDshFailure,
   cookieNameForPort,
+  defaultEphemeralRange,
   discoverDshUrls,
   failureHintKeyFor,
+  fingerprintDshPort,
   firstReachableDshUrl,
+  formatDshActionError,
   portsFromCookieBuffer,
+  portsFromProcNetTcp,
   probeDshConnection,
 } from "../../src/core/diagnose";
 import { cookieName as authCookieName } from "../../src/transport/auth";
@@ -452,5 +457,210 @@ describe("discoverDshUrls", () => {
     });
     expect(scan).not.toHaveBeenCalled();
     expect(urls).toEqual([]);
+  });
+});
+
+describe("0.2.2 零外部命令多级端口发现与人话错误格式化", () => {
+  it("portsFromProcNetTcp 只提取回环 LISTEN 端口（忽略非 LISTEN 与非回环）", () => {
+    // 0100007F = 127.0.0.1, 00000000 = 0.0.0.0, 0200000A = 10.0.0.2
+    // CF83 = 53123, 0C08 = 3080, 0050 = 80 (低于 1024 应过滤), 1F90 = 8080
+    const sample = [
+      "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+      "   0: 0100007F:CF83 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 100",
+      "   1: 00000000:0C08 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 101",
+      "   2: 0100007F:1F90 0100007F:9999 01 00000000:00000000 00:00000000 00000000  1000        0 102",
+      "   3: 0200000A:22B8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 103",
+      "   4: 0100007F:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 104",
+      "   5: 0000000000000000FFFF00000100007F:D431 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 105",
+    ].join("\n");
+    // D431 = 54321
+    expect(portsFromProcNetTcp(sample)).toEqual([54321, 53123, 3080]);
+  });
+
+  it("portsFromProcNetTcp 支持 IPv6 ::1 / ::、大小写十六进制、去重并忽略异常行", () => {
+    const sample = [
+      "  sl  local_address rem_address   st",
+      "   0: 00000000000000000000000001000000:cf83 00000000000000000000000000000000:0000 0a",
+      "   1: 00000000000000000000000000000000:0c08 00000000000000000000000000000000:0000 0A",
+      "   2: 0100007F:cf83 00000000:0000 0A",
+      "   3: malformed-without-colon 00000000:0000 0A",
+      "   4: 0100007F:ZZZZ 00000000:0000 0A",
+      "   5: short",
+    ].join("\n");
+    expect(portsFromProcNetTcp(sample)).toEqual([53123, 3080]);
+  });
+
+  it("defaultEphemeralRange 按平台给出正确临时端口段", () => {
+    expect(defaultEphemeralRange("darwin")).toEqual({ first: 49152, last: 65535 });
+    expect(defaultEphemeralRange("win32")).toEqual({ first: 49152, last: 65535 });
+    expect(defaultEphemeralRange("linux")).toEqual({ first: 32768, last: 60999 });
+  });
+
+  it("fingerprintDshPort 命中 401+no-store，拒绝 200/403/非 no-store/超时挂起", async () => {
+    const startServer = (handler: http.RequestListener) =>
+      new Promise<{ server: http.Server; port: number }>((resolve) => {
+        const server = http.createServer(handler);
+        server.listen(0, "127.0.0.1", () => {
+          const addr = server.address();
+          resolve({ server, port: typeof addr === "object" && addr ? addr.port : 0 });
+        });
+      });
+
+    const dshLike = await startServer((_req, res) => {
+      res.writeHead(401, { "cache-control": "no-store" });
+      res.end();
+    });
+    const dshMixedCaseHeader = await startServer((_req, res) => {
+      res.writeHead(401, { "Cache-Control": "private, NO-STORE" });
+      res.end();
+    });
+    const other200 = await startServer((_req, res) => {
+      res.writeHead(200, { "cache-control": "no-store" });
+      res.end("ok");
+    });
+    const other401NoHeader = await startServer((_req, res) => {
+      res.writeHead(401);
+      res.end();
+    });
+    const hanging = await startServer((_req, _res) => {
+      // intentionally never responds
+    });
+
+    try {
+      expect(await fingerprintDshPort(dshLike.port, { timeoutMs: 300 })).toBe(true);
+      expect(await fingerprintDshPort(dshMixedCaseHeader.port, { timeoutMs: 300 })).toBe(true);
+      expect(await fingerprintDshPort(other200.port, { timeoutMs: 300 })).toBe(false);
+      expect(await fingerprintDshPort(other401NoHeader.port, { timeoutMs: 300 })).toBe(false);
+      expect(await fingerprintDshPort(hanging.port, { timeoutMs: 120 })).toBe(false);
+      expect(await fingerprintDshPort(80, { timeoutMs: 120 })).toBe(false);
+    } finally {
+      dshLike.server.close();
+      dshMixedCaseHeader.server.close();
+      other200.server.close();
+      other401NoHeader.server.close();
+      hanging.server.close();
+    }
+  });
+
+  it("discoverDshUrls：Linux /proc/net/tcp 命中后经过指纹过滤且跳过全段扫描", async () => {
+    let scanned = false;
+    const urls = await discoverDshUrls({
+      platform: "linux",
+      cookieFilePaths: [],
+      procNetTcpPaths: ["/proc/net/tcp"],
+      readFile: async () =>
+        Buffer.from(
+          "  sl local rem st\n" +
+            "  0: 0100007F:CF83 00000000:0000 0A\n" +
+            "  1: 0100007F:C1A0 00000000:0000 0A\n",
+          "utf8"
+        ),
+      fingerprintPort: async (port) => port === 53123,
+      scan: true,
+      scanPorts: async () => {
+        scanned = true;
+        return [55555];
+      },
+    });
+    expect(urls).toEqual(["http://127.0.0.1:53123"]);
+    expect(scanned).toBe(false);
+  });
+
+  it("discoverDshUrls：Linux 默认同时读取 /proc/net/tcp 与 /proc/net/tcp6", async () => {
+    const readPaths: string[] = [];
+    const urls = await discoverDshUrls({
+      platform: "linux",
+      cookieFilePaths: [],
+      readFile: async (path) => {
+        readPaths.push(path);
+        if (path === "/proc/net/tcp6") {
+          return Buffer.from("  sl local rem st\n  0: 00000000000000000000000001000000:D431 00000000000000000000000000000000:0000 0A\n", "utf8");
+        }
+        throw new Error("ENOENT");
+      },
+      fingerprintPort: async (port) => port === 54321,
+      scan: false,
+    });
+    expect(readPaths).toEqual(["/proc/net/tcp", "/proc/net/tcp6"]);
+    expect(urls).toEqual(["http://127.0.0.1:54321"]);
+  });
+
+  it("discoverDshUrls：Cookie 为空（0.2.2 行为）时走扫描 + 指纹过滤", async () => {
+    const urls = await discoverDshUrls({
+      platform: "darwin",
+      cookieFilePaths: ["/fake/Cookies"],
+      readFile: async () => Buffer.from("SQLite format 3\0empty", "latin1"),
+      scan: true,
+      scanPorts: async () => [53123, 49568],
+      fingerprintPort: async (port) => port === 53123,
+    });
+    expect(urls).toEqual(["http://127.0.0.1:53123"]);
+  });
+
+  it("discoverDshUrls：Linux /proc/net/tcp 端口均未命中指纹时回退到 Cookie / 扫描", async () => {
+    const urls = await discoverDshUrls({
+      platform: "linux",
+      cookieFilePaths: [],
+      procNetTcpPaths: ["/proc/net/tcp"],
+      readFile: async () => Buffer.from("  sl local rem st\n  0: 0100007F:C1A0 00000000:0000 0A\n", "utf8"),
+      fingerprintPort: async (port) => port === 53123,
+      scan: true,
+      scanPorts: async () => [53123, 49568],
+    });
+    expect(urls).toEqual(["http://127.0.0.1:53123"]);
+  });
+
+  it("discoverDshUrls：真实端口扫描 + 默认 fingerprintDshPort 端到端过滤掉非 DSH 端口", async () => {
+    const dshServer = http.createServer((_req, res) => {
+      res.writeHead(401, { "cache-control": "no-store" });
+      res.end();
+    });
+    const otherServer = http.createServer((_req, res) => {
+      res.writeHead(200, { "cache-control": "no-store" });
+      res.end("not dsh");
+    });
+    await new Promise<void>((resolve) => dshServer.listen(0, "127.0.0.1", resolve));
+    const addr1 = dshServer.address();
+    const dshPort = typeof addr1 === "object" && addr1 ? addr1.port : 0;
+    const preferredOther = dshPort < 65535 ? dshPort + 1 : dshPort - 1;
+    await new Promise<void>((resolve) => {
+      otherServer.once("error", () => otherServer.listen(0, "127.0.0.1", resolve));
+      otherServer.listen(preferredOther, "127.0.0.1", resolve);
+    });
+    const addr2 = otherServer.address();
+    const otherPort = typeof addr2 === "object" && addr2 ? addr2.port : 0;
+    const first = Math.max(1024, Math.min(dshPort, otherPort));
+    const last = Math.min(65535, Math.max(dshPort, otherPort));
+    try {
+      const urls = await discoverDshUrls({
+        platform: "darwin",
+        cookieFilePaths: [],
+        scan: true,
+        scanRange: { first, last },
+        maxScanMs: 5000,
+      });
+      expect(urls).toContain(`http://127.0.0.1:${dshPort}`);
+      expect(urls).not.toContain(`http://127.0.0.1:${otherPort}`);
+    } finally {
+      dshServer.close();
+      otherServer.close();
+    }
+  });
+
+  it("formatDshActionError：已知失败类型拼接诊断建议，未知类型保留原错", () => {
+    const dict: Record<string, string> = {
+      "chat.sendFailed": "发送失败：{message}",
+      "diag.notRunning": "本机 DSH 似乎没有在运行",
+    };
+    const t = (k: string, p?: Record<string, string | number>) =>
+      (dict[k] ?? k).replace(/\{(\w+)\}/g, (_, name: string) => String(p?.[name] ?? ""));
+
+    expect(formatDshActionError("chat.sendFailed", new Error("connect ECONNREFUSED 127.0.0.1:53123"), t)).toContain(
+      "本机 DSH 似乎没有在运行"
+    );
+    expect(formatDshActionError("chat.sendFailed", new Error("weird opaque error"), t)).toBe(
+      "发送失败：weird opaque error"
+    );
+    expect(formatDshActionError("chat.sendFailed", "plain string err", t)).toBe("发送失败：plain string err");
   });
 });
