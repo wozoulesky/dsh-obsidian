@@ -203,8 +203,8 @@ beforeAll(async () => {
           result: { ok: true, value: { selected: { provider: args.request.provider, model: args.request.model, ...(args.request.reasoningEffort === undefined ? {} : { reasoningEffort: args.request.reasoningEffort }) } } },
         });
       } else if (url === "/api/session/attachment") {
-        const args = b?.payload?.args as { request?: { sessionId?: string; attachmentId?: string } } | undefined;
-        if (typeof args?.request?.attachmentId !== "string") {
+        const args = b?.payload?.args as { request?: { sessionId?: string; attachment?: { id?: string } } } | undefined;
+        if (typeof args?.request?.attachment?.id !== "string" || args.request.attachment.id.length === 0) {
           sendJson(res, 200, {
             type: "server-response",
             rpcId: b?.rpcId,
@@ -212,7 +212,7 @@ beforeAll(async () => {
           });
           return;
         }
-        sendJson(res, 200, { type: "server-response", rpcId: b?.rpcId, result: { ok: true, value: { attachment: { id: args.request.attachmentId }, data: "QUJD" } } });
+        sendJson(res, 200, { type: "server-response", rpcId: b?.rpcId, result: { ok: true, value: { attachment: args.request.attachment, data: "QUJD" } } });
       } else if (url === "/api/commands/list") {
         const args = b?.payload?.args as Record<string, unknown> | undefined;
         // 平铺 {agentId}：包裹或漏字段一律 arguments-invalid（真机反例实测）
@@ -402,14 +402,19 @@ describe("DshClient 新契约（端点斜杠 + args 包装 + Cookie）", () => {
     expect(res.ok && res.value.selected.reasoningEffort).toBe("max");
   });
 
-  it("attachment 发送 {args:{request:{sessionId,attachmentId}}} 并透传领域错误", async () => {
+  it("attachment 发送 {args:{request:{sessionId,attachment}}} 并透传领域错误", async () => {
     const client = makeClient();
-    const ok = await client.attachment({ sessionId: "s1", attachmentId: "att-1" });
+    const ref = { id: "att-1", mediaType: "image/png" as const, byteLength: 12, width: 1, height: 1 };
+    const ok = await client.attachment({ sessionId: "s1", attachment: ref });
     expect(lastObserved().url).toBe("/api/session/attachment");
     expect((lastObserved().body as { payload: unknown }).payload).toEqual({
-      args: { request: { sessionId: "s1", attachmentId: "att-1" } },
+      args: { request: { sessionId: "s1", attachment: ref } },
     });
     expect(ok.ok && ok.value.data).toBe("QUJD");
+
+    const bad = await client.attachment({ sessionId: "s1", attachment: { ...ref, id: "" } });
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.error.code).toBe("session/attachment-invalid");
   });
 
   it("listCommands 的 args 是**平铺** {agentId}（不包裹 request）", async () => {
@@ -745,5 +750,195 @@ describe("DshClient.rebindBaseUrl（换端口需同时换 auth）", () => {
     // 一元调用走新地址（此端口无服务，只验 cookie 选择已切换：断言不会再用 cookie-A）
     expect(client.mux.muxUrl()).toContain(String(portB));
     server.close();
+  });
+});
+
+describe("DSH 0.2.2/0.2.3 传输契约", () => {
+  it("modelCatalog：0.2.3 移除 session/modelCatalog 返回 404 时自动回退 models/catalog 并记住端点", async () => {
+    const calls: string[] = [];
+    const srv = createServer((req, res) => {
+      if (req.method !== "POST") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { rpcId: string; method: string };
+        calls.push(parsed.method);
+        if (parsed.method === "session/modelCatalog") {
+          res.writeHead(404);
+          res.end("not found");
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            type: "server-response",
+            rpcId: parsed.rpcId,
+            result: {
+              ok: true,
+              value: {
+                default: { provider: "ds", model: "r1" },
+                routableProviders: ["ds"],
+                groups: [{ id: "ds", name: "DeepSeek", models: [{ id: "r1", name: "R1", badge: { label: "New", tone: "accent" } }] }],
+                failures: [],
+              },
+            },
+          })
+        );
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as { port: number }).port;
+    const client = new DshClient({ baseUrl: `http://127.0.0.1:${port}` });
+    try {
+      const first = await client.modelCatalog();
+      expect(first.ok).toBe(true);
+      if (first.ok) expect(first.value.groups[0].models[0].badge?.label).toBe("New");
+      const second = await client.modelCatalog();
+      expect(second.ok).toBe(true);
+      // 第一次探测 404 后切换，第二次直接走 models/catalog
+      expect(calls).toEqual(["session/modelCatalog", "models/catalog", "models/catalog"]);
+
+      // rebindBaseUrl 后必须重置端点记忆（应对升级/降级 DSH）
+      client.rebindBaseUrl(`http://127.0.0.1:${port}`);
+      await client.modelCatalog();
+      expect(calls).toEqual(["session/modelCatalog", "models/catalog", "models/catalog", "session/modelCatalog", "models/catalog"]);
+    } finally {
+      client.mux.stop();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  it("modelCatalog：gateway/method-unavailable 与 invocation-unavailable 触发回退；其它错误不回退；rebind 后从头探测", async () => {
+    const calls: string[] = [];
+    let primaryBehavior: "ok" | "method-unavailable" | "invocation-unavailable" | "arguments-invalid" | "http-500" | "http-404" = "ok";
+    let fallbackOk = true;
+    const srv = createServer((req, res) => {
+      if (req.method !== "POST") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { rpcId: string; method: string };
+        calls.push(parsed.method);
+        if (parsed.method === "session/modelCatalog") {
+          if (primaryBehavior === "http-404") {
+            res.writeHead(404);
+            res.end("not found");
+            return;
+          }
+          if (primaryBehavior === "http-500") {
+            res.writeHead(500);
+            res.end("internal error");
+            return;
+          }
+          if (primaryBehavior !== "ok") {
+            sendJson(res, 200, {
+              type: "server-response",
+              rpcId: parsed.rpcId,
+              result: { ok: false, error: { code: `gateway/${primaryBehavior}`, message: primaryBehavior } },
+            });
+            return;
+          }
+        }
+        if (parsed.method === "models/catalog" && !fallbackOk) {
+          res.writeHead(404);
+          res.end("not found");
+          return;
+        }
+        sendJson(res, 200, {
+          type: "server-response",
+          rpcId: parsed.rpcId,
+          result: { ok: true, value: { default: { provider: "ds", model: "r1" }, routableProviders: ["ds"], groups: [], failures: [] } },
+        });
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as { port: number }).port;
+    const url = `http://127.0.0.1:${port}`;
+    const client = new DshClient({ baseUrl: url });
+    try {
+
+      // 1) session/modelCatalog 成功 → 记住主端点；rebind 到 0.2.3 服务端 → 重新探测并切到 models/catalog
+      expect((await client.modelCatalog()).ok).toBe(true);
+      expect((await client.modelCatalog()).ok).toBe(true);
+      expect(calls).toEqual(["session/modelCatalog", "session/modelCatalog"]);
+
+      calls.length = 0;
+      primaryBehavior = "method-unavailable";
+      client.rebindBaseUrl(url);
+      expect((await client.modelCatalog()).ok).toBe(true);
+      expect((await client.modelCatalog()).ok).toBe(true);
+      expect(calls).toEqual(["session/modelCatalog", "models/catalog", "models/catalog"]);
+
+      // 2) invocation-unavailable 同样回退
+      calls.length = 0;
+      primaryBehavior = "invocation-unavailable";
+      client.rebindBaseUrl(url);
+      expect((await client.modelCatalog()).ok).toBe(true);
+      expect(calls).toEqual(["session/modelCatalog", "models/catalog"]);
+
+      // 3) 非缺失端点业务错误（gateway/arguments-invalid）与 500 不触发回退
+      calls.length = 0;
+      primaryBehavior = "arguments-invalid";
+      client.rebindBaseUrl(url);
+      const argErr = await client.modelCatalog();
+      expect(argErr.ok).toBe(false);
+      expect(calls).toEqual(["session/modelCatalog"]);
+
+      calls.length = 0;
+      primaryBehavior = "http-500";
+      await expect(client.modelCatalog()).rejects.toBeInstanceOf(TransportFailure);
+      expect(calls).toEqual(["session/modelCatalog"]);
+
+      // 4) 主/备都失败时不锁死缓存
+      calls.length = 0;
+      primaryBehavior = "http-404";
+      fallbackOk = false;
+      await expect(client.modelCatalog()).rejects.toBeInstanceOf(TransportFailure);
+      fallbackOk = true;
+      expect((await client.modelCatalog()).ok).toBe(true);
+      expect(calls).toEqual(["session/modelCatalog", "models/catalog", "session/modelCatalog", "models/catalog"]);
+    } finally {
+      client.mux.stop();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  it("attachment：按 0.2.2 契约发送 {request:{sessionId, attachment}}", async () => {
+    let capturedArgs: unknown;
+    const srv = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { rpcId: string; payload: { args: unknown } };
+        capturedArgs = parsed.payload.args;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            type: "server-response",
+            rpcId: parsed.rpcId,
+            result: { ok: true, value: { attachment: { id: "att-1" }, data: "AAAA" } },
+          })
+        );
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as { port: number }).port;
+    try {
+      const client = new DshClient({ baseUrl: `http://127.0.0.1:${port}` });
+      const ref = { id: "att-1", mediaType: "image/png" as const, byteLength: 12, width: 1, height: 1 };
+      const res = await client.attachment({ sessionId: "s1", attachment: ref });
+      expect(res.ok).toBe(true);
+      expect(capturedArgs).toEqual({ request: { sessionId: "s1", attachment: ref } });
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
   });
 });

@@ -153,6 +153,8 @@ export interface DshClientOptions {
 
 export class DshClient {
   private readonly stream: RemoteMuxTransport | undefined;
+  /** 记住已探测成功的模型目录端点（0.1.5–0.2.2 为 session/modelCatalog，0.2.3+ 为 models/catalog）；rebind 时清零。 */
+  private modelCatalogEndpoint: "session/modelCatalog" | "models/catalog" | null = null;
 
   constructor(private opts: DshClientOptions) {
     if (!opts.streamTransport) {
@@ -201,6 +203,7 @@ export class DshClient {
     }
     // 用闭包而不是传 auth 对象：auth 在 rebind 时被替换，闭包保证永远解析到**当前** opts，
     // 不会像 mux 构造期 `() => auth.cookieHeader()` 那样捕获旧 authority。
+    this.modelCatalogEndpoint = null;
     this.stream?.rebindBaseUrl(baseUrl, async () => String((await this.authHeader()).cookie ?? ""));
   }
 
@@ -303,12 +306,29 @@ export class DshClient {
   /* ---- TASK-030 新增端点 ---- */
 
   /**
-   * 模型目录（TASK-030 项 1）。
-   * 注意：`session/modelCatalog` 的线上描述符**没有参数**，args 必须是 `{}`——
-   * 传 `{request:{}}` 会被网关以 `gateway/arguments-invalid` 拒绝（真机实测见 tmp/probe-task030.notes.md）。
+   * 模型目录（TASK-030 项 1，兼顾 DSH 0.2.2 与 0.2.3 端点迁移）。
+   * 0.1.5–0.2.2 使用 `session/modelCatalog`，0.2.3 起迁移至 `models/catalog`；
+   * 两者描述符均**没有参数**，args 必须是 `{}`。
    */
-  modelCatalog(): Promise<RpcResult<ModelCatalog>> {
-    return this.call<ModelCatalog>("session/modelCatalog", {});
+  async modelCatalog(): Promise<RpcResult<ModelCatalog>> {
+    if (this.modelCatalogEndpoint !== null) {
+      return this.call<ModelCatalog>(this.modelCatalogEndpoint, {});
+    }
+    const primary = "session/modelCatalog" as const;
+    const fallback = "models/catalog" as const;
+    try {
+      const res = await this.call<ModelCatalog>(primary, {});
+      if (res.ok) {
+        this.modelCatalogEndpoint = primary;
+        return res;
+      }
+      if (!isMissingEndpointResult(res)) return res;
+    } catch (err) {
+      if (!isMissingEndpointFailure(err)) throw err;
+    }
+    const res = await this.call<ModelCatalog>(fallback, {});
+    if (res.ok) this.modelCatalogEndpoint = fallback;
+    return res;
   }
 
   /** 切换会话模型/推理档位：args `{request:{sessionId,provider,model,reasoningEffort?}}`。 */
@@ -316,7 +336,7 @@ export class DshClient {
     return this.call<SessionSelectModelValue>("session/selectModel", { request: payload });
   }
 
-  /** 读取本会话已引用的图片（durable attachment）：args `{request:{sessionId,attachmentId}}`。 */
+  /** 读取本会话已引用的图片（durable attachment）：args `{request:{sessionId,attachment}}`。 */
   attachment(payload: SessionAttachmentRequest): Promise<RpcResult<SessionAttachmentValue>> {
     return this.call<SessionAttachmentValue>("session/attachment", { request: payload });
   }
@@ -375,4 +395,12 @@ export class DshClient {
   goalClear(agentId: string, ref: GoalRef): Promise<RpcResult<GoalRef>> {
     return this.call<GoalRef>("goals/clear", { agentId, ref });
   }
+}
+
+function isMissingEndpointFailure(err: unknown): boolean {
+  return err instanceof TransportFailure && err.code === TRANSPORT_ERROR_CODES.httpStatus && /HTTP\s*404\b/.test(err.message);
+}
+
+function isMissingEndpointResult(res: RpcResult<unknown>): boolean {
+  return !res.ok && (res.error.code === "gateway/method-unavailable" || res.error.code === "gateway/invocation-unavailable");
 }
