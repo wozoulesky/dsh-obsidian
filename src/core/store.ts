@@ -315,7 +315,11 @@ export class SessionStore {
       rebuilt.nodes = [...rebuilt.nodes, ...current.nodes];
       if (current.lastSeq > rebuilt.lastSeq) rebuilt.lastSeq = current.lastSeq;
       if (rebuilt.firstSeq === -1 && current.firstSeq >= 0) rebuilt.firstSeq = current.firstSeq;
-      if (current.running) rebuilt.running = true;
+      if (current.running) {
+        rebuilt.running = true;
+      } else if (current.lastTurnEndSeq > rebuilt.lastTurnStartSeq) {
+        rebuilt.running = false;
+      }
       if (current.lastTurnStartSeq > rebuilt.lastTurnStartSeq) rebuilt.lastTurnStartSeq = current.lastTurnStartSeq;
       if (current.lastTurnEndSeq > rebuilt.lastTurnEndSeq) rebuilt.lastTurnEndSeq = current.lastTurnEndSeq;
       rebuilt.title = current.title ?? rebuilt.title;

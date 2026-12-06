@@ -381,4 +381,34 @@ describe("SessionStore 批4 follow/control 帧", () => {
     expect(view?.firstSeq).toBe(10);
     expect(view?.lastSeq).toBe(12);
   });
+
+  it("prependHistory 遇到跨页已结束的回合时保持 running=false，未结束的长回合保留 running=true", () => {
+    const store = new SessionStore();
+    // 尾页只有 turn/end（上一回合在前一页开始、在尾页结束 → 空闲会话）
+    store.applyFollowSnapshot(
+      "s1",
+      makeSnapshot([
+        { type: "event", event: { type: "turn/end", seq: 20, time: 20, data: { reason: { kind: "completed" } } } },
+      ])
+    );
+    expect(store.getView("s1")?.running).toBe(false);
+
+    store.prependHistory("s1", [
+      { type: "event", event: { type: "turn/start", seq: 10, time: 10, data: {} } }.event,
+      userEvent(11, "older"),
+    ]);
+    expect(store.getView("s1")?.running).toBe(false);
+
+    // 另一会话：尾页没有 turn/end，说明前页开启的回合仍在进行中
+    store.applyFollowSnapshot(
+      "s2",
+      makeSnapshot([
+        { type: "event", event: userEvent(20, "mid-turn") },
+      ])
+    );
+    store.prependHistory("s2", [
+      { type: "turn/start", seq: 10, time: 10, data: {} },
+    ]);
+    expect(store.getView("s2")?.running).toBe(true);
+  });
 });

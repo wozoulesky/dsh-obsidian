@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { describeConnectionBanner, describeEmptyState } from "../../src/ui/emptyState";
 import { I18n } from "../../src/i18n";
@@ -66,5 +68,16 @@ describe("emptyState 纯函数", () => {
       text: t("chat.connBannerReconnecting"),
       showRetry: true,
     });
+  });
+
+  it("styles.css 中 .dsh-hidden 位于所有 display 声明之后，避免被 flex 规则覆盖", () => {
+    const css = readFileSync(resolve(__dirname, "../../styles.css"), "utf8");
+    const hiddenIndex = css.lastIndexOf(".dsh-hidden {");
+    expect(hiddenIndex).toBeGreaterThan(-1);
+    const flexDisplays = [...css.matchAll(/display\s*:\s*(?:flex|inline-flex|grid|block)\b/g)];
+    expect(flexDisplays.length).toBeGreaterThan(0);
+    for (const match of flexDisplays) {
+      expect(match.index ?? -1).toBeLessThan(hiddenIndex);
+    }
   });
 });
