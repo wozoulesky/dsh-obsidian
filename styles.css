@@ -69,3 +69,8 @@
 
 /* 用户消息里的图片计数标记（图片本体不在事件里，只提示该条带图） */
 .dsh-msg-images { font-size: 0.8em; color: var(--text-muted); margin-bottom: 2px; }
+
+/* 断线横幅 / 空态指引 / 跨会话弹窗标示 */
+.dsh-conn-banner { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; font-size: 0.85em; color: var(--text-muted); border-bottom: 1px solid var(--background-modifier-border); background: var(--background-secondary); }
+.dsh-empty-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 8px 0; }
+.dsh-modal-session-tag { font-size: 0.85em; color: var(--text-accent); margin-bottom: 6px; }

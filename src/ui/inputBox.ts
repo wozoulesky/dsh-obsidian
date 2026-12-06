@@ -200,7 +200,8 @@ export class DshInputBox {
     }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      const text = this.textarea.value.trim();
+      const rawText = this.textarea.value;
+      const text = rawText.trim();
       const images = this.pendingImages;
       if (text.length === 0 && images.length === 0) return;
       this.textarea.value = "";
@@ -210,6 +211,10 @@ export class DshInputBox {
         // 发送成功才清空待发图片；失败保留（用户不必重新选一遍）
         this.pendingImages = [];
         this.renderChips();
+      } else if (this.textarea.value.length === 0 && rawText.length > 0) {
+        // 仅在输入框仍为空时回填：若发送期间用户已开始键入新内容，绝不覆盖
+        this.textarea.value = rawText;
+        this.textarea.setSelectionRange?.(rawText.length, rawText.length);
       }
       return;
     }

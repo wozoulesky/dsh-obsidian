@@ -467,7 +467,7 @@ describe("图片附件（TASK-030）", () => {
     expect(chips.children).toHaveLength(0); // 发送成功 → chip 清空
   });
 
-  it("发送失败：保留 chip（用户不必重新选图）", async () => {
+  it("发送失败：保留 chip 并回填正文（用户不必重新选图与重写）", async () => {
     pickMock.mockResolvedValue({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "AAAA", byteLength: 4 } });
     const { textarea, chips, attachBtn } = attachSetup(undefined, async () => false);
     attachBtn.dispatch("click");
@@ -477,6 +477,29 @@ describe("图片附件（TASK-030）", () => {
     textarea.pressEnter();
     await flush();
     expect(chips.children).toHaveLength(1);
+    expect(textarea.value).toBe("看这张图");
+  });
+
+  it("发送失败但用户已在发送期间键入新内容：不覆盖新内容", async () => {
+    let resolveSend!: (ok: boolean) => void;
+    const { textarea } = attachSetup(
+      undefined,
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSend = resolve;
+        })
+    );
+
+    textarea.type("旧内容");
+    textarea.pressEnter();
+    expect(textarea.value).toBe("");
+
+    // 发送尚未返回前，用户开始输入新内容
+    textarea.type("新内容");
+    resolveSend(false);
+    await flush();
+
+    expect(textarea.value).toBe("新内容");
   });
 
   it("只有图片没有文本也能发送（正文为空串，由 content 组装层决定不发空文本块）", async () => {

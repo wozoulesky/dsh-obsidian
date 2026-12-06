@@ -108,7 +108,7 @@ describe("诊断连接按钮", () => {
     expect(mockNotices.at(-1)).toContain("版本过旧");
   });
 
-  it("诊断失败但探测到另一个入口 → 落盘并提示重载，而不是报「未运行」", async () => {
+  it("诊断失败但探测到另一个入口 → 落盘并提示已自动切换并生效，而不是报「未运行」", async () => {
     resetMockSettingHandlers();
     mockNotices.length = 0;
     const plugin = pluginWithList(async () => {
@@ -120,7 +120,7 @@ describe("诊断连接按钮", () => {
 
     expect(plugin.settings.values.dshUrl).toBe("http://127.0.0.1:19387");
     expect(mockNotices.at(-1)).toContain("检测到 DSH 在 http://127.0.0.1:19387");
-    expect(mockNotices.at(-1)).toContain("重启 Obsidian");
+    expect(mockNotices.at(-1)).toContain("已自动切换并生效");
   });
 
   it("探测成功 → 明确说连接正常", async () => {
