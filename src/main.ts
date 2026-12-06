@@ -204,6 +204,7 @@ export default class DshPlugin extends Plugin {
         editorCallback: (editor: Editor) => new InlineEditModal(this.app, this.runtime, editor).open(),
       });
       this.addSettingTab(new DshSettingTab(this.app, this));
+      this.lastFocusRefindAt = Date.now();
       this.registerDomEvent(window, "focus", () => {
         if (this.disposed || runtime.muxState === "connected") return;
         const now = Date.now();
@@ -287,14 +288,24 @@ export default class DshPlugin extends Plugin {
     if (configuredOk && (await configuredOk)) return null; // 配置地址可用：无需换
     // 与 candidateDshUrls 同一条纪律：本地端口发现只对 loopback 成立。
     // 用户若刻意配了远端 DSH，绝不能用本机随机端口把它顶掉。
-    const discovered = isLoopbackUrl(configuredUrl)
-      ? await discoverDshUrls({ scan: allowScan }).catch(() => [] as string[])
+    const loopback = isLoopbackUrl(configuredUrl);
+    // Stage 1：L1 静态候选（19387/3080）+ L2 零扫描快速发现（/proc/net/tcp 或 0.2.1 Cookie）
+    const fastDiscovered = loopback
+      ? (await discoverDshUrls({ scan: false }).catch(() => [] as string[])).filter((url) => !sameUrl(url, configuredUrl))
       : [];
-    // candidateDshUrls 已剔除配置地址；这里只需把「动态发现里等于配置地址」的项去掉。
-    const candidates = [
-      ...new Set([...discovered.filter((url) => !sameUrl(url, configuredUrl)), ...candidateDshUrls(configuredUrl)]),
-    ];
-    return firstReachableDshUrl(candidates, (url) => this.probeDshUrl(url));
+    const stage1Candidates = [...new Set([...candidateDshUrls(configuredUrl), ...fastDiscovered])];
+    const stage1Hit = await firstReachableDshUrl(stage1Candidates, (url) => this.probeDshUrl(url));
+    if (stage1Hit !== null || !allowScan || !loopback) return stage1Hit;
+
+    // Stage 2：Stage 1 全部不可达（如残留陈旧 0.2.1 死 Cookie 端口）且允许扫描时，
+    // 跳过 Cookie/proc 直接跑 L3 临时端口扫描，并剔除配置地址与已探测过的 Stage 1 候选。
+    const scanned = await discoverDshUrls({ cookieFilePaths: [], procNetTcpPaths: [], scan: true }).catch(
+      () => [] as string[]
+    );
+    const stage2Candidates = [...new Set(scanned)].filter(
+      (url) => !sameUrl(url, configuredUrl) && !stage1Candidates.some((seen) => sameUrl(seen, url))
+    );
+    return firstReachableDshUrl(stage2Candidates, (url) => this.probeDshUrl(url));
   }
 
   /** 启动后后台连接引导：先探已保存地址，不通且为 loopback 时再发起快速发现并原地热切换。 */
@@ -303,7 +314,12 @@ export default class DshPlugin extends Plugin {
       const ok = await this.probeDshUrl(configuredUrl);
       if (this.disposed || !sameUrl(this.runtime.client.baseUrlForTest, configuredUrl)) return;
       if (ok) {
-        this.runtime.manager.refresh().catch((err) => console.error("[dsh-bridge] 会话列表拉取失败:", err));
+        this.runtime.manager
+          .refresh()
+          .then(() => {
+            if (!this.disposed) this.notifyConnectionListeners();
+          })
+          .catch((err) => console.error("[dsh-bridge] 会话列表拉取失败:", err));
         return;
       }
       const found = await this.findWorkingDshUrl(configuredUrl, true);
@@ -328,11 +344,17 @@ export default class DshPlugin extends Plugin {
     await this.settings.save().catch(() => {
       // 落盘失败不影响本次会话：内存与已切换的连接都已是新地址
     });
+    if (this.disposed) return;
     this.notifyConnectionListeners();
     if (opts?.notify) {
       new Notice(i18n.t("settings.dshUrlAutoSwitched", { url: newUrl, previous }));
     }
-    runtime.manager.refresh().catch((err) => console.error("[dsh-bridge] 换端口后刷新会话列表失败:", err));
+    runtime.manager
+      .refresh()
+      .then(() => {
+        if (!this.disposed) this.notifyConnectionListeners();
+      })
+      .catch((err) => console.error("[dsh-bridge] 换端口后刷新会话列表失败:", err));
   }
 
   /** 手动重连（供聊天区「重新连接」按钮调用）：立刻解除冷却，优先探当前地址，再走快速端口发现。 */
@@ -350,7 +372,12 @@ export default class DshPlugin extends Plugin {
           if (this.disposed) return false;
           if (staleOrConnected()) return true;
           runtime.mux.start();
-          runtime.manager.refresh().catch((err) => console.error("[dsh-bridge] 重连刷新会话列表失败:", err));
+          runtime.manager
+            .refresh()
+            .then(() => {
+              if (!this.disposed) this.notifyConnectionListeners();
+            })
+            .catch((err) => console.error("[dsh-bridge] 重连刷新会话列表失败:", err));
           return true;
         }
         if (this.disposed) return false;
@@ -451,6 +478,9 @@ export default class DshPlugin extends Plugin {
       leaf = right;
     }
     await workspace.revealLeaf(leaf);
+    if (leaf.view instanceof DshChatView) {
+      leaf.view.maybeShowNextApproval();
+    }
   }
 
   onunload(): void {

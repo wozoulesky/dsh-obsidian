@@ -9,6 +9,7 @@ const state = vi.hoisted(() => ({
   domListeners: [] as Array<{ target: unknown; type: string; handler: () => void }>,
   leaves: [] as Array<{ view: unknown }>,
   savedData: [] as unknown[],
+  discoverOverride: null as ((opts?: { scan?: boolean; cookieFilePaths?: string[]; procNetTcpPaths?: string[] }) => Promise<string[]>) | null,
   initialSettings: {
     dshUrl: "http://127.0.0.1:3080",
     inlineEditSessionId: "inline-s1",
@@ -171,9 +172,19 @@ vi.mock("../src/transport/muxStream", () => {
   return { RemoteMuxTransport, RemoteStreamError, RemoteStreamCarrierError };
 });
 
+vi.mock("../src/core/diagnose", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/core/diagnose")>();
+  return {
+    ...actual,
+    discoverDshUrls: (opts?: Parameters<typeof actual.discoverDshUrls>[0]) =>
+      state.discoverOverride ? state.discoverOverride(opts) : actual.discoverDshUrls(opts),
+  };
+});
+
 import DshPlugin from "../src/main";
 import { REFIND_FAILURES, REFIND_MAX_MISSES } from "../src/core/refind";
 import { SessionManager } from "../src/core/sessionManager";
+import { DshChatView } from "../src/ui/chatView";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
@@ -189,6 +200,7 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     state.domListeners.length = 0;
     state.leaves = [];
     state.savedData.length = 0;
+    state.discoverOverride = null;
     state.muxInstances.length = 0;
     state.initialSettings = { dshUrl: "http://127.0.0.1:3080", inlineEditSessionId: "inline-s1" };
     refreshSpy = vi.spyOn(SessionManager.prototype, "refresh").mockResolvedValue(undefined);
@@ -332,8 +344,9 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     await flush();
     expect(findSpy).not.toHaveBeenCalled();
 
-    // 断开后首次 focus 立即解除冷却并扫描
-    let nowMs = 10_000;
+    // 断开后首次 focus 立即解除冷却并扫描（相对 onload 之后 10s，不受启动防抖窗口限制）
+    const baseNow = Date.now();
+    let nowMs = baseNow + 10_000;
     vi.spyOn(Date, "now").mockImplementation(() => nowMs);
     mux.onState?.("reconnecting");
     focusListener?.handler();
@@ -341,13 +354,13 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     expect(findSpy).toHaveBeenCalledTimes(1);
 
     // 5s 节流窗内再次 focus 不重复扫描
-    nowMs = 12_000;
+    nowMs = baseNow + 12_000;
     focusListener?.handler();
     await flush();
     expect(findSpy).toHaveBeenCalledTimes(1);
 
     // 超过 5s 后再次 focus 放行
-    nowMs = 15_500;
+    nowMs = baseNow + 15_500;
     focusListener?.handler();
     await flush();
     expect(findSpy).toHaveBeenCalledTimes(2);
@@ -484,6 +497,150 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     resolveRetryScanB("http://127.0.0.1:54444");
     await expect(retryB).resolves.toBe(true);
     expect(applySpy).not.toHaveBeenCalled();
+
+    plugin.onunload();
+  });
+
+  it("findWorkingDshUrl 两阶段发现：Stage 1 L1 静态候选命中时不触发 L3 扫描", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    vi.spyOn(plugin, "probeDshUrl").mockImplementation(async (url) => url === "http://127.0.0.1:19387");
+    const discoverCalls: Array<Record<string, unknown> | undefined> = [];
+    state.discoverOverride = async (opts) => {
+      discoverCalls.push(opts as Record<string, unknown> | undefined);
+      return [];
+    };
+
+    await plugin.onload();
+    await flush();
+    discoverCalls.length = 0;
+
+    const found = await plugin.findWorkingDshUrl("http://127.0.0.1:3080", true);
+    expect(found).toBe("http://127.0.0.1:19387");
+    expect(discoverCalls.every((c) => c?.scan === false)).toBe(true);
+    expect(discoverCalls.some((c) => c?.scan === true)).toBe(false);
+
+    plugin.onunload();
+  });
+
+  it("findWorkingDshUrl 两阶段发现与 tryRefindDshUrl：Stage 1 返回陈旧 0.2.1 死端口时，Stage 2 仍跳过 Cookie/proc 扫描并命中 0.2.2 真实端口", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    const probedUrls: string[] = [];
+    vi.spyOn(plugin, "probeDshUrl").mockImplementation(async (url) => {
+      probedUrls.push(url);
+      return url === "http://127.0.0.1:56516";
+    });
+    const discoverCalls: Array<Record<string, unknown> | undefined> = [];
+    state.discoverOverride = async (opts) => {
+      discoverCalls.push(opts as Record<string, unknown> | undefined);
+      if (opts?.scan === false) return ["http://127.0.0.1:51111"]; // 陈旧 0.2.1 Cookie 死端口
+      return ["http://127.0.0.1:51111", "http://127.0.0.1:19387", "http://127.0.0.1:56516"];
+    };
+
+    await plugin.onload();
+    await flush();
+
+    // bootstrapConnection 应已穿过陈旧 Cookie 死端口找到 56516
+    expect(plugin.settings.values.dshUrl).toBe("http://127.0.0.1:56516");
+    expect(discoverCalls).toEqual([
+      { scan: false },
+      { cookieFilePaths: [], procNetTcpPaths: [], scan: true },
+    ]);
+
+    // 复测 tryRefindDshUrl：断开后连续拒绝触发自愈，同样应经过 Stage 2 切到新端口
+    discoverCalls.length = 0;
+    probedUrls.length = 0;
+    vi.spyOn(plugin, "probeDshUrl").mockImplementation(async (url) => {
+      probedUrls.push(url);
+      return url === "http://127.0.0.1:57777";
+    });
+    state.discoverOverride = async (opts) => {
+      discoverCalls.push(opts as Record<string, unknown> | undefined);
+      if (opts?.scan === false) return ["http://127.0.0.1:51111"];
+      return ["http://127.0.0.1:51111", "http://127.0.0.1:19387", "http://127.0.0.1:57777"];
+    };
+
+    const mux = state.muxInstances[0];
+    for (let i = 0; i < REFIND_FAILURES; i++) {
+      mux.onRefused?.();
+    }
+    await flush();
+    await flush();
+
+    expect(plugin.settings.values.dshUrl).toBe("http://127.0.0.1:57777");
+    expect(discoverCalls).toEqual([
+      { scan: false },
+      { cookieFilePaths: [], procNetTcpPaths: [], scan: true },
+    ]);
+    // Stage 2 不重复探测 Stage 1 已探过的 51111 与 19387
+    expect(probedUrls.filter((u) => u === "http://127.0.0.1:51111")).toHaveLength(1);
+    expect(probedUrls.filter((u) => u === "http://127.0.0.1:19387")).toHaveLength(1);
+
+    plugin.onunload();
+  });
+
+  it("onload 初始化 lastFocusRefindAt，刚启动 5s 内的 window focus 不会重复触发并行端口扫描", async () => {
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now);
+
+    const plugin = new DshPlugin(null as never, null as never);
+    vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(false);
+    const findSpy = vi.spyOn(plugin, "findWorkingDshUrl").mockResolvedValue(null);
+
+    await plugin.onload();
+    await flush();
+    expect(findSpy).toHaveBeenCalledTimes(1); // 仅 bootstrapConnection 调用一次
+
+    // 启动后 200ms 发生 window focus：应在节流窗内被拦住
+    vi.spyOn(Date, "now").mockReturnValue(now + 200);
+    const focusListener = state.domListeners.find((d) => d.type === "focus");
+    focusListener?.handler();
+    await flush();
+    expect(findSpy).toHaveBeenCalledTimes(1);
+
+    plugin.onunload();
+  });
+
+  it("applyBaseUrl 在 settings.save() 挂起期间被卸载时，不再发通知或刷新会话列表", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
+    await plugin.onload();
+    await flush();
+
+    let resolveSave!: () => void;
+    vi.spyOn(plugin.settings, "save").mockImplementationOnce(
+      () => new Promise<void>((resolve) => (resolveSave = resolve))
+    );
+    const connListener = vi.fn();
+    plugin.runtime.onConnectionChange(connListener);
+    refreshSpy.mockClear();
+    state.notices.length = 0;
+
+    const applyPromise = plugin.applyBaseUrl("http://127.0.0.1:53999", plugin.runtime.i18n, {
+      notify: true,
+      previous: "http://127.0.0.1:3080",
+    });
+    plugin.onunload();
+    resolveSave();
+    await applyPromise;
+
+    expect(connListener).not.toHaveBeenCalled();
+    expect(state.notices).toHaveLength(0);
+    expect(refreshSpy).not.toHaveBeenCalled();
+  });
+
+  it("activateView 在 revealLeaf 后触发 DshChatView.maybeShowNextApproval()", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
+    await plugin.onload();
+    await flush();
+
+    const fakeChatView = Object.create(DshChatView.prototype) as DshChatView;
+    const checkSpy = vi.fn();
+    fakeChatView.maybeShowNextApproval = checkSpy;
+    state.leaves = [{ view: fakeChatView }];
+
+    await plugin.activateView();
+    expect(checkSpy).toHaveBeenCalledTimes(1);
 
     plugin.onunload();
   });

@@ -23,7 +23,7 @@
 - **Obsidian ≥ 1.7.2，且必须是桌面版**。两条限制来源不同，别混：
   - `1.7.2` 是 Obsidian **版本**要求（侧栏 `revealLeaf` 等 API）。更低版本请升级 Obsidian。
   - 「桌面版」是 Obsidian **客户端形态**要求，与版本无关：插件要读 `~/.dsh/.credentials.yaml` 的 secret 来签认证 cookie，移动端没有 Node 文件系统能力，签不出 cookie，因此 `isDesktopOnly: true`。
-  - **这不限制 DSH 侧的启动方式**：认证用的是 `~/.dsh/.credentials.yaml` 里同一个 `client-connection/browser-session` secret，与 DSH 以桌面 App 还是 `dsh web` 启动无关；`3080`（`dsh web` 默认端口）已作为内建静态候选第一位。桌面 App 已完整真机验证；`dsh web` 走同一条认证与协议路径，但**未单独端到端实测**（见下方兼容性表）。
+  - **这不限制 DSH 侧的启动方式**：认证用的是 `~/.dsh/.credentials.yaml` 里同一个 `client-connection/browser-session` secret，与 DSH 以桌面 App 还是 `dsh web` 启动无关；`19387` 与 `3080`（`dsh web` 默认端口）已作为内建静态候选（按 `19387 / 3080` 顺序探测）。桌面 App 已完整真机验证；`dsh web` 走同一条认证与协议路径，但**未单独端到端实测**（见下方兼容性表）。
 
 ## 功能
 
@@ -116,7 +116,7 @@ npm test       # 单元测试
 | **0.2.2 线**（对照 `0.2.2-rc.5` 源码与协议核查） | 0.2.0+（当前分支） | ✅ **支持（源码与协议核查 + 单测通过；发版前待补 Obsidian 真机全链路验收）**：适配无磁盘 Cookie 下的零外部命令多级端口发现（已保存地址 → 静态 `19387`/`3080` → Linux `/proc/net/tcp` + 兼容 0.2.1 Cookie 库 → 256 并发滑动窗口回环临时端口扫描 + `HEAD /` 401 指纹 + 重签 `session/list`）、批量 `projection.changes` 控制帧、`session/follow` `activate` 能力协商与 `session/attachment` `ImageAttachmentRef` 契约 |
 | **0.2.0 / 0.2.1 线**（已在 `0.2.0-rc.2` 验证） | 0.1.8+ | ✅ **协议层真机验证 + Obsidian 内界面验收均通过**（2026-10-01）：用插件自身代码直连运行中的 0.2.0-rc.2（真实 HTTP + WebSocket），认证、18 个 RPC 端点、`$events`/`session/control`/`session/follow` 三条流全部通过；并在真实 Obsidian 1.13.7 中验收了 @提及、流式输出、审批写文件、内联编辑 diff 与端口自动探测。0.2.1 起桌面 App 每次启动分配随机端口（`dsh web` 仍默认 3080），插件现已兼容 Cookie 库与零命令回环扫描双路径发现。逐条核对记录与验证边界见 [docs/dsh-0.2-compat-audit-2026-10-01.md](docs/dsh-0.2-compat-audit-2026-10-01.md)（其中端口结论已标注过期说明） |
 | **0.1.5 线**（已在 `0.1.5-rc.1` 验证） | 0.1.6+（含 0.1.7） | ✅ **真机验收通过**（2026-09-13）：流式输出、审批弹窗、内联编辑 diff、断线重连 |
-| **`dsh web` 启动方式**（默认端口 3080） | 0.2.0+ | ⚠️ **未单独端到端实测**。认证、RPC 信封、WS 帧协议与桌面 App 完全相同（共用 `~/.dsh/.credentials.yaml` 里同一个 `client-connection/browser-session` secret），`3080` 已是内建静态候选第一位，因此预期可用；但截至 0.2.0 没有在真实 `dsh web` 实例上跑过完整验收。遇到问题请提 issue。 |
+| **`dsh web` 启动方式**（默认端口 3080） | 0.2.0+ | ⚠️ **未单独端到端实测**。认证、RPC 信封、WS 帧协议与桌面 App 完全相同（共用 `~/.dsh/.credentials.yaml` 里同一个 `client-connection/browser-session` secret），`19387` 与 `3080` 已作为内建静态候选（按 `19387 / 3080` 顺序探测），因此预期可用；但截至 0.2.0 没有在真实 `dsh web` 实例上跑过完整验收。遇到问题请提 issue。 |
 | **0.1.2 线**（`0.1.2-rc.1`、`0.1.2`） | 0.1.5+ | ✅ **支持**——本插件最初适配的契约。0.1.6+ 通过能力探测继续兼容：0.1.5 的流式通道按字段请求，服务端拒绝则自动去参重试。真机验收于插件 0.1.5 完成，此后由单测保持 |
 | 0.1.2 之前（如 `0.1.0-rc.6`） | ≤ 0.1.4 | ❌ **不支持**——返回 401/404。请升级 DSH，或继续使用插件 0.1.4 |
 | 比 0.2.3 更新的 DSH（0.3+） | 最新插件 | ⚠️ **未验证**——DSH 迭代频繁，此前已多次演进部分端点与会话通道契约（0.1.2 → 0.1.5 → 0.2.2 → 0.2.3）。升级 DSH 后面板异常时，请先确认插件是否已更新 |
