@@ -947,10 +947,24 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
     expect(content.allText()).toContain("read_file（执行中）");
     expect(content.allText()).toContain("📎 添加图片");
 
+    // 模拟用户向上翻看历史（未在底部）：切语言不应提前摘空 DOM 导致跳回底部
+    const msgEl = content.findByClass("dsh-chat-messages")[0];
+    const nodesEl = content.findByClass("dsh-chat-nodes")[0];
+    msgEl.clientHeight = 200;
+    msgEl.scrollTop = 40;
+    Object.defineProperty(msgEl, "scrollHeight", {
+      configurable: true,
+      get() {
+        // 如果 DOM 在量取前被提前掏空，高度会塌缩回 0（模拟真实浏览器塌缩成 atBottom=true）
+        return nodesEl.children.length > 0 ? 800 : 0;
+      },
+    });
+
     // 切换为英文并原地刷新
     runtime.i18n = new I18n({}, "en");
     view.refreshLanguage();
 
+    expect(msgEl.scrollTop).toBe(40);
     const textAfter = content.allText();
     expect(textAfter).toContain("New");
     expect(textAfter).toContain("Stop");

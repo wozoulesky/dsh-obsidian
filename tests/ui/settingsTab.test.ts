@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_STRINGS, EN_STRINGS, I18n, type LanguageSetting } from "../../src/i18n";
-import { mockButtonOnClick, mockDropdownOnChange, mockNotices, mockTextOnChange, resetMockSettingHandlers } from "../mocks/obsidian";
+import { mockButtonOnClick, mockDropdownOnChange, mockModals, mockNotices, mockTextOnChange, resetMockSettingHandlers } from "../mocks/obsidian";
 import { DshSettingTab } from "../../src/ui/settingsTab";
 import type { DshPluginSettings } from "../../src/settings";
 
@@ -268,6 +268,7 @@ describe("设置写入路径（TASK-028 项 1）", () => {
 describe("语言切换下拉与按当前语言导出 i18n 模板", () => {
   beforeEach(() => {
     resetMockSettingHandlers();
+    mockModals.length = 0;
     mockNotices.length = 0;
   });
 
@@ -335,6 +336,48 @@ describe("语言切换下拉与按当前语言导出 i18n 模板", () => {
     tab.display();
     await mockButtonOnClick[1]();
     expect(JSON.parse(written[1]?.content ?? "{}")).toEqual(DEFAULT_STRINGS);
+  });
+
+  it("vault 根目录已存在 dsh-bridge.i18n.json 时先弹确认弹窗：取消不覆写，确认后按当前语言覆盖", async () => {
+    const written: Array<{ path: string; content: string }> = [];
+    const plugin = {
+      ...fakePlugin(),
+      app: {
+        vault: {
+          adapter: {
+            exists: vi.fn(async (path: string) => path === "dsh-bridge.i18n.json"),
+            write: vi.fn(async (path: string, content: string) => {
+              written.push({ path, content });
+            }),
+          },
+        },
+      },
+    };
+    plugin.runtime.i18n = new I18n({}, "en");
+    const tab = new DshSettingTab(null as never, plugin as never);
+    tab.display();
+
+    // 点击「导出」：文件已存在 → 不直接写盘，而是弹出确认弹窗
+    await mockButtonOnClick[1]();
+    expect(written).toHaveLength(0);
+    expect(mockModals).toHaveLength(1);
+    const modal1 = mockModals[0];
+    expect((modal1.contentEl as unknown as { allText(): string }).allText()).toContain("dsh-bridge.i18n.json");
+
+    // 点击弹窗里的「取消」（倒数第 2 个按钮）→ 关闭且不写盘
+    await mockButtonOnClick.at(-2)?.();
+    expect(modal1.closed).toBe(1);
+    expect(written).toHaveLength(0);
+
+    // 再次点击「导出」并点击「覆盖」（最后一个按钮）→ 写入英文模板并弹完成提示
+    await mockButtonOnClick[1]();
+    expect(mockModals).toHaveLength(2);
+    await mockButtonOnClick.at(-1)?.();
+    expect(mockModals[1].closed).toBe(1);
+    expect(written).toHaveLength(1);
+    expect(written[0]?.path).toBe("dsh-bridge.i18n.json");
+    expect(JSON.parse(written[0]?.content ?? "{}")).toEqual(EN_STRINGS);
+    expect(mockNotices.at(-1)).toBe(EN_STRINGS["settings.exportI18nDone"]);
   });
 
   it("存在外部覆盖文件时，设置页语言与导出描述明确提示覆盖文件路径", () => {

@@ -1,7 +1,42 @@
-import { App, Notice, PluginSettingTab, Setting, type SettingDefinitionItem } from "obsidian";
+import { App, Modal, Notice, PluginSettingTab, Setting, type SettingDefinitionItem } from "obsidian";
 import { probeDshConnection } from "../core/diagnose";
 import { builtinStrings, resolveLanguageSetting, type I18nParams } from "../i18n";
 import type DshPlugin from "../main";
+
+const I18N_EXPORT_PATH = "dsh-bridge.i18n.json";
+
+class ConfirmOverwriteI18nModal extends Modal {
+  private confirmed = false;
+
+  constructor(
+    app: App,
+    private path: string,
+    private t: (key: string, params?: I18nParams) => string,
+    private onConfirm: () => Promise<void>
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.confirmed = false;
+    this.contentEl.empty();
+    this.titleEl.setText(this.t("settings.exportOverwriteTitle"));
+    this.contentEl.createEl("p").setText(this.t("settings.exportOverwriteDesc", { path: this.path }));
+    new Setting(this.contentEl)
+      .addButton((b) => b.setButtonText(this.t("settings.exportOverwriteCancel")).onClick(() => this.close()))
+      .addButton((b) =>
+        b
+          .setButtonText(this.t("settings.exportOverwriteConfirm"))
+          .setCta()
+          .onClick(async () => {
+            if (this.confirmed) return;
+            this.confirmed = true;
+            this.close();
+            await this.onConfirm();
+          })
+      );
+  }
+}
 
 export class DshSettingTab extends PluginSettingTab {
   constructor(app: App, private plugin: DshPlugin) {
@@ -48,9 +83,28 @@ export class DshSettingTab extends PluginSettingTab {
 
   private async exportTemplate(): Promise<void> {
     const t = (key: string, params?: I18nParams) => this.plugin.runtime.i18n.t(key, params);
+    const adapter = this.plugin.app.vault.adapter;
+    let exists = false;
+    if (typeof adapter.exists === "function") {
+      try {
+        exists = await adapter.exists(I18N_EXPORT_PATH);
+      } catch (err) {
+        new Notice(t("settings.exportI18nFailed", { message: err instanceof Error ? err.message : String(err) }));
+        return;
+      }
+    }
+    if (exists) {
+      new ConfirmOverwriteI18nModal(this.app, I18N_EXPORT_PATH, t, () => this.writeTemplate(I18N_EXPORT_PATH)).open();
+      return;
+    }
+    await this.writeTemplate(I18N_EXPORT_PATH);
+  }
+
+  private async writeTemplate(path: string): Promise<void> {
+    const t = (key: string, params?: I18nParams) => this.plugin.runtime.i18n.t(key, params);
     try {
       const table = builtinStrings(this.plugin.runtime.i18n.lang);
-      await this.plugin.app.vault.adapter.write("dsh-bridge.i18n.json", JSON.stringify(table, null, 2));
+      await this.plugin.app.vault.adapter.write(path, JSON.stringify(table, null, 2));
       new Notice(t("settings.exportI18nDone"));
     } catch (err) {
       new Notice(t("settings.exportI18nFailed", { message: err instanceof Error ? err.message : String(err) }));

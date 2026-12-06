@@ -14,6 +14,7 @@ const state = vi.hoisted(() => ({
   apiVersion187: true,
   overrideFiles: {} as Record<string, string>,
   statusBarTexts: [] as string[],
+  ribbonAriaLabels: [] as string[],
   initialSettings: {
     dshUrl: "http://127.0.0.1:3080",
     inlineEditSessionId: "inline-s1",
@@ -67,8 +68,14 @@ vi.mock("obsidian", () => {
     registerView(type: string) {
       state.viewsRegistered.push(type);
     }
-    addRibbonIcon() {
+    addRibbonIcon(_icon: string, title: string) {
       state.ribbonIconsAdded += 1;
+      state.ribbonAriaLabels.push(title);
+      return {
+        setAttribute: vi.fn((name: string, value: string) => {
+          if (name === "aria-label") state.ribbonAriaLabels.push(value);
+        }),
+      };
     }
     addCommand(cmd: { id: string }) {
       state.commandsAdded.push(cmd.id);
@@ -216,6 +223,7 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     state.apiVersion187 = true;
     state.overrideFiles = {};
     state.statusBarTexts.length = 0;
+    state.ribbonAriaLabels.length = 0;
     state.muxInstances.length = 0;
     state.initialSettings = { dshUrl: "http://127.0.0.1:3080", inlineEditSessionId: "inline-s1" };
     refreshSpy = vi.spyOn(SessionManager.prototype, "refresh").mockResolvedValue(undefined);
@@ -703,27 +711,40 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     plugin.onunload();
   });
 
-  it("Obsidian < 1.8.7 无 getLanguage 时回退读取 window.localStorage.language，且设置页手动语言覆盖宿主语言", async () => {
+  it("Obsidian < 1.8.7 无 getLanguage 时回退读取 window.localStorage.language（缺键默认英文），且设置页手动语言覆盖宿主语言", async () => {
     const origWindow = (globalThis as { window?: unknown }).window;
+    let storedLanguage: string | null = null;
     Object.defineProperty(globalThis, "window", {
       configurable: true,
       writable: true,
       value: {
         localStorage: {
-          getItem: (key: string) => (key === "language" ? "en" : null),
+          getItem: (key: string) => (key === "language" ? storedLanguage : null),
         },
       },
     });
     try {
       state.apiVersion187 = false;
       state.hostLanguage = "zh"; // <1.8.7 分支不得调用它
-      const plugin = new DshPlugin(null as never, null as never);
-      vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
-      await plugin.onload();
-      expect(plugin.runtime.i18n.lang).toBe("en");
-      plugin.onunload();
 
-      // 若用户手动锁定 zh，则即使宿主是 en 也显示 zh
+      // 场景 1：老版 Obsidian 从未改过语言（localStorage 无 language 键）→ 宿主默认英文，插件应显示英文
+      storedLanguage = null;
+      const pluginDefaultEn = new DshPlugin(null as never, null as never);
+      vi.spyOn(pluginDefaultEn, "probeDshUrl").mockResolvedValue(true);
+      await pluginDefaultEn.onload();
+      expect(pluginDefaultEn.runtime.i18n.lang).toBe("en");
+      pluginDefaultEn.onunload();
+
+      // 场景 2：老版 Obsidian 显式切过中文（localStorage.language === "zh"）→ 显示中文
+      storedLanguage = "zh";
+      const pluginStoredZh = new DshPlugin(null as never, null as never);
+      vi.spyOn(pluginStoredZh, "probeDshUrl").mockResolvedValue(true);
+      await pluginStoredZh.onload();
+      expect(pluginStoredZh.runtime.i18n.lang).toBe("zh");
+      pluginStoredZh.onunload();
+
+      // 场景 3：若用户手动锁定 zh，即使宿主是默认英文也显示 zh
+      storedLanguage = null;
       state.initialSettings = { dshUrl: "http://127.0.0.1:3080", language: "zh" };
       const pluginZh = new DshPlugin(null as never, null as never);
       vi.spyOn(pluginZh, "probeDshUrl").mockResolvedValue(true);
@@ -739,7 +760,7 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     }
   });
 
-  it("reloadLanguage 原地替换 runtime.i18n、刷新状态栏与打开的聊天视图，有外部覆盖文件时弹提示", async () => {
+  it("reloadLanguage 原地替换 runtime.i18n、刷新状态栏、ribbon 提示与打开的聊天视图，有外部覆盖文件时弹提示", async () => {
     const plugin = new DshPlugin(null as never, null as never);
     vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
     await plugin.onload();
@@ -747,6 +768,7 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
 
     state.muxInstances[0].onState?.("connected");
     expect(state.statusBarTexts.at(-1)).toBe("DSH 已连接");
+    expect(state.ribbonAriaLabels.at(-1)).toBe("打开 DSH 面板");
 
     const refreshLanguage = vi.fn();
     state.leaves = [{ view: { refreshLanguage } }];
@@ -755,6 +777,7 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     await plugin.reloadLanguage();
     expect(plugin.runtime.i18n.lang).toBe("en");
     expect(state.statusBarTexts.at(-1)).toBe("DSH connected");
+    expect(state.ribbonAriaLabels.at(-1)).toBe("Open DSH panel");
     expect(refreshLanguage).toHaveBeenCalledTimes(1);
     expect(state.notices).toHaveLength(0);
 

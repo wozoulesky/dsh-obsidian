@@ -557,8 +557,8 @@ export class DshChatView extends ItemView {
     if (this.runningEl) this.runningEl.setText(t("chat.running"));
     this.syncRetryButtons();
     this.input?.refreshLanguage();
-    for (const cached of this.nodeCache.values()) cached.el.remove();
-    this.nodeCache.clear();
+    // 只令节点签名失效而不提前摘 DOM：让 renderNow() 先量取真实滚动位置（避免塌缩成 atBottom 跳底），再逐个原位重建。
+    for (const cached of this.nodeCache.values()) cached.sig = "";
     this.metricsText = null;
     this.todosSig = null;
     this.modelSig = null;

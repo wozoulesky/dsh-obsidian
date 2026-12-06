@@ -189,6 +189,10 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "settings.exportI18nButton": "导出",
   "settings.exportI18nDone": "已导出 dsh-bridge.i18n.json 到 vault 根目录，翻译后重载插件生效",
   "settings.exportI18nFailed": "导出失败：{message}",
+  "settings.exportOverwriteTitle": "覆盖已有翻译文件？",
+  "settings.exportOverwriteDesc": "vault 根目录已存在 {path}，继续导出将覆盖你当前的自定义翻译。",
+  "settings.exportOverwriteCancel": "取消",
+  "settings.exportOverwriteConfirm": "覆盖导出",
 
   // 连接诊断（把 401/404/ECONNREFUSED 这类原始错误码翻译成可执行结论；见 src/core/diagnose.ts）
   "settings.diagnoseName": "诊断连接",
@@ -386,6 +390,10 @@ export const EN_STRINGS: Record<string, string> = {
   "settings.exportI18nButton": "Export",
   "settings.exportI18nDone": "Exported dsh-bridge.i18n.json to the vault root. Changes take effect after reloading the plugin",
   "settings.exportI18nFailed": "Export failed: {message}",
+  "settings.exportOverwriteTitle": "Overwrite existing translation file?",
+  "settings.exportOverwriteDesc": "{path} already exists in your vault root. Continuing will overwrite your current custom translations.",
+  "settings.exportOverwriteCancel": "Cancel",
+  "settings.exportOverwriteConfirm": "Overwrite",
 
   // Connection diagnostics (translates raw errors like 401/404/ECONNREFUSED into actionable conclusions; see src/core/diagnose.ts)
   "settings.diagnoseName": "Diagnose connection",

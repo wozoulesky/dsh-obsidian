@@ -45,6 +45,7 @@ export default class DshPlugin extends Plugin {
   settings = new DshSettings(this);
   runtime!: DshRuntime;
   statusBarEl!: HTMLElement;
+  private ribbonEl: HTMLElement | null = null;
   /** 两条全局长流的生命周期（onload 创建，onunload stop）。 */
   private globalStreams: GlobalStreams | null = null;
 
@@ -172,7 +173,7 @@ export default class DshPlugin extends Plugin {
       );
 
       this.registerView(VIEW_TYPE_DSH_CHAT, (leaf: WorkspaceLeaf) => new DshChatView(leaf, runtime));
-      this.addRibbonIcon("bot", runtime.i18n.t("main.openPanel"), () => void this.activateView());
+      this.ribbonEl = this.addRibbonIcon("bot", runtime.i18n.t("main.openPanel"), () => void this.activateView());
       this.addCommand({ id: "open-panel", name: runtime.i18n.t("main.openPanel"), callback: () => void this.activateView() });
       this.addCommand({
         id: "new-session",
@@ -302,12 +303,17 @@ export default class DshPlugin extends Plugin {
     return firstReachableDshUrl(stage2Candidates, (url) => this.probeDshUrl(url));
   }
 
-  /** 读取 Obsidian 宿主语言：1.8.7+ 走官方 getLanguage()，更老版本兜底读 localStorage.language。 */
+  /**
+   * 读取 Obsidian 宿主语言：1.8.7+ 走官方 getLanguage()；
+   * 更老版本兜底读 localStorage.language——Obsidian 仅在用户主动切换过语言后才写入该键，
+   * 键缺失代表宿主流水线默认的英文界面；仅当拿不到 localStorage 或读抛错时回落 undefined（默认中文）。
+   */
   private readHostLanguage(): string | undefined {
     if (requireApiVersion("1.8.7")) return getLanguage();
     try {
       const storage = typeof window !== "undefined" ? window.localStorage : undefined;
-      return storage?.getItem("language") ?? undefined;
+      if (!storage) return undefined;
+      return storage.getItem("language") || "en";
     } catch {
       return undefined;
     }
@@ -345,6 +351,7 @@ export default class DshPlugin extends Plugin {
     const nextI18n = await this.loadCurrentI18n();
     if (this.disposed || !this.runtime || epoch !== this.languageEpoch) return;
     this.runtime.i18n = nextI18n;
+    this.ribbonEl?.setAttribute?.("aria-label", nextI18n.t("main.openPanel"));
     this.updateStatusBar();
     for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_DSH_CHAT)) {
       const view = leaf.view as { refreshLanguage?: () => void };
@@ -563,6 +570,7 @@ export default class DshPlugin extends Plugin {
 
   onunload(): void {
     this.disposed = true;
+    this.ribbonEl = null;
     for (const dispose of this.disposers) dispose();
     this.disposers = [];
     this.connectionListeners.clear();
