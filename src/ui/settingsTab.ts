@@ -1,6 +1,6 @@
 import { App, Notice, PluginSettingTab, Setting, type SettingDefinitionItem } from "obsidian";
 import { probeDshConnection } from "../core/diagnose";
-import { DEFAULT_STRINGS, type I18nParams } from "../i18n";
+import { builtinStrings, resolveLanguageSetting, type I18nParams } from "../i18n";
 import type DshPlugin from "../main";
 
 export class DshSettingTab extends PluginSettingTab {
@@ -34,6 +34,53 @@ export class DshSettingTab extends PluginSettingTab {
         ? t("settings.diagnoseFailed", { hint: t(outcome.hintKey), detail: outcome.detail })
         : t("settings.diagnoseUnknown", { detail: outcome.detail })
     );
+  }
+
+  private languageDesc(t: (key: string, params?: I18nParams) => string): string {
+    const source = this.plugin.runtime.i18n.overrideSource;
+    return source ? t("settings.languageDescWithOverride", { path: source }) : t("settings.languageDesc");
+  }
+
+  private exportI18nDesc(t: (key: string, params?: I18nParams) => string): string {
+    const source = this.plugin.runtime.i18n.overrideSource;
+    return source ? t("settings.exportI18nDescWithOverride", { path: source }) : t("settings.exportI18nDesc");
+  }
+
+  private async exportTemplate(): Promise<void> {
+    const t = (key: string, params?: I18nParams) => this.plugin.runtime.i18n.t(key, params);
+    try {
+      const table = builtinStrings(this.plugin.runtime.i18n.lang);
+      await this.plugin.app.vault.adapter.write("dsh-bridge.i18n.json", JSON.stringify(table, null, 2));
+      new Notice(t("settings.exportI18nDone"));
+    } catch (err) {
+      new Notice(t("settings.exportI18nFailed", { message: err instanceof Error ? err.message : String(err) }));
+    }
+  }
+
+  private async applyLanguageChange(rawValue: unknown, rerenderLegacy: boolean): Promise<void> {
+    const next = resolveLanguageSetting(rawValue);
+    if (this.plugin.settings.values.language === next) return;
+    this.plugin.settings.values.language = next;
+    try {
+      await this.plugin.settings.save();
+    } catch (err) {
+      console.error("[dsh-bridge] 保存语言设置失败:", err);
+    }
+    if (typeof this.plugin.reloadLanguage === "function") {
+      await this.plugin.reloadLanguage();
+    }
+    if (rerenderLegacy) {
+      this.renderLegacy();
+    } else if (typeof (this as { update?: () => void }).update === "function") {
+      // Obsidian 1.13+ 声明式设置页在 update() 时会跳过当前持焦点的行（防止输入中被重绘丢焦点）；
+      // 语言下拉切换时主动失焦，确保本行标题、说明与「跟随 Obsidian / Follow Obsidian」选项一并刷新。
+      const active = (this.containerEl as { ownerDocument?: { activeElement?: unknown }; contains?: (n: unknown) => boolean } | undefined)
+        ?.ownerDocument?.activeElement as { blur?: () => void } | null | undefined;
+      if (active && typeof active.blur === "function" && typeof this.containerEl?.contains === "function" && this.containerEl.contains(active as Node)) {
+        active.blur();
+      }
+      (this as { update: () => void }).update();
+    }
   }
 
   /** Obsidian 1.13+ 声明式设置定义（可被设置搜索索引）。 */
@@ -91,19 +138,25 @@ export class DshSettingTab extends PluginSettingTab {
         },
       },
       {
+        name: t("settings.languageName"),
+        desc: this.languageDesc(t),
+        control: {
+          type: "dropdown",
+          key: "language",
+          defaultValue: s.values.language,
+          options: {
+            auto: t("settings.languageAuto"),
+            zh: "中文",
+            en: "English",
+          },
+        },
+      },
+      {
         name: t("settings.exportI18nName"),
-        desc: t("settings.exportI18nDesc"),
+        desc: this.exportI18nDesc(t),
         render: (setting) => {
           setting.addButton((b) =>
-            b.setButtonText(t("settings.exportI18nButton")).onClick(async () => {
-              try {
-                // 导出到 vault 根：Obsidian 文件树可见可编辑，用户不接触 .obsidian 隐藏目录
-                await this.plugin.app.vault.adapter.write("dsh-bridge.i18n.json", JSON.stringify(DEFAULT_STRINGS, null, 2));
-                new Notice(t("settings.exportI18nDone"));
-              } catch (err) {
-                new Notice(t("settings.exportI18nFailed", { message: err instanceof Error ? err.message : String(err) }));
-              }
-            })
+            b.setButtonText(t("settings.exportI18nButton")).onClick(() => this.exportTemplate())
           );
         },
       },
@@ -121,7 +174,10 @@ export class DshSettingTab extends PluginSettingTab {
     return (this.plugin.settings.values as unknown as Record<string, unknown>)[key];
   }
 
-  setControlValue(key: string, value: unknown): void {
+  setControlValue(key: string, value: unknown): void | Promise<void> {
+    if (key === "language") {
+      return this.applyLanguageChange(value, false);
+    }
     const values = this.plugin.settings.values as unknown as Record<string, unknown>;
     if (key === "mentionMaxChars" || key === "inlineEditTimeoutSec" || key === "historyPageSize") {
       const n = typeof value === "number" ? value : Number(value);
@@ -146,6 +202,10 @@ export class DshSettingTab extends PluginSettingTab {
 
   /** 1.13 以下版本回退到命令式 UI（声明式定义非空时框架不再调用本方法）。 */
   display(): void {
+    this.renderLegacy();
+  }
+
+  private renderLegacy(): void {
     const { containerEl } = this;
     containerEl.empty();
     const s = this.plugin.settings;
@@ -207,15 +267,24 @@ export class DshSettingTab extends PluginSettingTab {
       })
     );
 
-    new Setting(containerEl).setName(t("settings.exportI18nName")).setDesc(t("settings.exportI18nDesc")).addButton((b) =>
-      b.setButtonText(t("settings.exportI18nButton")).onClick(async () => {
-        try {
-          await this.plugin.app.vault.adapter.write("dsh-bridge.i18n.json", JSON.stringify(DEFAULT_STRINGS, null, 2));
-          new Notice(t("settings.exportI18nDone"));
-        } catch (err) {
-          new Notice(t("settings.exportI18nFailed", { message: err instanceof Error ? err.message : String(err) }));
-        }
-      })
+    new Setting(containerEl)
+      .setName(t("settings.languageName"))
+      .setDesc(this.languageDesc(t))
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOptions({
+            auto: t("settings.languageAuto"),
+            zh: "中文",
+            en: "English",
+          })
+          .setValue(s.values.language)
+          .onChange(async (v) => {
+            await this.applyLanguageChange(v, true);
+          })
+      );
+
+    new Setting(containerEl).setName(t("settings.exportI18nName")).setDesc(this.exportI18nDesc(t)).addButton((b) =>
+      b.setButtonText(t("settings.exportI18nButton")).onClick(() => this.exportTemplate())
     );
     new Setting(containerEl).setName(t("settings.diagnoseName")).setDesc(t("settings.diagnoseDesc")).addButton((b) =>
       b.setButtonText(t("settings.diagnoseButton")).onClick(() => this.runDiagnosis())

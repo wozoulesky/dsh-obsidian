@@ -10,6 +10,10 @@ const state = vi.hoisted(() => ({
   leaves: [] as Array<{ view: unknown }>,
   savedData: [] as unknown[],
   discoverOverride: null as ((opts?: { scan?: boolean; cookieFilePaths?: string[]; procNetTcpPaths?: string[] }) => Promise<string[]>) | null,
+  hostLanguage: "zh",
+  apiVersion187: true,
+  overrideFiles: {} as Record<string, string>,
+  statusBarTexts: [] as string[],
   initialSettings: {
     dshUrl: "http://127.0.0.1:3080",
     inlineEditSessionId: "inline-s1",
@@ -30,7 +34,10 @@ vi.mock("obsidian", () => {
     app = {
       vault: {
         adapter: {
-          read: vi.fn(async () => {
+          read: vi.fn(async (path: string) => {
+            if (Object.prototype.hasOwnProperty.call(state.overrideFiles, path)) {
+              return state.overrideFiles[path];
+            }
             throw new Error("missing");
           }),
           write: vi.fn(async () => {}),
@@ -51,7 +58,11 @@ vi.mock("obsidian", () => {
       state.savedData.push(JSON.parse(JSON.stringify(data)));
     }
     addStatusBarItem() {
-      return { setText: vi.fn() };
+      return {
+        setText: vi.fn((text: string) => {
+          state.statusBarTexts.push(text);
+        }),
+      };
     }
     registerView(type: string) {
       state.viewsRegistered.push(type);
@@ -93,8 +104,8 @@ vi.mock("obsidian", () => {
     TFile,
     TFolder,
     MarkdownRenderer,
-    getLanguage: () => "zh",
-    requireApiVersion: () => true,
+    getLanguage: () => state.hostLanguage,
+    requireApiVersion: () => state.apiVersion187,
   };
 });
 
@@ -201,6 +212,10 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     state.leaves = [];
     state.savedData.length = 0;
     state.discoverOverride = null;
+    state.hostLanguage = "zh";
+    state.apiVersion187 = true;
+    state.overrideFiles = {};
+    state.statusBarTexts.length = 0;
     state.muxInstances.length = 0;
     state.initialSettings = { dshUrl: "http://127.0.0.1:3080", inlineEditSessionId: "inline-s1" };
     refreshSpy = vi.spyOn(SessionManager.prototype, "refresh").mockResolvedValue(undefined);
@@ -684,6 +699,72 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
 
     await plugin.activateView();
     expect(checkSpy).toHaveBeenCalledTimes(1);
+
+    plugin.onunload();
+  });
+
+  it("Obsidian < 1.8.7 无 getLanguage 时回退读取 window.localStorage.language，且设置页手动语言覆盖宿主语言", async () => {
+    const origWindow = (globalThis as { window?: unknown }).window;
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: {
+        localStorage: {
+          getItem: (key: string) => (key === "language" ? "en" : null),
+        },
+      },
+    });
+    try {
+      state.apiVersion187 = false;
+      state.hostLanguage = "zh"; // <1.8.7 分支不得调用它
+      const plugin = new DshPlugin(null as never, null as never);
+      vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
+      await plugin.onload();
+      expect(plugin.runtime.i18n.lang).toBe("en");
+      plugin.onunload();
+
+      // 若用户手动锁定 zh，则即使宿主是 en 也显示 zh
+      state.initialSettings = { dshUrl: "http://127.0.0.1:3080", language: "zh" };
+      const pluginZh = new DshPlugin(null as never, null as never);
+      vi.spyOn(pluginZh, "probeDshUrl").mockResolvedValue(true);
+      await pluginZh.onload();
+      expect(pluginZh.runtime.i18n.lang).toBe("zh");
+      pluginZh.onunload();
+    } finally {
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        writable: true,
+        value: origWindow,
+      });
+    }
+  });
+
+  it("reloadLanguage 原地替换 runtime.i18n、刷新状态栏与打开的聊天视图，有外部覆盖文件时弹提示", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
+    await plugin.onload();
+    await flush();
+
+    state.muxInstances[0].onState?.("connected");
+    expect(state.statusBarTexts.at(-1)).toBe("DSH 已连接");
+
+    const refreshLanguage = vi.fn();
+    state.leaves = [{ view: { refreshLanguage } }];
+
+    plugin.settings.values.language = "en";
+    await plugin.reloadLanguage();
+    expect(plugin.runtime.i18n.lang).toBe("en");
+    expect(state.statusBarTexts.at(-1)).toBe("DSH connected");
+    expect(refreshLanguage).toHaveBeenCalledTimes(1);
+    expect(state.notices).toHaveLength(0);
+
+    // 存在外部覆盖文件时切换语言给出一次性提示，告知该文件优先生效
+    state.overrideFiles = { "dsh-bridge.i18n.json": JSON.stringify({ "main.statusConnected": "Custom Connected" }) };
+    plugin.settings.values.language = "zh";
+    await plugin.reloadLanguage();
+    expect(plugin.runtime.i18n.overrideSource).toBe("dsh-bridge.i18n.json");
+    expect(state.statusBarTexts.at(-1)).toBe("Custom Connected");
+    expect(state.notices.at(-1)).toContain("dsh-bridge.i18n.json");
 
     plugin.onunload();
   });

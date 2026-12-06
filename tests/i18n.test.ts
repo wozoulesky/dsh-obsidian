@@ -90,7 +90,14 @@ describe("i18n.template.json", () => {
 // 以上既有用例必须保持原样通过；以下为新增覆盖。
 // ---------------------------------------------------------------------------
 
-import { EN_STRINGS, resolveLanguage, resolveObsidianLanguage } from "../src/i18n";
+import {
+  builtinStrings,
+  EN_STRINGS,
+  resolveEffectiveLanguage,
+  resolveLanguage,
+  resolveLanguageSetting,
+  resolveObsidianLanguage,
+} from "../src/i18n";
 
 const CJK = /[\u4e00-\u9fff]/;
 const placeholdersOf = (text: string): string[] =>
@@ -283,5 +290,51 @@ describe("i18n.template.json 作为中文基准与内置双语表保持同步", 
     for (const [key, zh] of Object.entries(DEFAULT_STRINGS)) {
       expect(template[key], `模板 ${key} 与中文内置表不同步`).toBe(zh);
     }
+  });
+});
+
+describe("语言设置偏好、外部覆盖元信息与 I18n 边界", () => {
+  it("resolveLanguageSetting / resolveEffectiveLanguage：手动锁定优先，auto 跟随宿主，非法值归 auto", () => {
+    expect(resolveLanguageSetting("zh")).toBe("zh");
+    expect(resolveLanguageSetting("en")).toBe("en");
+    expect(resolveLanguageSetting("auto")).toBe("auto");
+    expect(resolveLanguageSetting("fr")).toBe("auto");
+    expect(resolveLanguageSetting(undefined)).toBe("auto");
+
+    expect(resolveEffectiveLanguage("auto", () => "en-US")).toBe("en");
+    expect(resolveEffectiveLanguage("auto", () => "zh-CN")).toBe("zh");
+    expect(resolveEffectiveLanguage("zh", () => "en-US")).toBe("zh");
+    expect(resolveEffectiveLanguage("en", () => "zh-CN")).toBe("en");
+  });
+
+  it("builtinStrings 按语言返回对应内置表，供设置页按当前语言导出模板", () => {
+    expect(builtinStrings("zh")).toBe(DEFAULT_STRINGS);
+    expect(builtinStrings("en")).toBe(EN_STRINGS);
+  });
+
+  it("I18n.t 防御原型链键名，并忽略外部覆盖中的空字符串", async () => {
+    const i18n = await loadI18n(
+      ["dsh-bridge.i18n.json"],
+      async () => JSON.stringify({ "chat.new": "", "chat.older": "Earlier" }),
+      "en"
+    );
+    expect(i18n.overrideSource).toBe("dsh-bridge.i18n.json");
+    expect(i18n.t("chat.older")).toBe("Earlier");
+    expect(i18n.t("chat.new")).toBe("New"); // 空串不覆盖内置文案
+    expect(i18n.t("toString")).toBe("toString");
+    expect(i18n.t("constructor")).toBe("constructor");
+
+    const plain = await loadI18n(["missing.json"], async () => { throw new Error("ENOENT"); }, "en");
+    expect(plain.overrideSource).toBeNull();
+  });
+
+  it("英文后缀自带前导空格，且提问选项描述区分中英文括号", () => {
+    const en = new I18n({}, "en");
+    const zh = new I18n({}, "zh");
+    expect(`🛠 write${en.t("chat.toolRunning")}`).toBe("🛠 write (running)");
+    expect(`🛠 write${en.t("chat.toolError")}`).toBe("🛠 write (failed)");
+    expect(`💭 ${en.t("chat.reasoning")}${en.t("chat.reasoningRunning")}`).toBe("💭 Reasoning (generating)");
+    expect(en.t("question.optionDesc", { label: "Yes", desc: "confirm" })).toBe("Yes (confirm)");
+    expect(zh.t("question.optionDesc", { label: "是", desc: "确认" })).toBe("是（确认）");
   });
 });

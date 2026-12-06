@@ -142,8 +142,8 @@ describe("ApprovalCenter（0.1.2-rc.1 waterfall 契约）", () => {
     center.ingest(waterfall("user-questions/request", "e2", "s1", questionRequest));
     const p: PendingApproval = center.pendingApprovals[0];
     const q: PendingQuestion = center.pendingQuestions[0];
-    await expect(center.decideApproval(p, "rejected")).rejects.toThrow(/clientId 未绑定/);
-    await expect(center.answerQuestion(q, [])).rejects.toThrow(/clientId 未绑定/);
+    await expect(center.decideApproval(p, "rejected")).rejects.toThrow(/clientId unbound/);
+    await expect(center.answerQuestion(q, [])).rejects.toThrow(/clientId unbound/);
     expect(calls).toHaveLength(0);
   });
 

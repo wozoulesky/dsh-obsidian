@@ -72,7 +72,7 @@ Long sessions stay bounded: when DSH compacts history, replaced messages collaps
 1. Settings → Third-party plugins → Browse → search **DSH Bridge** → Install → Enable (desktop only)
 2. Just make sure DSH is running — **no address to fill in**: startup is non-blocking, and the plugin runs zero-command multi-tier discovery in the background to locate the real port and save it back to settings. If DSH starts later — or restarts on a new port — focusing the Obsidian window, clicking retry in the panel, or waiting for background backoff discovery reconnects automatically; if it still cannot connect, click **Diagnose connection** in settings, which also hot-switches in place without reloading.
 
-The UI language **follows your Obsidian language setting automatically** (Chinese in Chinese locales, English elsewhere) — no manual switching.
+The UI language **follows your Obsidian language setting automatically** by default (Chinese in Chinese locales, English elsewhere), and can also be switched explicitly to **中文** or **English** in Settings → *Interface language* (takes effect immediately for the settings tab, status bar, and chat panel; command palette names update after reload).
 
 Prefer a manual install? Grab the latest artifacts from the [GitHub releases page](https://github.com/wozoulesky/dsh-obsidian/releases) and extract them into `vault/.obsidian/plugins/dsh-bridge/`.
 
@@ -88,13 +88,13 @@ All data flows through your local DSH to its configured model providers, using t
 
 ## Translations / Localization
 
-The plugin ships with all UI strings in a key-value table (built-in default: Chinese). To switch the UI to another language:
+The plugin ships with built-in Chinese and English UI string tables, plus optional JSON override support for any custom language or wording:
 
-1. In the plugin settings tab, click **Export i18n template** — this creates `dsh-bridge.i18n.json` at the **root of your vault** (visible in Obsidian's file explorer).
+1. In the plugin settings tab, click **Export i18n template** — this creates `dsh-bridge.i18n.json` at the **root of your vault** (visible in Obsidian's file explorer) using the currently active built-in language.
 2. Replace the values with your translations (or hand the file to your local DSH / any translator).
 3. Reload Obsidian (or disable/enable the plugin) to apply — repeatable.
 
-The vault-root file takes priority; a legacy `i18n.json` inside the plugin directory (`.obsidian/plugins/dsh-bridge/`) is still read as a fallback. Missing keys or invalid JSON silently fall back to the built-in defaults. In v0.1.x, model-facing instructions (inline-edit prompt, @mention expansion) intentionally remain in Chinese; the UI-only string table is safe to translate.
+The vault-root file takes priority; a legacy `i18n.json` inside the plugin directory (`.obsidian/plugins/dsh-bridge/`) is still read as a fallback. When an override file is present, its entries override the built-in language setting (shown in Settings); delete or rename the file to return to built-in strings. Missing keys, empty values, or invalid JSON silently fall back to the built-in defaults. Model-facing instructions (inline-edit prompt, @mention expansion) intentionally remain in Chinese; the UI-only string table is safe to translate.
 
 ## Development
 

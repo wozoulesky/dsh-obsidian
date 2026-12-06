@@ -1,4 +1,5 @@
 import { clearTimer, setTimer } from "./utils/timers";
+import { resolveLanguageSetting, type LanguageSetting } from "./i18n";
 
 export interface DshPluginSettings {
   dshUrl: string;
@@ -13,6 +14,8 @@ export interface DshPluginSettings {
    * 此时用户在这里手填路径是唯一确定性途径（TASK-034 记录的兼容性缺口）。
    */
   dshCredentialsPath: string;
+  /** 界面语言偏好：auto 跟随 Obsidian，zh/en 手动锁定。 */
+  language: LanguageSetting;
 }
 
 export const DEFAULT_SETTINGS: DshPluginSettings = {
@@ -23,6 +26,7 @@ export const DEFAULT_SETTINGS: DshPluginSettings = {
   historyPageSize: 20,
   inlineEditSessionId: "",
   dshCredentialsPath: "",
+  language: "auto",
 };
 
 /** 设置防抖落盘延迟（ms）：输入过程中只改内存值，停顿后写一次盘。 */
@@ -53,7 +57,11 @@ export class DshSettings {
       typeof raw === "object" && raw !== null && !Array.isArray(raw)
         ? (raw as Partial<DshPluginSettings>)
         : {};
-    this.values = { ...DEFAULT_SETTINGS, ...data };
+    this.values = {
+      ...DEFAULT_SETTINGS,
+      ...data,
+      language: resolveLanguageSetting(data.language),
+    };
   }
 
   /**

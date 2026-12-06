@@ -9,10 +9,12 @@
  */
 export const mockTextOnChange: Array<(value: string) => unknown> = [];
 export const mockButtonOnClick: Array<() => unknown> = [];
+export const mockDropdownOnChange: Array<(value: string) => unknown> = [];
 
 export function resetMockSettingHandlers(): void {
   mockTextOnChange.length = 0;
   mockButtonOnClick.length = 0;
+  mockDropdownOnChange.length = 0;
 }
 
 /**
@@ -50,6 +52,13 @@ type ButtonStub = {
   setButtonText(text: string): ButtonStub;
   setCta(): ButtonStub;
   onClick(cb: () => unknown): ButtonStub;
+};
+
+type DropdownStub = {
+  addOption(value: string, display: string): DropdownStub;
+  addOptions(options: Record<string, string>): DropdownStub;
+  setValue(value: string): DropdownStub;
+  onChange(cb: (value: string) => unknown): DropdownStub;
 };
 
 export type MockElementOpts =
@@ -370,6 +379,19 @@ export class Setting {
       },
     };
     cb?.(b);
+    return this;
+  }
+  addDropdown(cb?: (dropdown: DropdownStub) => unknown): this {
+    const d: DropdownStub = {
+      addOption: () => d,
+      addOptions: () => d,
+      setValue: () => d,
+      onChange: (handler) => {
+        mockDropdownOnChange.push(handler);
+        return d;
+      },
+    };
+    cb?.(d);
     return this;
   }
 }
