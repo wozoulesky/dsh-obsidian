@@ -14,7 +14,7 @@
  *   未知/非法 record.type 原样透传为单条 event（与官方 decodeStorageRecord 一致：非行值原样通过）。
  */
 
-import type { ChunkRowEvent, SessionEvent, SessionHistoryRecord } from "./types";
+import { CORRUPT_RECORD_EVENT_TYPE, type ChunkRowEvent, type CorruptRecordEvent, type SessionEvent, type SessionHistoryRecord } from "./types";
 
 /** 展开后的 assistant/chunk 事件负载形状（与 eventFold.applyChunk 消费形状一致）。 */
 export type ExpandedChunkEvent = SessionEvent & {
@@ -98,9 +98,34 @@ export function expandChunkRow(record: SessionHistoryRecord): SessionEvent[] {
   return [record];
 }
 
-/** 展开一个历史记录数组（页面/快照 records 的整体解包入口，批 4 播种用）。 */
+function extractRecordMeta(record: unknown): { seq: number; time: number } {
+  if (typeof record !== "object" || record === null) return { seq: -1, time: 0 };
+  const ev = (record as { event?: unknown }).event;
+  if (typeof ev !== "object" || ev === null) return { seq: -1, time: 0 };
+  const obj = ev as { seq?: unknown; time?: unknown };
+  const seq = typeof obj.seq === "number" && Number.isFinite(obj.seq) ? obj.seq : -1;
+  const time = typeof obj.time === "number" && Number.isFinite(obj.time) ? obj.time : 0;
+  return { seq, time };
+}
+
+/** 展开一个历史记录数组（页面/快照 records 的整体解包入口，批 4 播种用；单条损坏降级占位，不阻断整页）。 */
 export function expandHistoryRecords(records: SessionHistoryRecord[]): SessionEvent[] {
   const out: SessionEvent[] = [];
-  for (const record of records) out.push(...expandChunkRow(record));
+  for (const record of records) {
+    try {
+      out.push(...expandChunkRow(record));
+    } catch (err) {
+      const { seq, time } = extractRecordMeta(record);
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn("[dsh-bridge] 跳过畸形历史记录:", { seq, error: message });
+      const corrupt: CorruptRecordEvent = {
+        type: CORRUPT_RECORD_EVENT_TYPE,
+        seq,
+        time,
+        data: { error: message },
+      };
+      out.push(corrupt);
+    }
+  }
   return out;
 }

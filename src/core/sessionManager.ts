@@ -96,6 +96,19 @@ export class SessionManager {
    * - `false` 服务端拒绝该字段（0.1.2-rc.1 等旧版对 args 严格校验）→ 之后一律不带参。
    */
   private assistantStreamSupported: boolean | null = null;
+  /**
+   * 0.2.2 `session/follow` `activate` 能力位：
+   * - `null` 未知 → 首次带 `activate: true` 探测；
+   * - `true` 服务端接受（0.2.2+）；
+   * - `false` 服务端拒绝该字段（≤ 0.2.1 对 args 严格校验）→ 之后不带 `activate`。
+   */
+  private activateSupported: boolean | null = null;
+
+  /** 重置服务端能力记忆位（换绑 DSH 地址或升级服务端后调用，使下次 follow 重新协商）。 */
+  resetCapabilities(): void {
+    this.assistantStreamSupported = null;
+    this.activateSupported = null;
+  }
 
   constructor(private deps: SessionManagerDeps) {}
 
@@ -113,9 +126,8 @@ export class SessionManager {
   }
 
   private displayTitle(s: SessionSummary): string {
-    // 线上 list 的 projections 只有 sessionListMetadata/imageLimits/modelSelection（无 title，官方核实）；
-    // 标题靠 control baseline 播种进 store 视图——优先读视图，list 字段仅作兜底。
-    const viewTitle = this.deps.store.getView(s.sessionId)?.title;
+    // 标题优先读 store（含轻量标题缓存，不受重视图 LRU 淘汰影响），list 字段作兜底。
+    const viewTitle = this.deps.store.getTitle(s.sessionId);
     if (typeof viewTitle === "string" && viewTitle.length > 0) return viewTitle;
     const title = s.projections?.values?.title;
     if (typeof title === "string" && title.length > 0) return title;
@@ -142,8 +154,8 @@ export class SessionManager {
   sessionTitle(sessionId: string): string {
     const summary = this.byId.get(sessionId);
     if (summary) return this.displayTitle(summary);
-    // 列表尚无该会话（新建未刷新）时也读 store 视图标题兜底
-    const viewTitle = this.deps.store.getView(sessionId)?.title;
+    // 列表尚无该会话（新建未刷新）时也读 store 标题兜底
+    const viewTitle = this.deps.store.getTitle(sessionId);
     if (typeof viewTitle === "string" && viewTitle.length > 0) return viewTitle;
     return this.deps.t("chat.sessionFallback", { id: sessionId.slice(0, 8) });
   }
@@ -199,41 +211,54 @@ export class SessionManager {
   }
 
   /**
-   * 打开 follow 流并取首帧（含 0.1.5 assistant-stream 能力探测）。
+   * 打开 follow 流并取首帧（含 0.2.2 `activate` 与 0.1.5 `assistant-stream` 两级能力探测）。
    *
-   * 0.1.5 把实时增量从 durable `assistant/chunk` 事件改成了需 opt-in 的 `assistant-stream` 帧；
-   * 但服务端对 args 做**严格**校验，旧版 DSH（0.1.2-rc.1）不认识 `assistantStream` 会整条拒绝
-   * （`gateway/arguments-invalid`）。因此首次带参，被拒则记住能力位、去掉该字段重试一次——
-   * 新旧两版共用同一调用点，旧版行为与本改动前完全一致。
-   *
+   * - 0.2.2+ 新增可选 `activate: true`（在后台激活非运行会话），≤ 0.2.1 不认识会报 `gateway/arguments-invalid`；
+   * - 0.1.5+ 新增可选 `assistantStream: true`（流式增量帧），0.1.2-rc.1 不认识也会报 `gateway/arguments-invalid`。
+   * 降级顺序：先去掉 `activate`（保留 `assistantStream`），若仍被拒再去掉 `assistantStream`。
    * 注意：错误帧在**迭代时**才抛出（不是 openStream 时），故探测必须包住首次 next()。
    */
   private async openFollowSeeded(
     sessionId: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    opts: { activate?: boolean } = {}
   ): Promise<{ iterator: AsyncIterator<SessionFollowFrame>; first: IteratorResult<SessionFollowFrame> }> {
-    const attempt = async (withAssistantStream: boolean) => {
+    const attempt = async (withAssistantStream: boolean, withActivate: boolean) => {
       const request: SessionFollowRequest = {
         address: { kind: "session", sessionId },
         maxMessages: this.deps.settings.values.historyPageSize,
         ...(withAssistantStream ? { assistantStream: true as const } : {}),
+        ...(withActivate ? { activate: true } : {}),
       };
       const stream = await this.client.openStream<SessionFollowFrame>("session/follow", { request }, signal);
       const iterator = stream[Symbol.asyncIterator]();
       return { iterator, first: await iterator.next() };
     };
 
-    const wanted = this.assistantStreamSupported !== false;
-    try {
-      const opened = await attempt(wanted);
-      if (wanted) this.assistantStreamSupported = true;
-      return opened;
-    } catch (err) {
-      if (wanted && err instanceof RemoteStreamError && err.code === "gateway/arguments-invalid") {
-        this.assistantStreamSupported = false; // 旧版 DSH：降级后不再重试带参
-        return attempt(false);
+    let withAssistantStream = this.assistantStreamSupported !== false;
+    let withActivate = opts.activate === true && this.activateSupported !== false;
+
+    while (true) {
+      try {
+        const opened = await attempt(withAssistantStream, withActivate);
+        if (withAssistantStream) this.assistantStreamSupported = true;
+        if (withActivate) this.activateSupported = true;
+        return opened;
+      } catch (err) {
+        if (err instanceof RemoteStreamError && err.code === "gateway/arguments-invalid") {
+          if (withActivate) {
+            this.activateSupported = false;
+            withActivate = false;
+            continue;
+          }
+          if (withAssistantStream) {
+            this.assistantStreamSupported = false;
+            withAssistantStream = false;
+            continue;
+          }
+        }
+        throw err;
       }
-      throw err;
     }
   }
 
@@ -244,7 +269,7 @@ export class SessionManager {
     const controller = new AbortController();
     this.followControllers.set(sessionId, controller);
     try {
-      const { iterator, first } = await this.openFollowSeeded(sessionId, controller.signal);
+      const { iterator, first } = await this.openFollowSeeded(sessionId, controller.signal, { activate: true });
       if (epoch !== this.openEpoch) {
         controller.abort();
         void iterator.return?.().catch(() => undefined); // 驱动物理层 cancel（终审 M-4 收口）
@@ -271,8 +296,8 @@ export class SessionManager {
           "DSH follow stream first frame is not a snapshot"
         );
       }
-      this.deps.store.applyFollowSnapshot(sessionId, frame);
       this.currentId = sessionId;
+      this.deps.store.applyFollowSnapshot(sessionId, frame);
       this.consumeFollow(sessionId, controller, iterator);
     } catch (err) {
       controller.abort();
@@ -323,7 +348,7 @@ export class SessionManager {
     const controller = new AbortController();
     this.followControllers.set(sessionId, controller);
     try {
-      const { iterator, first } = await this.openFollowSeeded(sessionId, controller.signal);
+      const { iterator, first } = await this.openFollowSeeded(sessionId, controller.signal, { activate: true });
       if (controller.signal.aborted) return;
       if (first.done || first.value.type !== "snapshot") {
         controller.abort();
@@ -380,7 +405,7 @@ export class SessionManager {
       maxMessages: this.deps.settings.values.historyPageSize,
     });
     if (!res.ok) throw new Error(res.error.message);
-    this.deps.store.prependHistory(sessionId, expandHistoryRecords(res.value.records));
+    this.deps.store.prependHistory(sessionId, expandHistoryRecords(res.value.records), res.value.hasMore);
     return res.value.hasMore;
   }
 

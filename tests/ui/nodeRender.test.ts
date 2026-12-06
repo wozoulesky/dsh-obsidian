@@ -109,6 +109,14 @@ describe("describeNode：notice 不得落到 assistant 兜底（P1-4 回归保�
     expect(new Set(texts).size).toBe(4);
   });
 
+  it("corrupt-record 使用 chat.corruptRecord 而不是通用兜底文案", () => {
+    const d = describeNode(notice({ reason: "corrupt-record" }), t);
+    expect(d.kind).toBe("notice");
+    expect(d.cls).toBe("dsh-msg-context");
+    expect(d.text).toBe(t("chat.corruptRecord"));
+    expect(d.text).not.toBe(t("chat.turnEndedUnexpectedly", { reason: "corrupt-record" }));
+  });
+
   it("未知 reason 也给出可读文案（不留空白）", () => {
     const d = describeNode(notice({ reason: "some-future-kind" }), t);
     expect(d.text.length).toBeGreaterThan(0);

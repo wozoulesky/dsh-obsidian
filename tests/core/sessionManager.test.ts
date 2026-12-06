@@ -487,25 +487,28 @@ describe("SessionManager 0.1.5 assistant-stream 能力探测", () => {
     expect(nodes.at(-1)).toMatchObject({ streaming: false, text: "流式输出" });
   });
 
-  it("0.1.2-rc.1：带参被拒（gateway/arguments-invalid）后自动降级重试，且之后不再带参", async () => {
+  it("0.1.2-rc.1：带参被拒（gateway/arguments-invalid）后两级降级重试，且之后不再带参", async () => {
     const ok1 = makeStream<SessionFollowFrame>();
     const ok2 = makeStream<SessionFollowFrame>();
     const { manager, store, seen } = trackingManager((request, attempt) => {
-      if (request.assistantStream === true) {
+      if (request.assistantStream === true || request.activate === true) {
         const bad = makeStream<SessionFollowFrame>();
-        bad.fail(new RemoteStreamError("gateway/arguments-invalid", 'unexpected "assistantStream"'));
+        bad.fail(new RemoteStreamError("gateway/arguments-invalid", "unexpected field"));
         return bad.iterator;
       }
-      return (attempt === 2 ? ok1 : ok2).iterator;
+      return (attempt === 3 ? ok1 : ok2).iterator;
     });
 
     const p = manager.openSession("vault-1");
     ok1.push(snapshot());
     await p;
 
-    expect(seen).toHaveLength(2);
-    expect(seen[0]).toMatchObject({ assistantStream: true });
-    expect(seen[1]).not.toHaveProperty("assistantStream"); // 降级后不带字段
+    expect(seen).toHaveLength(3);
+    expect(seen[0]).toMatchObject({ assistantStream: true, activate: true });
+    expect(seen[1]).toMatchObject({ assistantStream: true });
+    expect(seen[1]).not.toHaveProperty("activate");
+    expect(seen[2]).not.toHaveProperty("assistantStream"); // 两级降级后均不带字段
+    expect(seen[2]).not.toHaveProperty("activate");
     expect(store.getView("vault-1")?.title).toBe("投影标题"); // 降级后仍正常播种
 
     // 能力位已记住：后续调用（resync）不再先带参试探
@@ -515,6 +518,7 @@ describe("SessionManager 0.1.5 assistant-stream 能力探测", () => {
     await pr;
     expect(seen).toHaveLength(1);
     expect(seen[0]).not.toHaveProperty("assistantStream");
+    expect(seen[0]).not.toHaveProperty("activate");
   });
 
   it("非能力错误的流失败不触发降级重试（原样抛出）", async () => {
@@ -550,6 +554,110 @@ describe("SessionManager 0.1.5 assistant-stream 能力探测", () => {
     const view = store.getView("vault-1");
     expect(view?.running).toBe(true);
     expect(view?.nodes.at(-1)).toMatchObject({ kind: "assistant", text: "已生成", streaming: true });
+  });
+
+  it("openSession 在 0.2.2 上带 activate:true，0.2.1 拒绝时自动降级去掉 activate 并保留 assistantStream", async () => {
+    const seenRequests: Array<Record<string, unknown>> = [];
+    const fakeClient = {
+      openStream: async (_ep: string, args: { request: Record<string, unknown> }) => {
+        seenRequests.push({ ...args.request });
+        return {
+          async *[Symbol.asyncIterator]() {
+            if ("activate" in args.request) {
+              throw new RemoteStreamError("gateway/arguments-invalid", 'unexpected "activate"', {});
+            }
+            yield {
+              type: "snapshot",
+              header: { version: 1, id: "s1", createdAt: 1 },
+              cursor: 0,
+              records: [],
+              hasMore: false,
+              projections: { asOfSeq: 0, values: {} },
+            };
+          },
+        };
+      },
+    } as unknown as DshClient;
+
+    const store = new SessionStore();
+    const manager = new SessionManager({
+      client: fakeClient,
+      store,
+      vaultPath: "/vault",
+      settings: { values: { historyPageSize: 20 } } as never,
+      t: (k) => k,
+    });
+
+    await manager.openSession("s1");
+    await manager.openSession("s1");
+    expect(seenRequests).toEqual([
+      { address: { kind: "session", sessionId: "s1" }, maxMessages: 20, assistantStream: true, activate: true },
+      { address: { kind: "session", sessionId: "s1" }, maxMessages: 20, assistantStream: true },
+      { address: { kind: "session", sessionId: "s1" }, maxMessages: 20, assistantStream: true },
+    ]);
+
+    manager.resetCapabilities();
+    await manager.openSession("s1");
+    expect(seenRequests[3]).toMatchObject({ assistantStream: true, activate: true });
+  });
+
+  it("exists() 保持被动探测，不传 activate", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const fakeClient = {
+      openStream: async (_ep: string, args: { request: Record<string, unknown> }) => {
+        seen.push({ ...args.request });
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: "snapshot",
+              header: { version: 1, id: "s1", createdAt: 1 },
+              cursor: 0,
+              records: [],
+              hasMore: false,
+              projections: { asOfSeq: 0, values: {} },
+            };
+          },
+        };
+      },
+    } as unknown as DshClient;
+
+    const manager = new SessionManager({
+      client: fakeClient,
+      store: new SessionStore(),
+      vaultPath: "/vault",
+      settings: { values: { historyPageSize: 20 } } as never,
+      t: (k) => k,
+    });
+    expect(await manager.exists("s1")).toBe(true);
+    expect(seen[0]).not.toHaveProperty("activate");
+  });
+
+  it("resyncSession 也带 activate:true，且 loadOlder 将 hasMore 写入 store 视图", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const s1 = makeStream<SessionFollowFrame>();
+    const s2 = makeStream<SessionFollowFrame>();
+    let round = 0;
+    const { manager, store } = makeManager({
+      openStream: async (_ep, args) => {
+        seen.push({ ...(args?.request as Record<string, unknown>) });
+        round += 1;
+        return (round === 1 ? s1 : s2).iterator;
+      },
+      page: async () => ({ ok: true, value: { records: [], hasMore: false } }),
+    });
+
+    const p1 = manager.openSession("vault-1");
+    s1.push(snapshot({ hasMore: true }));
+    await p1;
+    expect(store.getView("vault-1")?.hasMore).toBe(true);
+
+    await manager.loadOlder("vault-1");
+    expect(store.getView("vault-1")?.hasMore).toBe(false);
+
+    const p2 = manager.resyncSession("vault-1");
+    s2.push(snapshot({ hasMore: false }));
+    await p2;
+    expect(seen[1]).toMatchObject({ assistantStream: true, activate: true });
   });
 });
 

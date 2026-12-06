@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { ApprovalCenter, type PendingApproval, type PendingQuestion } from "../../src/core/approvalCenter";
+import {
+  ApprovalCenter,
+  collectBackgroundNotices,
+  createBackgroundNoticeState,
+  type PendingApproval,
+  type PendingQuestion,
+} from "../../src/core/approvalCenter";
 import type { DshClient } from "../../src/transport/client";
 import type { RemoteEventDownlinkFrame, RemoteEventOutcome } from "../../src/transport/types";
 
@@ -155,5 +161,83 @@ describe("ApprovalCenter（0.1.2-rc.1 waterfall 契约）", () => {
     expect(claimed).toBe(true);
     expect(calls[0].clientId).toBe("gen-2"); // 应答用最新代 clientId
     expect(calls[0].eventId).toBe("e1");
+  });
+
+  it("$events 流重开换新 clientId 时清空上一代遗留的审批与提问待办", () => {
+    const center = new ApprovalCenter({} as never);
+    let changes = 0;
+    center.onChange(() => (changes += 1));
+
+    center.ingest({ type: "ready", clientId: "c1", host: { home: "C:/Users/test" } });
+    center.ingest({ type: "waterfall", eventId: "e1", event: "approval/request", agentId: "s1", request: { toolName: "bash" } });
+    center.ingest({ type: "waterfall", eventId: "e2", event: "user-questions/request", agentId: "s1", request: { questions: [] } });
+    expect(center.pendingApprovals).toHaveLength(1);
+    expect(center.pendingQuestions).toHaveLength(1);
+
+    const before = changes;
+    center.ingest({ type: "ready", clientId: "c2", host: { home: "C:/Users/test" } });
+    expect(center.pendingApprovals).toHaveLength(0);
+    expect(center.pendingQuestions).toHaveLength(0);
+    expect(changes).toBe(before + 1);
+  });
+
+  it("重复相同 clientId 或队列为空时切换 clientId 不误清空也不误触发 notify", () => {
+    const center = new ApprovalCenter({} as never);
+    let changes = 0;
+    center.onChange(() => (changes += 1));
+
+    center.ingest({ type: "ready", clientId: "c1", host: { home: "C:/Users/test" } });
+    center.ingest({ type: "ready", clientId: "c2", host: { home: "C:/Users/test" } });
+    expect(changes).toBe(0);
+
+    center.ingest({ type: "waterfall", eventId: "e1", event: "approval/request", agentId: "s1", request: { toolName: "bash" } });
+    expect(changes).toBe(1);
+    center.ingest({ type: "ready", clientId: "c2", host: { home: "C:/Users/test" } });
+    expect(center.pendingApprovals).toHaveLength(1);
+    expect(changes).toBe(1);
+  });
+});
+
+describe("collectBackgroundNotices（面板外后台提醒去重与防重连重复）", () => {
+  it("面板不可见时按 eventId 仅提醒一次，且 $events 重连清空再重放同一 eventId 不重复弹 Notice", () => {
+    const state = createBackgroundNoticeState();
+    const a1: PendingApproval = { eventId: "a1", sessionId: "s1", toolName: "bash" };
+    const a2: PendingApproval = { eventId: "a2", sessionId: "s2", toolName: "write_file" };
+    const q1: PendingQuestion = { eventId: "q1", sessionId: "s1", questions: [] };
+
+    expect(collectBackgroundNotices(state, [a1], [q1], false)).toEqual([
+      { key: "approval.bgNotice", params: { toolName: "bash" } },
+      { key: "question.bgNotice" },
+    ]);
+
+    // 同一批未决再次触发：严格去重不重复弹窗
+    expect(collectBackgroundNotices(state, [a1, a2], [q1], false)).toEqual([
+      { key: "approval.bgNotice", params: { toolName: "write_file" } },
+    ]);
+
+    // 模拟 $events 重连换 clientId：bindEventsClient 先清空队列（[]），随后服务端重放同一批 eventId
+    expect(collectBackgroundNotices(state, [], [], false)).toEqual([]);
+    expect(collectBackgroundNotices(state, [a1, a2], [q1], false)).toEqual([]);
+  });
+
+  it("面板可见期间到达的项登记为已见但不弹 Notice，之后隐藏面板也不补弹旧项，且集合受 FIFO 上限约束", () => {
+    const state = createBackgroundNoticeState();
+    const a1: PendingApproval = { eventId: "a1", sessionId: "s1", toolName: "bash" };
+    const a2: PendingApproval = { eventId: "a2", sessionId: "s1", toolName: "write_file" };
+    const q1: PendingQuestion = { eventId: "q1", sessionId: "s1", questions: [] };
+
+    // 面板可见期间新到审批与提问：不弹后台 Notice，同时登记为已见
+    expect(collectBackgroundNotices(state, [a1], [q1], true)).toEqual([]);
+
+    // 随后用户隐藏面板，再有新审批 a2 到达：仅提醒新项 a2，不补弹已见过的 a1/q1
+    expect(collectBackgroundNotices(state, [a1, a2], [q1], false)).toEqual([
+      { key: "approval.bgNotice", params: { toolName: "write_file" } },
+    ]);
+
+    // 有界 FIFO：持续涌入 >256 条不同 eventId 时集合大小封顶，不无限增长
+    for (let i = 0; i < 300; i++) {
+      collectBackgroundNotices(state, [{ eventId: `bulk-${i}`, sessionId: "s1", toolName: "bash" }], [], true);
+    }
+    expect(state.approvalIds.size).toBeLessThanOrEqual(256);
   });
 });

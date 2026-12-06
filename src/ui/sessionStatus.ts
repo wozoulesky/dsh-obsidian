@@ -40,6 +40,8 @@ export function turnNoticeText(reason: string, t: Translate): string {
       return t("chat.turnInterrupted");
     case "max-tokens":
       return t("chat.turnMaxTokens");
+    case "corrupt-record":
+      return t("chat.corruptRecord");
     default:
       return t("chat.turnEndedUnexpectedly", { reason });
   }

@@ -11,7 +11,11 @@ on:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -35,14 +39,27 @@ jobs:
 
       - name: 构建可复现性（同源码两次构建必须字节一致）
         run: |
-          sha256sum main.js > /tmp/build-1.sha
-          cat /tmp/build-1.sha
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const h1 = crypto.createHash("sha256").update(fs.readFileSync("main.js")).digest("hex");
+            fs.writeFileSync("/tmp/build-1.sha", h1 + "\n");
+            console.log("build-1 sha256:", h1);
+          '
           npm run build
-          sha256sum -c /tmp/build-1.sha
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const h1 = fs.readFileSync("/tmp/build-1.sha", "utf8").trim();
+            const h2 = crypto.createHash("sha256").update(fs.readFileSync("main.js")).digest("hex");
+            console.log("build-2 sha256:", h2);
+            if (h1 !== h2) {
+              console.error("Reproducibility mismatch:", h1, "!==", h2);
+              process.exit(1);
+            }
+          '
 
       - name: 产物与仓库内 main.js 的差异（信息性，不阻断）
-        # 发版提交上两者应完全一致；日常开发分支上产物领先于已提交版本属预期，
-        # 因此只提示不失败——它同时也是「产物被异常改写（如行尾转换）」的哨兵。
         continue-on-error: true
         run: |
           if git diff --quiet -- main.js; then
@@ -50,5 +67,4 @@ jobs:
           else
             echo "::notice title=main.js 与仓库内提交版本不一致::若这是发版提交，请按发布流程重新产出并 git add -f main.js；否则属日常开发预期。"
             git diff --stat -- main.js || true
-            echo "构建产物 sha256: $(sha256sum main.js | cut -d' ' -f1)"
           fi

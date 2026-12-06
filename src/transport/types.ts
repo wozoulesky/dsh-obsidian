@@ -194,6 +194,14 @@ export interface SessionEvent {
   surfaceOp?: "append" | { op: "replace"; startSeq: number; endSeq: number };
 }
 
+export const CORRUPT_RECORD_EVENT_TYPE = "dsh-bridge/corrupt-record" as const;
+
+/** 损坏历史记录降级事件（由 expandHistoryRecords 产出，供 eventFold 渲染占位提示）。 */
+export interface CorruptRecordEvent extends SessionEvent {
+  type: typeof CORRUPT_RECORD_EVENT_TYPE;
+  data: { error: string };
+}
+
 export type ContentBlock =
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
@@ -343,6 +351,8 @@ export interface SessionFollowRequest {
    * （gateway/arguments-invalid），故由 SessionManager 做能力探测后按需下发。
    */
   assistantStream?: true;
+  /** 0.2.2 新增：是否激活后台会话（缺省只读；老版 DSH 严格校验参数会拒绝）。 */
+  activate?: boolean;
 }
 
 /**
@@ -423,7 +433,19 @@ export type SessionControlFrame =
     }
   | { type: "queue"; sessionId: string; items: QueuedInboxItem[] }
   | { type: "jobs"; sessionId: string; jobs: unknown[] }
-  | { type: "projection"; sessionId: string; key: string; value: unknown; seq: number };
+  | {
+      type: "projection";
+      sessionId: string;
+      seq: number;
+      changes: ReadonlyArray<{ key: string; val: unknown }>;
+    }
+  | {
+      type: "projection";
+      sessionId: string;
+      key: string;
+      value: unknown;
+      seq: number;
+    };
 
 /* ---- 模型目录与选择（TASK-030 项 1；契约来源：dsh-api-session-controller 描述符 + 真机实测） ----
  *
@@ -460,6 +482,7 @@ export interface ModelCatalogModel {
   name: string;
   description?: string;
   reasoning?: ModelReasoning;
+  badge?: { label?: string; tone?: string; [key: string]: unknown };
 }
 
 /** 一个提供方及其成功加载的模型清单。 */
@@ -517,10 +540,20 @@ export interface ImageAttachmentLimits {
   mediaTypes: ImageMediaType[];
 }
 
+/** 0.2.2 `session/attachment` 图片引用参数。 */
+export interface ImageAttachmentRef {
+  id: string;
+  mediaType: ImageMediaType;
+  byteLength: number;
+  width: number;
+  height: number;
+  [key: string]: unknown;
+}
+
 /** `session/attachment` 请求：读取本会话已引用的图片（args 为 `{request:{...}}`）。 */
 export interface SessionAttachmentRequest {
   sessionId: string;
-  attachmentId: string;
+  attachment: ImageAttachmentRef;
 }
 
 /** `session/attachment` 返回值：durable 引用 + base64 数据。 */

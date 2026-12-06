@@ -16,6 +16,8 @@ import {
   syncModelSelect,
 } from "./modelSelect";
 import { buildPromptContent, toCommandAttachments, type ReadyImage } from "./imageAttach";
+import { formatDshActionError } from "../core/diagnose";
+import { describeConnectionBanner, describeEmptyState } from "./emptyState";
 import { classifyCommandResult } from "../core/commands";
 import { goalPanelSignature, goalPanelState, goalRefOf, goalSummaryText } from "./goalPanel";
 import { contextUsageText, renderReasoning, tokenUsageText, writeMetrics, writeTodos, type Translate } from "./sessionStatus";
@@ -23,6 +25,7 @@ import { describeNode } from "./nodeRender";
 import type { I18n } from "../i18n";
 import { clearTimer, setTimer } from "../utils/timers";
 import type { DshRuntime } from "../main";
+import type { MuxState } from "../transport/muxStream";
 import type { SessionView, ViewNode } from "../core/eventFold";
 import type { PendingApproval, PendingQuestion } from "../core/approvalCenter";
 import type { AskUserQuestionAnswerItem, CommandDescriptor, GoalProjection, ModelCatalog } from "../transport/types";
@@ -38,10 +41,19 @@ const SCROLL_TO_BOTTOM = 1e7;
 /** 思考过程正文的展示上限（与工具卡结果同一量级）：推理可能极长，节点上界要可控。 */
 const REASONING_MAX_CHARS = 4000;
 
+/** 停止按钮进入「正在停止…」后的本地兜底超时（ms）：避免服务端丢失 turn/end 时永久锁死按钮。 */
+const STOP_PENDING_TIMEOUT_MS = 5000;
+
 export class DshChatView extends ItemView {
   private headerEl!: HTMLElement;
   /** 头部会话下拉：只建一次，之后由 syncSelectOptions 增量同步（见 headerSelect.ts）。 */
   private headerSelect: HTMLSelectElement | null = null;
+  private connBannerEl!: HTMLElement;
+  private connBannerTextEl!: HTMLElement;
+  private connBannerRetryBtn!: HTMLButtonElement;
+  private stopBtn?: HTMLButtonElement;
+  private stopPending = false;
+  private stopTimer: ReturnType<typeof setTimeout> | null = null;
   private planEl!: HTMLElement;
   private msgEl!: HTMLElement;
   private input!: DshInputBox;
@@ -60,7 +72,20 @@ export class DshChatView extends ItemView {
   private olderBtn!: HTMLElement;
   private nodesEl!: HTMLElement;
   private runningEl!: HTMLElement;
-  private emptyEl!: HTMLElement;
+  private emptyWrapEl!: HTMLElement;
+  private emptyTextEl!: HTMLElement;
+  private emptyRetryBtn!: HTMLButtonElement;
+  private loadingSessionEpoch = 0;
+  private loadingSession = false;
+  private syncingSessions = false;
+  private pendingSessionSync = false;
+  private syncSessionEpoch = 0;
+  private syncSessionsPromise: Promise<void> | null = null;
+  private retryingConnect = false;
+  private catalogLoading = false;
+  private lastMuxState: MuxState | null = null;
+  private closed = false;
+  private pendingPrependAnchor: { scrollHeight: number; scrollTop: number } | null = null;
   /** 底部状态行（上下文占用 + 输出用量）：无数据时整行 dsh-hidden，不占位。 */
   private metricsEl!: HTMLElement;
   /** 待办清单容器（输入框上方）：空/null 时 dsh-hidden。 */
@@ -103,43 +128,90 @@ export class DshChatView extends ItemView {
     return "bot";
   }
 
+  isPanelVisible(): boolean {
+    if (this.closed) return false;
+    return typeof this.containerEl?.isShown === "function" ? this.containerEl.isShown() : true;
+  }
+
   private get view(): SessionView | undefined {
     return this.runtime.manager.currentId ? this.runtime.store.getView(this.runtime.manager.currentId) : undefined;
   }
 
   async onOpen(): Promise<void> {
+    this.closed = false;
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("dsh-chat");
 
     this.headerEl = contentEl.createDiv({ cls: "dsh-chat-header" });
     this.renderHeader();
+    this.connBannerEl = contentEl.createDiv({ cls: "dsh-conn-banner dsh-hidden" });
+    this.connBannerTextEl = this.connBannerEl.createSpan();
+    this.connBannerRetryBtn = this.connBannerEl.createEl("button", {
+      text: this.runtime.i18n.t("chat.retryConnect"),
+      attr: { type: "button" },
+    });
+    this.connBannerRetryBtn.addEventListener("click", () => {
+      void this.handleRetryConnect();
+    });
+
     this.planEl = contentEl.createDiv();
     this.msgEl = contentEl.createDiv({ cls: "dsh-chat-messages" });
-    this.olderBtn = this.msgEl.createEl("button", { text: this.runtime.i18n.t("chat.older") });
+    this.olderBtn = this.msgEl.createEl("button", {
+      cls: "dsh-hidden",
+      text: this.runtime.i18n.t("chat.older"),
+      attr: { type: "button" },
+    });
     this.olderBtn.addEventListener("click", () => {
       void (async () => {
         const view = this.view;
-        if (!view || this.olderLoading) return; // 加载中或已在处理，防重复前插
+        if (!view || this.olderLoading || this.closed) return; // 加载中或已在处理，防重复前插
         this.olderLoading = true;
         this.olderBtn.setText(this.runtime.i18n.t("chat.loadingOlder"));
+        const targetSessionId = view.sessionId;
+        const prevNodeCount = view.nodes.length;
+        const anchor = {
+          scrollHeight: this.msgEl.scrollHeight,
+          scrollTop: this.msgEl.scrollTop,
+        };
         try {
-          const hasMore = await this.runtime.manager.loadOlder(view.sessionId);
-          this.olderHasMore = hasMore;
+          const hasMore = await this.runtime.manager.loadOlder(targetSessionId);
+          if (this.closed) return;
+          const currentView = this.view;
+          if (currentView && currentView.sessionId === targetSessionId) {
+            this.olderHasMore = hasMore;
+            this.pendingPrependAnchor = currentView.nodes.length > prevNodeCount ? anchor : null;
+          } else {
+            this.pendingPrependAnchor = null;
+          }
           this.scheduleFrame();
         } catch (err) {
-          new Notice(this.runtime.i18n.t("chat.loadFailed", { message: err instanceof Error ? err.message : String(err) }));
+          this.pendingPrependAnchor = null;
+          if (!this.closed) {
+            new Notice(formatDshActionError("chat.loadFailed", err, this.translate));
+          }
         } finally {
           this.olderLoading = false;
-          this.olderBtn.setText(this.runtime.i18n.t("chat.older"));
-          // 用 visibility 隐藏而非 display：保留占位，避免消息列表整体上移贡献 CLS
-          if (this.olderHasMore === false) this.olderBtn.addClass("dsh-hidden-visually");
+          if (!this.closed) {
+            this.olderBtn.setText(this.runtime.i18n.t("chat.older"));
+            // 用 visibility 隐藏而非 display：保留占位，避免消息列表整体上移贡献 CLS
+            const hasMore = this.view?.hasMore ?? this.olderHasMore;
+            if (hasMore === false) this.olderBtn.addClass("dsh-hidden-visually");
+          }
         }
       })();
     });
     this.nodesEl = this.msgEl.createDiv({ cls: "dsh-chat-nodes" });
-    this.runningEl = this.msgEl.createDiv({ cls: "dsh-chat-status", text: this.runtime.i18n.t("chat.running") });
-    this.emptyEl = this.msgEl.createDiv({ cls: "dsh-chat-status", text: this.runtime.i18n.t("chat.noSession") });
+    this.runningEl = this.msgEl.createDiv({ cls: "dsh-chat-status dsh-hidden", text: this.runtime.i18n.t("chat.running") });
+    this.emptyWrapEl = this.msgEl.createDiv({ cls: "dsh-empty-wrap dsh-hidden" });
+    this.emptyTextEl = this.emptyWrapEl.createDiv({ cls: "dsh-chat-status" });
+    this.emptyRetryBtn = this.emptyWrapEl.createEl("button", {
+      text: this.runtime.i18n.t("chat.retryConnect"),
+      attr: { type: "button" },
+    });
+    this.emptyRetryBtn.addEventListener("click", () => {
+      void this.handleRetryConnect();
+    });
     // 底部状态区（待办面板 → 目标面板 → 用量行 → 输入框）：建在 input 之前，故输入框恒在最下方。
     // 初始 dsh-hidden：有数据才移除（数据缺失时完全不渲染，不产生空壳元素）。
     this.todosEl = contentEl.createDiv({ cls: "dsh-todos dsh-hidden" });
@@ -161,27 +233,50 @@ export class DshChatView extends ItemView {
         this.maybeShowNextApproval();
       })
     );
+    this.disposers.push(this.runtime.onConnectionChange(() => this.renderConnectionState()));
+    const workspace =
+      (this.app as Partial<App> | undefined)?.workspace ??
+      (this.runtime.plugin?.app as Partial<App> | undefined)?.workspace;
+    if (workspace && typeof workspace.on === "function") {
+      const onVisible = (): void => this.maybeShowNextApproval();
+      const activeLeafRef = workspace.on("active-leaf-change", onVisible);
+      const layoutChangeRef = workspace.on("layout-change", onVisible);
+      if (typeof (this as { registerEvent?: (ref: ReturnType<App["workspace"]["on"]>) => void }).registerEvent === "function") {
+        this.registerEvent(activeLeafRef);
+        this.registerEvent(layoutChangeRef);
+      } else if (typeof workspace.offref === "function") {
+        this.disposers.push(() => workspace.offref(activeLeafRef));
+        this.disposers.push(() => workspace.offref(layoutChangeRef));
+      }
+    }
+    this.lastMuxState = this.runtime.muxState;
+    this.renderConnectionBanner();
+    this.renderEmptyState(this.view);
+    this.render();
 
-    try {
-      await this.runtime.manager.refresh();
-    } catch (err) {
-      new Notice(this.runtime.i18n.t("chat.listLoadFailed", { message: err instanceof Error ? err.message : String(err) }));
-    }
-    this.renderHeader();
-    if (this.runtime.manager.sessions.length > 0 && !this.runtime.manager.currentId) {
-      const first = this.runtime.manager.sessions[0];
-      await this.openConversation(first.sessionId);
-    }
+    // 启动期后台端口引导仍在跑时，旧端口 ECONNREFUSED 属正常过渡态，不弹误报 Notice
+    await this.syncSessionsOnConnect({ notifyOnError: this.runtime.bootstrapping !== true });
+    if (this.closed) return;
+    this.maybeShowNextApproval();
     // 宿主级模型目录（TASK-030 项 1）：与是否已有会话无关，打开面板即拉一次；失败静默隐藏选择区
     void this.loadModelCatalog();
   }
 
   async onClose(): Promise<void> {
+    this.closed = true;
     this.cancelFrame();
     if (this.renderTimer) {
       clearTimer(this.renderTimer);
       this.renderTimer = null;
     }
+    this.setStopPending(false);
+    this.pendingPrependAnchor = null;
+    this.loadingSession = false;
+    this.loadingSessionEpoch += 1;
+    this.syncSessionEpoch += 1;
+    this.syncingSessions = false;
+    this.pendingSessionSync = false;
+    this.syncSessionsPromise = null;
     // input 在 onOpen 中创建：onOpen 提前抛错时 onClose 仍可能被调用，故用可选链防御
     this.input?.dispose();
     for (const dispose of this.disposers) dispose();
@@ -195,14 +290,27 @@ export class DshChatView extends ItemView {
    * `session.history`，导致 "invalid payload for session.history"。改名并防御非字符串入参。
    */
   private async openConversation(sessionId: string): Promise<void> {
-    if (typeof sessionId !== "string" || sessionId.length === 0) return;
+    if (typeof sessionId !== "string" || sessionId.length === 0 || this.closed) return;
+    const epoch = ++this.loadingSessionEpoch;
+    this.loadingSession = true;
+    this.scheduleFrame();
     try {
       await this.runtime.manager.openSession(sessionId);
-      this.render();
+      if (this.closed || epoch !== this.loadingSessionEpoch) return;
+      this.loadingSession = false;
+      this.scheduleFrame();
       this.renderHeader();
       void this.loadCommands(sessionId); // 命令清单随会话加载（联想与路由都需要）
     } catch (err) {
-      new Notice(this.runtime.i18n.t("chat.openFailed", { message: err instanceof Error ? err.message : String(err) }));
+      if (!this.closed && epoch === this.loadingSessionEpoch) {
+        this.renderHeader();
+        new Notice(formatDshActionError("chat.openFailed", err, this.translate));
+      }
+    } finally {
+      if (epoch === this.loadingSessionEpoch) {
+        this.loadingSession = false;
+        if (!this.closed) this.scheduleFrame();
+      }
     }
   }
 
@@ -267,7 +375,7 @@ export class DshChatView extends ItemView {
       const outcome = classifyCommandResult(res);
       if (outcome === "fallback") return "not-a-command"; // 词法成立但名字未注册：按普通消息处理
       if (outcome === "failed") {
-        if (!res.ok) new Notice(this.runtime.i18n.t("chat.commandSendFailed", { message: res.error.message }));
+        if (!res.ok) new Notice(this.formatRpcError("chat.commandSendFailed", res.error));
         else if (res.value !== undefined && res.value.result.kind === "error") {
           // 命令存在但执行失败：提示失败原因，**不**把命令行当正文重发
           new Notice(this.runtime.i18n.t("chat.commandFailed", { name, text: res.value.result.text }));
@@ -282,7 +390,7 @@ export class DshChatView extends ItemView {
       );
       return "ok";
     } catch (err) {
-      new Notice(this.runtime.i18n.t("chat.commandSendFailed", { message: err instanceof Error ? err.message : String(err) }));
+      new Notice(formatDshActionError("chat.commandSendFailed", err, this.translate));
       return "failed";
     }
   }
@@ -301,13 +409,13 @@ export class DshChatView extends ItemView {
       const content = buildPromptContent(resolved, images);
       const res = await this.runtime.manager.promptContent(sessionId, content, "queue");
       if (!res.ok) {
-        new Notice(this.runtime.i18n.t("chat.sendFailed", { message: res.error.message }));
+        new Notice(this.formatRpcError("chat.sendFailed", res.error));
         clearPendingPlan(); // 服务端拒绝时本地 pending 标记要回滚，否则「计划模式切换中…」永久卡住
         return false;
       }
       return true;
     } catch (err) {
-      new Notice(this.runtime.i18n.t("chat.sendFailed", { message: err instanceof Error ? err.message : String(err) }));
+      new Notice(formatDshActionError("chat.sendFailed", err, this.translate));
       clearPendingPlan();
       return false;
     }
@@ -320,9 +428,9 @@ export class DshChatView extends ItemView {
       this.runtime.settings.values.inlineEditSessionId = "";
       await this.runtime.settings.save().catch(() => undefined);
       await this.openConversation(id);
-      new Notice(this.runtime.i18n.t("chat.clearDone"));
+      if (!this.closed) new Notice(this.runtime.i18n.t("chat.clearDone"));
     } catch (err) {
-      new Notice(this.runtime.i18n.t("chat.clearFailed", { message: err instanceof Error ? err.message : String(err) }));
+      if (!this.closed) new Notice(formatDshActionError("chat.clearFailed", err, this.translate));
     }
   }
 
@@ -370,28 +478,66 @@ export class DshChatView extends ItemView {
     select.addEventListener("change", () => {
       if (select.value) void this.openConversation(select.value);
     });
-    const newBtn = row.createEl("button", { text: this.runtime.i18n.t("chat.new") });
+    const newBtn = row.createEl("button", { text: this.runtime.i18n.t("chat.new"), attr: { type: "button" } });
     newBtn.addEventListener("click", () => {
       void (async () => {
         try {
           const id = await this.runtime.manager.newSession();
+          if (this.closed) return;
           await this.openConversation(id);
         } catch (err) {
-          new Notice(this.runtime.i18n.t("chat.newSessionFailed", { message: err instanceof Error ? err.message : String(err) }));
+          if (!this.closed) {
+            new Notice(formatDshActionError("chat.newSessionFailed", err, this.translate));
+          }
         }
       })();
     });
-    const stopBtn = row.createEl("button", { text: this.runtime.i18n.t("chat.stop") });
+    const stopBtn = row.createEl("button", { text: this.runtime.i18n.t("chat.stop"), attr: { type: "button" } });
     stopBtn.addEventListener("click", () => {
-      void (async () => {
-        if (this.runtime.manager.currentId) {
-          const res = await this.runtime.manager.cancel(this.runtime.manager.currentId);
-          if (!res.ok) new Notice(this.runtime.i18n.t("chat.stopFailed", { message: res.error.message }));
-        }
-      })();
+      void this.handleStop();
     });
+    this.stopBtn = stopBtn;
     this.headerSelect = select;
     return select;
+  }
+
+  private setStopPending(pending: boolean): void {
+    this.stopPending = pending;
+    if (this.stopTimer !== null) {
+      clearTimer(this.stopTimer);
+      this.stopTimer = null;
+    }
+    if (pending) {
+      this.stopTimer = setTimer(() => {
+        this.stopTimer = null;
+        if (!this.closed) this.setStopPending(false);
+      }, STOP_PENDING_TIMEOUT_MS);
+    }
+    if (this.stopBtn) {
+      this.stopBtn.disabled = pending;
+      this.stopBtn.setText(this.runtime.i18n.t(pending ? "chat.stopping" : "chat.stop"));
+    }
+  }
+
+  private async handleStop(): Promise<void> {
+    const sessionId = this.runtime.manager.currentId;
+    if (!sessionId || this.stopPending || this.closed) return;
+    this.setStopPending(true);
+    try {
+      const res = await this.runtime.manager.cancel(sessionId);
+      if (this.closed) return;
+      if (!res.ok) {
+        if (this.runtime.manager.currentId === sessionId) this.setStopPending(false);
+        new Notice(this.formatRpcError("chat.stopFailed", res.error));
+      } else if (this.runtime.manager.currentId === sessionId && !this.view?.running) {
+        this.setStopPending(false);
+      }
+    } catch (err) {
+      if (!this.closed) {
+        if (this.runtime.manager.currentId === sessionId) this.setStopPending(false);
+        new Notice(formatDshActionError("chat.stopFailed", err, this.translate));
+      }
+    }
   }
 
   /** 外部（如命令面板）触发会话列表变化后刷新头部下拉。 */
@@ -415,16 +561,22 @@ export class DshChatView extends ItemView {
 
   /** 拉取宿主模型目录（失败静默隐藏选择区：不因为一个可选功能打扰用户）。 */
   private async loadModelCatalog(): Promise<void> {
+    if (this.catalogLoading || this.closed) return;
+    this.catalogLoading = true;
     try {
       const res = await this.runtime.manager.modelCatalog();
+      if (this.closed) return;
       if (!res.ok) throw new Error(res.error.message);
       this.catalog = res.value;
       this.modelSig = null; // 目录变化 → 强制下一次同步重建选项
       this.scheduleFrame();
     } catch (err) {
+      if (this.closed) return;
       console.error("[dsh-bridge] 模型目录拉取失败:", err);
       this.catalog = null;
       this.scheduleFrame();
+    } finally {
+      this.catalogLoading = false;
     }
   }
 
@@ -444,7 +596,7 @@ export class DshChatView extends ItemView {
     const effortSelect = this.effortSelect;
     if (!row || !modelSelect || !effortSelect) return;
     const options = modelOptions(this.catalog ?? undefined);
-    if (options.length === 0 || !this.runtime.manager.currentId) {
+    if (options.length === 0 || !this.runtime.manager.currentId || this.loadingSession) {
       row.addClass("dsh-hidden"); // 未加载/加载失败/无会话：整行不占位
       this.modelSig = null;
       return;
@@ -479,7 +631,7 @@ export class DshChatView extends ItemView {
         ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }),
       });
       if (!res.ok) {
-        new Notice(this.runtime.i18n.t("chat.modelSwitchFailed", { message: res.error.message }));
+        new Notice(this.formatRpcError("chat.modelSwitchFailed", res.error));
         // 失败：下一次渲染把下拉拨回 modelSelection 投影里的真实选择
         this.modelSig = null;
         this.scheduleFrame();
@@ -487,7 +639,7 @@ export class DshChatView extends ItemView {
       // 成功：**不动** modelSig —— 保持用户所选，等 host 的 modelSelection 投影回来再对齐
       //（提前清签名会让下拉在下一次渲染时闪回旧值）
     } catch (err) {
-      new Notice(this.runtime.i18n.t("chat.modelSwitchFailed", { message: err instanceof Error ? err.message : String(err) }));
+      new Notice(formatDshActionError("chat.modelSwitchFailed", err, this.translate));
       this.modelSig = null;
       this.scheduleFrame();
     }
@@ -509,12 +661,12 @@ export class DshChatView extends ItemView {
         ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }),
       });
       if (!res.ok) {
-        new Notice(this.runtime.i18n.t("chat.modelSwitchFailed", { message: res.error.message }));
+        new Notice(this.formatRpcError("chat.modelSwitchFailed", res.error));
         this.modelSig = null;
         this.scheduleFrame();
       }
     } catch (err) {
-      new Notice(this.runtime.i18n.t("chat.modelSwitchFailed", { message: err instanceof Error ? err.message : String(err) }));
+      new Notice(formatDshActionError("chat.modelSwitchFailed", err, this.translate));
       this.modelSig = null;
       this.scheduleFrame();
     }
@@ -601,10 +753,10 @@ export class DshChatView extends ItemView {
       const res = goal === null
         ? await this.runtime.manager.goalCreate(sessionId, { objective })
         : await this.runtime.manager.goalEdit(sessionId, goalRefOf(goal), { objective });
-      if (!res.ok) new Notice(this.runtime.i18n.t("chat.goalFailed", { message: res.error.message }));
+      if (!res.ok) new Notice(this.formatRpcError("chat.goalFailed", res.error));
       else this.goalSig = null; // 成功：等投影回来重绘（并收起输入行）
     } catch (err) {
-      new Notice(this.runtime.i18n.t("chat.goalFailed", { message: err instanceof Error ? err.message : String(err) }));
+      new Notice(formatDshActionError("chat.goalFailed", err, this.translate));
     } finally {
       this.goalBusy = false;
       this.scheduleFrame();
@@ -627,13 +779,142 @@ export class DshChatView extends ItemView {
             : action === "complete"
               ? await this.runtime.manager.goalComplete(sessionId, ref)
               : await this.runtime.manager.goalClear(sessionId, ref);
-      if (!res.ok) new Notice(this.runtime.i18n.t("chat.goalFailed", { message: res.error.message }));
+      if (!res.ok) new Notice(this.formatRpcError("chat.goalFailed", res.error));
       else this.goalSig = null; // 成功：投影随后到达 → 重绘（goal=null 时自动隐藏）
     } catch (err) {
-      new Notice(this.runtime.i18n.t("chat.goalFailed", { message: err instanceof Error ? err.message : String(err) }));
+      new Notice(formatDshActionError("chat.goalFailed", err, this.translate));
     } finally {
       this.goalBusy = false;
       this.scheduleFrame();
+    }
+  }
+
+  private formatRpcError(actionKey: string, error: { code: string; message: string }): string {
+    if (error.code.startsWith("auth/") || error.code.startsWith("transport/")) {
+      return formatDshActionError(actionKey, `${error.code}: ${error.message}`, this.translate);
+    }
+    return this.translate(actionKey, { message: error.message });
+  }
+
+  private async syncSessionsOnConnect(opts?: { notifyOnError?: boolean }): Promise<void> {
+    if (this.closed) return;
+    if (this.syncingSessions) {
+      this.pendingSessionSync = true;
+      return this.syncSessionsPromise ?? undefined;
+    }
+    this.syncingSessions = true;
+    const epoch = ++this.syncSessionEpoch;
+    const run = (async () => {
+      try {
+        do {
+          this.pendingSessionSync = false;
+          try {
+            await this.runtime.manager.refresh();
+          } catch (err) {
+            if (opts?.notifyOnError && !this.closed && epoch === this.syncSessionEpoch && !this.pendingSessionSync) {
+              new Notice(formatDshActionError("chat.listLoadFailed", err, this.translate));
+            }
+          }
+          if (this.closed || epoch !== this.syncSessionEpoch) return;
+          this.renderHeader();
+          if (!this.runtime.manager.currentId && !this.loadingSession && this.runtime.manager.sessions.length > 0) {
+            await this.openConversation(this.runtime.manager.sessions[0].sessionId);
+          }
+        } while (
+          this.pendingSessionSync &&
+          !this.closed &&
+          epoch === this.syncSessionEpoch &&
+          this.runtime.muxState === "connected" &&
+          (this.runtime.manager.sessions.length === 0 || !this.runtime.manager.currentId)
+        );
+      } finally {
+        if (epoch === this.syncSessionEpoch) {
+          this.syncingSessions = false;
+          this.pendingSessionSync = false;
+          this.syncSessionsPromise = null;
+        }
+      }
+    })();
+    this.syncSessionsPromise = run;
+    return run;
+  }
+
+  private renderConnectionState(): void {
+    if (this.closed) return;
+    const muxState = this.runtime.muxState;
+    if (muxState === "connected" && this.lastMuxState !== "connected" && this.catalog === null) {
+      void this.loadModelCatalog();
+    }
+    this.lastMuxState = muxState;
+    this.renderHeader();
+    if (muxState === "connected" && (this.runtime.manager.sessions.length === 0 || !this.runtime.manager.currentId)) {
+      void this.syncSessionsOnConnect();
+    }
+    this.renderConnectionBanner();
+    this.renderEmptyState(this.view);
+    this.render();
+  }
+
+  private renderConnectionBanner(): void {
+    if (!this.connBannerEl) return;
+    const serviceDown = this.runtime.mux.serviceDown && this.runtime.bootstrapping !== true;
+    const banner = describeConnectionBanner(this.runtime.muxState, serviceDown, this.translate);
+    this.connBannerEl.toggleClass("dsh-hidden", !banner.visible);
+    if (banner.visible) {
+      this.connBannerTextEl.setText(banner.text);
+      this.connBannerRetryBtn.toggleClass("dsh-hidden", !banner.showRetry);
+    }
+  }
+
+  private renderEmptyState(view: SessionView | undefined): void {
+    if (!this.emptyWrapEl) return;
+    const spec = describeEmptyState(
+      {
+        hasView: view !== undefined,
+        loadingSession: this.loadingSession,
+        muxState: this.runtime.muxState,
+        serviceDown: this.runtime.mux.serviceDown && this.runtime.bootstrapping !== true,
+        baseUrl: this.runtime.settings.dshUrl,
+      },
+      this.translate
+    );
+    this.emptyWrapEl.toggleClass("dsh-hidden", !spec.visible);
+    if (spec.visible) {
+      this.emptyTextEl.setText(spec.text);
+      this.emptyRetryBtn.toggleClass("dsh-hidden", !spec.showRetry);
+    }
+  }
+
+  private syncRetryButtons(): void {
+    const label = this.runtime.i18n.t(this.retryingConnect ? "chat.retryingConnect" : "chat.retryConnect");
+    for (const btn of [this.connBannerRetryBtn, this.emptyRetryBtn]) {
+      if (!btn) continue;
+      btn.disabled = this.retryingConnect;
+      btn.setText(label);
+    }
+  }
+
+  private async handleRetryConnect(): Promise<void> {
+    if (this.retryingConnect || this.closed) return;
+    this.retryingConnect = true;
+    this.syncRetryButtons();
+    try {
+      const ok = await this.runtime.retryConnection();
+      if (this.closed) return;
+      if (ok) {
+        if (this.catalog === null) void this.loadModelCatalog();
+        await this.syncSessionsOnConnect();
+      }
+    } finally {
+      this.retryingConnect = false;
+      if (!this.closed) {
+        this.syncRetryButtons();
+        this.lastMuxState = this.runtime.muxState;
+        this.renderHeader();
+        this.renderConnectionBanner();
+        this.renderEmptyState(this.view);
+        this.render();
+      }
     }
   }
 
@@ -642,6 +923,7 @@ export class DshChatView extends ItemView {
    * 限流只负责压低请求频率；实际 DOM 写入统一交给 scheduleFrame() 合帧。
    */
   private render(): void {
+    if (this.closed) return;
     const now = Date.now();
     if (now - this.lastRenderAt < 150) {
       if (!this.renderPending) {
@@ -663,6 +945,7 @@ export class DshChatView extends ItemView {
    * 优先 requestAnimationFrame（与浏览器绘制对齐）；不可用时（后台窗口/测试环境）回退 16ms 定时器。
    */
   private scheduleFrame(): void {
+    if (this.closed) return;
     if (this.frameRaf !== null || this.frameTimer !== null) return; // 已有挂起帧：本次请求被合并
     if (typeof window.requestAnimationFrame === "function") {
       this.frameRaf = window.requestAnimationFrame(() => {
@@ -690,31 +973,40 @@ export class DshChatView extends ItemView {
   }
 
   private renderNow(): void {
+    if (this.closed) return;
     const view = this.view;
     const msg = this.msgEl;
     // 几何只在 DOM 变更**之前**读一次（此刻无待提交的样式/布局变更，量取不触发强制同步布局）；
-    // 变更之后只写一次 scrollTop，绝不再读 scrollHeight。
+    // 变更之后通常只写一次 scrollTop，绝不再读 scrollHeight（仅 loadOlder 前插补偿分支例外）。
     const scrollTop = msg.scrollTop;
     const atBottom = scrollTop + msg.clientHeight >= msg.scrollHeight - 4;
 
+    this.renderConnectionBanner();
+
     this.planEl.empty();
-    if (view) {
+    if (view && !this.loadingSession) {
       if (view.plan.pending) this.planEl.createDiv({ cls: "dsh-plan-banner", text: this.runtime.i18n.t("chat.planPending") });
       else if (view.plan.active) this.planEl.createDiv({ cls: "dsh-plan-banner", text: this.runtime.i18n.t("chat.planActive") });
     }
 
     // 状态区在「无视图」分支之前渲染：切到无会话时同样要收起（否则会留着上个会话的用量/待办）
-    this.renderStatus(view);
-    this.renderGoal(view);
-    this.renderModelRow(view);
+    const activeView = this.loadingSession ? undefined : view;
+    this.renderStatus(activeView);
+    this.renderGoal(activeView);
+    this.renderModelRow(activeView);
 
-    if (!view) {
-      this.cachedSessionId = null;
-      this.nodeCache.clear();
-      this.nodesEl.empty();
+    if (!view || this.loadingSession) {
+      if (!view) {
+        this.cachedSessionId = null;
+        this.nodeCache.clear();
+        this.nodesEl.empty();
+      }
+      if (this.stopPending) this.setStopPending(false);
+      this.pendingPrependAnchor = null;
+      this.nodesEl.addClass("dsh-hidden");
       this.olderBtn.addClass("dsh-hidden");
       this.runningEl.addClass("dsh-hidden");
-      this.emptyEl.removeClass("dsh-hidden");
+      this.renderEmptyState(view);
       return;
     }
 
@@ -724,12 +1016,20 @@ export class DshChatView extends ItemView {
       this.nodesEl.empty();
       // 「加载更早」状态是会话相关的：切会话后重置，避免旧会话的 hasMore=false 把按钮带没了
       this.olderHasMore = null;
+      this.pendingPrependAnchor = null;
+      if (this.stopPending) this.setStopPending(false);
     }
 
+    if (!view.running && this.stopPending) {
+      this.setStopPending(false);
+    }
+
+    this.nodesEl.removeClass("dsh-hidden");
     this.olderBtn.removeClass("dsh-hidden"); // 有视图时移除初始无视图分支留下的 display:none（真机验收 #4 根因：按钮永远不可见）
-    this.olderBtn.toggleClass("dsh-hidden-visually", this.olderHasMore === false);
+    const hasMore = view.hasMore ?? this.olderHasMore;
+    this.olderBtn.toggleClass("dsh-hidden-visually", hasMore === false);
     this.runningEl.toggleClass("dsh-hidden", !view.running);
-    this.emptyEl.addClass("dsh-hidden");
+    this.renderEmptyState(view);
 
     const seen = new Set<string>();
     for (const node of view.nodes) {
@@ -755,8 +1055,15 @@ export class DshChatView extends ItemView {
       }
     }
 
-    // 变更后只写一次 scrollTop：钉底写钳位哨兵值，否则原样写回用户位置——均不读取布局。
-    msg.scrollTop = atBottom ? SCROLL_TO_BOTTOM : scrollTop;
+    if (this.pendingPrependAnchor !== null) {
+      const anchor = this.pendingPrependAnchor;
+      this.pendingPrependAnchor = null;
+      const newHeight = msg.scrollHeight;
+      msg.scrollTop = anchor.scrollTop + Math.max(0, newHeight - anchor.scrollHeight);
+    } else {
+      // 变更后只写一次 scrollTop：钉底写钳位哨兵值，否则原样写回用户位置——均不读取布局。
+      msg.scrollTop = atBottom ? SCROLL_TO_BOTTOM : scrollTop;
+    }
   }
 
   /** 构建单条消息 DOM；与缓存解耦，返回元素供 renderNow 复用或重建。 */
@@ -824,34 +1131,78 @@ export class DshChatView extends ItemView {
     this.todosSig = writeTodos(this.todosEl, view?.todos, this.translate, this.todosSig);
   }
 
-  private maybeShowNextApproval(): void {
+  maybeShowNextApproval(): void {
+    if (this.closed || !this.isPanelVisible()) return;
     const current = this.runtime.manager.currentId;
     const p = this.runtime.approvals.pendingApprovals.find((a) => a.sessionId === current) ?? this.runtime.approvals.pendingApprovals[0];
     if (p && !this.approvalModalOpen) {
       this.approvalModalOpen = true;
-      new ApprovalModal(this.app, p, this.runtime.approvals, () => (this.approvalModalOpen = false), this.runtime.i18n).open();
+      const sessionLabel = p.sessionId !== current ? this.runtime.manager.sessionTitle(p.sessionId) : undefined;
+      new ApprovalModal(
+        this.app,
+        p,
+        this.runtime.approvals,
+        (resolved) => {
+          this.approvalModalOpen = false;
+          const stillPending = this.runtime.approvals.pendingApprovals.some((a) => a.eventId === p.eventId);
+          if (resolved || !stillPending) {
+            queueMicrotask(() => {
+              if (!this.closed) this.maybeShowNextApproval();
+            });
+          }
+        },
+        this.runtime.i18n,
+        sessionLabel
+      ).open();
     }
     const q = this.runtime.approvals.pendingQuestions.find((x) => x.sessionId === current) ?? this.runtime.approvals.pendingQuestions[0];
     if (q && !this.questionModalOpen) {
       this.questionModalOpen = true;
-      new QuestionModal(this.app, q, this.runtime.approvals, () => (this.questionModalOpen = false), this.runtime.i18n).open();
+      const sessionLabel = q.sessionId !== current ? this.runtime.manager.sessionTitle(q.sessionId) : undefined;
+      new QuestionModal(
+        this.app,
+        q,
+        this.runtime.approvals,
+        (resolved) => {
+          this.questionModalOpen = false;
+          const stillPending = this.runtime.approvals.pendingQuestions.some((x) => x.eventId === q.eventId);
+          if (resolved || !stillPending) {
+            queueMicrotask(() => {
+              if (!this.closed) this.maybeShowNextApproval();
+            });
+          }
+        },
+        this.runtime.i18n,
+        sessionLabel
+      ).open();
     }
   }
 }
 
 export class ApprovalModal extends Modal {
+  private resolved = false;
+
   constructor(
     app: App,
     private p: PendingApproval,
     private center: { decideApproval(p: PendingApproval, outcome: "allowed-once" | "rejected"): Promise<boolean> },
-    private onCloseCb: () => void,
-    private i18n: I18n
+    private onCloseCb: (resolved: boolean) => void,
+    private i18n: I18n,
+    private sessionLabel?: string
   ) {
     super(app);
   }
 
   onOpen(): void {
+    this.resolved = false;
+    this.contentEl.empty();
     this.titleEl.setText(this.i18n.t("approval.title", { toolName: this.p.toolName }));
+    if (this.sessionLabel) {
+      this.contentEl.createDiv({
+        cls: "dsh-modal-session-tag",
+        text: this.i18n.t("approval.otherSession", { session: this.sessionLabel }),
+      });
+    }
     this.contentEl.createEl("p").setText(this.p.reason ?? this.i18n.t("approval.noReason"));
     new Setting(this.contentEl)
       .addButton((b) => b.setButtonText(this.i18n.t("approval.reject")).onClick(() => void this.decide("rejected")))
@@ -862,37 +1213,49 @@ export class ApprovalModal extends Modal {
     try {
       const claimed = await this.center.decideApproval(this.p, outcome);
       if (claimed) {
+        this.resolved = true;
         this.close();
         return;
       }
       // 应答未被接受（bad-response）：保留弹窗供重试（旧交互保留）
       new Notice(this.i18n.t("approval.notAccepted"));
     } catch (err) {
-      new Notice(this.i18n.t("approval.failed", { message: err instanceof Error ? err.message : String(err) }));
+      new Notice(formatDshActionError("approval.failed", err, (key, params) => this.i18n.t(key, params)));
       // 不关闭：按钮可再次点击重试
     }
   }
 
   onClose(): void {
-    this.onCloseCb();
+    this.onCloseCb(this.resolved);
   }
 }
 
 export class QuestionModal extends Modal {
   private answers: AskUserQuestionAnswerItem[] = [];
+  private resolved = false;
 
   constructor(
     app: App,
     private p: PendingQuestion,
     private center: { answerQuestion(p: PendingQuestion, answers: AskUserQuestionAnswerItem[]): Promise<boolean> },
-    private onCloseCb: () => void,
-    private i18n: I18n
+    private onCloseCb: (resolved: boolean) => void,
+    private i18n: I18n,
+    private sessionLabel?: string
   ) {
     super(app);
   }
 
   onOpen(): void {
+    this.resolved = false;
+    this.answers = [];
+    this.contentEl.empty();
     this.titleEl.setText(this.i18n.t("question.title"));
+    if (this.sessionLabel) {
+      this.contentEl.createDiv({
+        cls: "dsh-modal-session-tag",
+        text: this.i18n.t("approval.otherSession", { session: this.sessionLabel }),
+      });
+    }
     for (const q of this.p.questions) {
       this.contentEl.createEl("h6").setText(q.header ?? q.question);
       if (q.detail) this.contentEl.createEl("p").setText(q.detail);
@@ -906,21 +1269,23 @@ export class QuestionModal extends Modal {
         });
       } else {
         const selected = new Set<string>();
+        const answer: AskUserQuestionAnswerItem = { id: q.id, selected: [] };
+        this.answers.push(answer);
         for (const opt of options) {
           const label = this.contentEl.createEl("label");
           const cb = label.createEl("input", { attr: { type: q.multiSelect ? "checkbox" : "radio", name: `q-${q.id}` } });
           cb.addEventListener("change", () => {
-            if (cb.checked) selected.add(opt.label);
-            else selected.delete(opt.label);
+            if (q.multiSelect) {
+              if (cb.checked) selected.add(opt.label);
+              else selected.delete(opt.label);
+              answer.selected = [...selected];
+            } else {
+              answer.selected = cb.checked ? [opt.label] : [];
+            }
           });
           label.appendText(opt.label + (opt.description ? `（${opt.description}）` : ""));
           this.contentEl.createEl("br");
         }
-        const answer: AskUserQuestionAnswerItem = { id: q.id, selected: [] };
-        this.answers.push(answer);
-        this.contentEl.addEventListener("change", () => {
-          answer.selected = [...selected];
-        });
       }
     }
     new Setting(this.contentEl).addButton((b) => b.setButtonText(this.i18n.t("question.submit")).setCta().onClick(() => void this.submit()));
@@ -930,17 +1295,18 @@ export class QuestionModal extends Modal {
     try {
       const claimed = await this.center.answerQuestion(this.p, this.answers);
       if (claimed) {
+        this.resolved = true;
         this.close();
         return;
       }
       new Notice(this.i18n.t("question.notAccepted"));
     } catch (err) {
-      new Notice(this.i18n.t("question.failed", { message: err instanceof Error ? err.message : String(err) }));
+      new Notice(formatDshActionError("question.failed", err, (key, params) => this.i18n.t(key, params)));
       // 不关闭：可重试
     }
   }
 
   onClose(): void {
-    this.onCloseCb();
+    this.onCloseCb(this.resolved);
   }
 }

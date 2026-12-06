@@ -17,8 +17,10 @@ import {
   onDiscoveryResult,
   onReconnectFailure,
   REFIND_COOLDOWN_FAILURES,
+  REFIND_COOLDOWN_STEPS,
   REFIND_FAILURES,
   REFIND_MAX_MISSES,
+  resetRefindCooldown,
   shouldRefind,
 } from "../../src/core/refind";
 
@@ -142,5 +144,58 @@ describe("refind 冷却期", () => {
     onReconnectFailure(s);
     expect(s.givenUp).toBe(false);
     expect(shouldRefind(s)).toBe(true);
+  });
+
+  it("连续空跑进入退避冷却：阈值按 3 → 8 → 15 → 30 递增并封顶", () => {
+    expect(REFIND_MAX_MISSES).toBe(2);
+    expect(REFIND_COOLDOWN_STEPS).toEqual([3, 8, 15, 30]);
+
+    const s = createRefindState();
+    // 达到首次触发阈值
+    for (let i = 0; i < REFIND_FAILURES; i++) onReconnectFailure(s);
+    expect(shouldRefind(s)).toBe(true);
+
+    // 依次经历 3 → 8 → 15 → 30，再额外一轮仍封顶 30
+    for (const expectedThreshold of [3, 8, 15, 30, 30]) {
+      for (let m = 0; m < REFIND_MAX_MISSES; m++) onDiscoveryResult(s, false);
+      expect(s.givenUp).toBe(true);
+      for (let i = 0; i < expectedThreshold - 1; i++) {
+        onReconnectFailure(s);
+        expect(s.givenUp).toBe(true);
+      }
+      onReconnectFailure(s);
+      expect(s.givenUp).toBe(false);
+      expect(shouldRefind(s)).toBe(true);
+    }
+  });
+
+  it("resetRefindCooldown 立刻解除冷却并重置退避档位（用于窗口切回或手动重试）", () => {
+    const s = createRefindState();
+    for (let i = 0; i < REFIND_FAILURES; i++) onReconnectFailure(s);
+    for (let m = 0; m < REFIND_MAX_MISSES; m++) onDiscoveryResult(s, false);
+    expect(s.givenUp).toBe(true);
+    resetRefindCooldown(s);
+    expect(s.givenUp).toBe(false);
+    expect(s.misses).toBe(0);
+    expect(s.cooldownLevel).toBe(0);
+    expect(shouldRefind(s)).toBe(true);
+  });
+
+  it("发现成功或连上后也会将 cooldownLevel 归零", () => {
+    const s = createRefindState();
+    for (let i = 0; i < REFIND_FAILURES; i++) onReconnectFailure(s);
+    for (let m = 0; m < REFIND_MAX_MISSES; m++) onDiscoveryResult(s, false);
+    for (let i = 0; i < REFIND_COOLDOWN_STEPS[0]; i++) onReconnectFailure(s);
+    expect(s.cooldownLevel).toBe(1);
+
+    onDiscoveryResult(s, true);
+    expect(s.cooldownLevel).toBe(0);
+
+    for (let m = 0; m < REFIND_MAX_MISSES; m++) onDiscoveryResult(s, false);
+    for (let i = 0; i < REFIND_COOLDOWN_STEPS[0]; i++) onReconnectFailure(s);
+    expect(s.cooldownLevel).toBe(1);
+
+    onConnected(s);
+    expect(s.cooldownLevel).toBe(0);
   });
 });

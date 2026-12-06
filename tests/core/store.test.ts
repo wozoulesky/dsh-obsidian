@@ -262,4 +262,184 @@ describe("SessionStore 批4 follow/control 帧", () => {
     store.applyControlFrame({ type: "jobs", sessionId: "s1", jobs: [{ id: "j1" }] });
     expect(changed).toBe(0); // jobs 忽略且不触发 notify
   });
+
+  it("0.2.2 批量 projection.changes 帧：更新多个键、忽略未知/畸形键、整帧只 notify 一次", () => {
+    const store = new SessionStore();
+    let notifies = 0;
+    store.onChange(() => (notifies += 1));
+    store.applyControlFrame({
+      type: "projection",
+      sessionId: "s1",
+      seq: 42,
+      changes: [
+        { key: "title", val: "新标题" },
+        { key: "turnOutline", val: { big: "ignored" } },
+        { key: "todos", val: [{ content: "任务一", status: "in_progress" }] },
+        { key: "contextPressure", val: {} },
+      ],
+    });
+    expect(notifies).toBe(1);
+    expect(store.getView("s1")?.title).toBe("新标题");
+    expect(store.getView("s1")?.todos).toEqual([{ content: "任务一", status: "in_progress" }]);
+    expect(store.getView("s1")?.contextPressure).toBeUndefined();
+  });
+
+  it("空 changes 数组或畸形旧帧/畸形项不抛错也不误触发 notify", () => {
+    const store = new SessionStore();
+    let notifies = 0;
+    store.onChange(() => (notifies += 1));
+    expect(() => store.applyControlFrame({ type: "projection", sessionId: "s1", seq: 1, changes: [] })).not.toThrow();
+    expect(() =>
+      store.applyControlFrame({
+        type: "projection",
+        sessionId: "s1",
+        seq: 2,
+        changes: [null, { key: 123, val: "x" }],
+      } as unknown as SessionControlFrame)
+    ).not.toThrow();
+    expect(() =>
+      store.applyControlFrame({ type: "projection", sessionId: "s1", seq: 3, key: undefined as unknown as string, value: 1 })
+    ).not.toThrow();
+    expect(notifies).toBe(0);
+    expect(store.getView("s1")).toBeUndefined();
+  });
+
+  it("白名单过滤：未消费键（turnOutline/agentTeam）不创建视图且不挤占 LRU 缓存", () => {
+    const store = new SessionStore({ maxCachedSessions: 1 });
+    store.applyProjection("s1", "title", "keep-me", 1);
+    store.applyControlFrame({
+      type: "projection",
+      sessionId: "s-ignored",
+      seq: 10,
+      changes: [
+        { key: "turnOutline", val: { nodes: [] } },
+        { key: "agentTeam", val: { members: [] } },
+      ],
+    });
+    expect(store.getView("s-ignored")).toBeUndefined();
+    expect(store.getView("s1")?.title).toBe("keep-me");
+  });
+
+  it("LRU 淘汰：超过 maxCachedSessions 淘汰最旧的非受保护视图，受保护会话不淘汰且被淘汰会话仍保留标题与标题水位", () => {
+    const store = new SessionStore({ maxCachedSessions: 2 });
+    store.setProtectedSessionIds(["s1"]);
+    store.applyProjection("s1", "title", "one", 1);
+    store.applyProjection("s2", "title", "two", 10);
+    store.applyProjection("s3", "title", "three", 1);
+    expect(store.getView("s1")?.title).toBe("one");
+    expect(store.getView("s2")).toBeUndefined();
+    expect(store.getView("s3")?.title).toBe("three");
+    // 视图虽被淘汰，标题缓存仍保留且 higher-seq-wins 水位不退化
+    expect(store.getTitle("s2")).toBe("two");
+    expect(store.applyProjection("s2", "title", "stale-two", 5)).toBe(false);
+    expect(store.getTitle("s2")).toBe("two");
+    expect(store.ensureView("s2").title).toBe("two");
+  });
+
+  it("LRU 访问刷新顺序且淘汰同步清理非标题 projections 水位", () => {
+    const store = new SessionStore({ maxCachedSessions: 2 });
+    store.applyProjection("s1", "plan", { active: true, pending: false }, 10);
+    store.applyProjection("s2", "plan", { active: true, pending: false }, 100);
+    // 访问更新 s1，使 s2 成为最旧
+    store.applyProjection("s1", "plan", { active: false, pending: false }, 11);
+    store.applyProjection("s3", "plan", { active: true, pending: false }, 1);
+    expect(store.getView("s1")?.plan.active).toBe(false);
+    expect(store.getView("s2")).toBeUndefined();
+    expect(store.getView("s3")?.plan.active).toBe(true);
+
+    // s2 被淘汰后其旧 seq=100 非标题水位已清理：重新以 seq=1 写入应成功
+    store.applyProjection("s2", "plan", { active: false, pending: true }, 1);
+    expect(store.getView("s2")?.plan).toEqual({ active: false, pending: true });
+  });
+
+  it("applyFollowSnapshot 写入 hasMore，prependHistory 可更新或保留 hasMore", () => {
+    const store = new SessionStore();
+    store.applyFollowSnapshot("s1", makeSnapshot([], { asOfSeq: 1, values: {} }));
+    expect(store.getView("s1")?.hasMore).toBe(false);
+
+    store.applyFollowSnapshot("s1", { ...makeSnapshot([]), hasMore: true });
+    expect(store.getView("s1")?.hasMore).toBe(true);
+
+    store.prependHistory("s1", [userEvent(1, "older")]);
+    expect(store.getView("s1")?.hasMore).toBe(true);
+
+    store.prependHistory("s1", [userEvent(0, "oldest")], false);
+    expect(store.getView("s1")?.hasMore).toBe(false);
+  });
+
+  it("applyFollowSnapshot 遇到损坏记录逐条降级为 corrupt-record 提示且不破坏正常 seq 边界", () => {
+    const store = new SessionStore();
+    const badChunkRecord = { type: "chunks", event: { type: "chunkrow/text-chunks", data: { broken: true } } };
+    store.applyFollowSnapshot(
+      "s1",
+      makeSnapshot([
+        { type: "event", event: userEvent(10, "before") },
+        badChunkRecord as unknown as Extract<SessionFollowFrame, { type: "snapshot" }>["records"][number],
+        { type: "event", event: userEvent(12, "after") },
+      ])
+    );
+    const view = store.getView("s1");
+    expect(view?.nodes).toHaveLength(3);
+    expect(view?.nodes[0]).toMatchObject({ kind: "user", text: "before" });
+    expect(view?.nodes[1]).toMatchObject({ kind: "notice", reason: "corrupt-record", seq: -1 });
+    expect(view?.nodes[2]).toMatchObject({ kind: "user", text: "after" });
+    expect(view?.firstSeq).toBe(10);
+    expect(view?.lastSeq).toBe(12);
+
+    // 跨页各有一条无 seq（seq=-1）坏记录且位于相同页内索引：合并后节点 id 必须互不重复（防止 nodeCache 覆盖）
+    store.prependHistory("s1", [
+      userEvent(1, "older-before"),
+      { type: "dsh-bridge/corrupt-record", seq: -1, time: 0, data: {} },
+    ]);
+    const merged = store.getView("s1");
+    const corruptIds = (merged?.nodes ?? [])
+      .filter((n) => n.kind === "notice" && n.reason === "corrupt-record")
+      .map((n) => n.id);
+    expect(corruptIds).toHaveLength(2);
+    expect(new Set(corruptIds).size).toBe(2);
+  });
+
+  it("prependHistory 以尾页视图 running 为权威：跨页结束或旧页孤立 turn/start 均不复活 running=true", () => {
+    const store = new SessionStore();
+    // 场景 1：尾页有 turn/end（跨页正常结束 → 空闲）
+    store.applyFollowSnapshot(
+      "s1",
+      makeSnapshot([
+        { type: "event", event: { type: "turn/end", seq: 20, time: 20, data: { reason: { kind: "completed" } } } },
+      ])
+    );
+    expect(store.getView("s1")?.running).toBe(false);
+
+    store.prependHistory("s1", [
+      { type: "turn/start", seq: 10, time: 10, data: {} },
+      userEvent(11, "older"),
+    ]);
+    expect(store.getView("s1")?.running).toBe(false);
+
+    // 场景 2：尾页无 turn/end（如旧回合中途 DSH 崩溃重启），尾页本身 running=false → 前插旧页孤立 turn/start 不得复活 running
+    store.applyFollowSnapshot(
+      "s2",
+      makeSnapshot([
+        { type: "event", event: userEvent(20, "after-crash") },
+      ])
+    );
+    expect(store.getView("s2")?.running).toBe(false);
+    store.prependHistory("s2", [
+      { type: "turn/start", seq: 10, time: 10, data: {} },
+    ]);
+    expect(store.getView("s2")?.running).toBe(false);
+
+    // 场景 3：尾页本身正在运行（running=true）→ 前插旧页已结束回合仍保持 running=true
+    store.applyFollowSnapshot(
+      "s3",
+      makeSnapshot([
+        { type: "event", event: { type: "turn/start", seq: 30, time: 30, data: {} } },
+      ])
+    );
+    expect(store.getView("s3")?.running).toBe(true);
+    store.prependHistory("s3", [
+      { type: "turn/end", seq: 20, time: 20, data: { reason: { kind: "completed" } } },
+    ]);
+    expect(store.getView("s3")?.running).toBe(true);
+  });
 });

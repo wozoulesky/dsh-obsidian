@@ -1,4 +1,13 @@
-import type { AssistantStreamFrame, ContentBlock, GoalProjection, ImageAttachmentLimits, ModelSelectionProjection, SessionEvent, StreamChunk } from "../transport/types";
+import {
+  CORRUPT_RECORD_EVENT_TYPE,
+  type AssistantStreamFrame,
+  type ContentBlock,
+  type GoalProjection,
+  type ImageAttachmentLimits,
+  type ModelSelectionProjection,
+  type SessionEvent,
+  type StreamChunk,
+} from "../transport/types";
 import { isObject, numberField, readField, stringField } from "./narrow";
 
 /**
@@ -209,6 +218,8 @@ export interface SessionView {
   /** 最近一次 turn/end 的 seq（-1 表示尚未结束过回合）。 */
   lastTurnEndSeq: number;
   running: boolean;
+  /** 是否还有更早历史页（来自 follow snapshot 与 session/page 的 hasMore）。 */
+  hasMore?: boolean;
 }
 
 export function createSessionView(sessionId: string): SessionView {
@@ -390,11 +401,18 @@ function dropReplacedNodes(view: SessionView, startSeq: number, endSeq: number):
   }
 }
 
+/** 跨折叠页单调递增的坏记录占位节点序号，防止 prependHistory 拼接两页时 seq=-1 的同索引节点撞 id。 */
+let nextCorruptNodeSeq = 0;
+
 /** 把一个 SessionEvent 折叠进视图模型（纯函数，原地更新 view）。 */
 export function foldEvent(view: SessionView, event: SessionEvent): void {
-  if (event.seq > view.lastSeq) view.lastSeq = event.seq;
-  if (view.firstSeq === -1 || event.seq < view.firstSeq) view.firstSeq = event.seq;
-  const data = event.data;
+  if (typeof event !== "object" || event === null) return;
+  const seq = typeof event.seq === "number" && Number.isFinite(event.seq) ? event.seq : -1;
+  if (seq >= 0) {
+    if (seq > view.lastSeq) view.lastSeq = seq;
+    if (view.firstSeq === -1 || seq < view.firstSeq) view.firstSeq = seq;
+  }
+  const data = typeof event.data === "object" && event.data !== null ? event.data : {};
 
   // 压缩替换：先移除被替换区间的可见节点，再应用本事件（本事件自身若落在区间内，随后会被加回来，
   // 顺序不能颠倒）。
@@ -610,6 +628,15 @@ export function foldEvent(view: SessionView, event: SessionEvent): void {
     case "plan/mode":
       view.plan.active = data.active === true;
       view.plan.pending = false;
+      break;
+    case CORRUPT_RECORD_EVENT_TYPE:
+      view.nodes.push({
+        kind: "notice",
+        id: `corrupt-${seq}-${++nextCorruptNodeSeq}`,
+        reason: "corrupt-record",
+        seq,
+        rev: 0,
+      });
       break;
     // v1 已知取舍：压缩摘要（`compaction/summary`）的事件体渲染暂不处理：
     // replace 的**区间移除**已在 foldEvent 入口落实（见 dropReplacedNodes），

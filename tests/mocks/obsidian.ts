@@ -52,17 +52,223 @@ type ButtonStub = {
   onClick(cb: () => unknown): ButtonStub;
 };
 
-export class PluginSettingTab {
-  containerEl: { empty: () => void };
-  constructor(public app: unknown, public plugin: unknown) {
-    this.containerEl = { empty: () => {} };
+export type MockElementOpts =
+  | string
+  | {
+      cls?: string;
+      text?: string;
+      value?: string;
+      attr?: Record<string, string>;
+    };
+
+/**
+ * 轻量 DOM 节点替身：供 Modal / ItemView 测试使用。
+ * 支持树形查询 (`findAll`)、文本收集 (`allText`)、事件派发 (`dispatch`，含 `change` 冒泡) 与类切换。
+ */
+export class MockElement {
+  children: MockElement[] = [];
+  listeners = new Map<string, Array<(event?: unknown) => void>>();
+  classes = new Set<string>();
+  attr: Record<string, string> = {};
+  text = "";
+  value = "";
+  checked = false;
+  disabled = false;
+  shown = true;
+  scrollTop = 0;
+  clientHeight = 0;
+  scrollHeight = 0;
+  private parent: MockElement | null = null;
+
+  constructor(readonly tag = "div", cls = "", text = "") {
+    this.addClass(cls);
+    this.text = text;
   }
+
+  private applyOpts(opts?: MockElementOpts): void {
+    if (typeof opts === "string") {
+      this.addClass(opts);
+      return;
+    }
+    if (!opts) return;
+    if (opts.cls) this.addClass(opts.cls);
+    if (opts.text !== undefined) this.text = opts.text;
+    if (opts.value !== undefined) this.value = opts.value;
+    if (opts.attr) {
+      Object.assign(this.attr, opts.attr);
+      if (opts.attr.value !== undefined) this.value = opts.attr.value;
+    }
+  }
+
+  get options(): MockElement[] {
+    return this.findAll("option");
+  }
+
+  appendChild(child: MockElement): MockElement {
+    if (child.parent) {
+      const idx = child.parent.children.indexOf(child);
+      if (idx >= 0) child.parent.children.splice(idx, 1);
+    }
+    child.parent = this;
+    this.children.push(child);
+    return child;
+  }
+
+  createDiv(opts?: MockElementOpts): MockElement {
+    return this.createEl("div", opts);
+  }
+
+  createSpan(opts?: MockElementOpts): MockElement {
+    return this.createEl("span", opts);
+  }
+
+  createEl(tag: string, opts?: MockElementOpts): MockElement {
+    const el = new MockElement(tag);
+    el.applyOpts(opts);
+    return this.appendChild(el);
+  }
+
+  setText(text: string): void {
+    this.text = text;
+    this.children.length = 0;
+  }
+
+  appendText(text: string): void {
+    this.appendChild(new MockElement("#text", "", text));
+  }
+
+  empty(): void {
+    this.children.length = 0;
+    this.text = "";
+  }
+
+  remove(): void {
+    if (!this.parent) return;
+    const at = this.parent.children.indexOf(this);
+    if (at >= 0) this.parent.children.splice(at, 1);
+    this.parent = null;
+  }
+
+  addClass(...classes: string[]): void {
+    for (const item of classes) {
+      for (const token of item.split(/\s+/u)) {
+        if (token) this.classes.add(token);
+      }
+    }
+  }
+
+  removeClass(...classes: string[]): void {
+    for (const item of classes) {
+      for (const token of item.split(/\s+/u)) {
+        if (token) this.classes.delete(token);
+      }
+    }
+  }
+
+  toggleClass(cls: string | string[], value?: boolean): void {
+    const list = Array.isArray(cls) ? cls : cls.split(/\s+/u);
+    for (const token of list) {
+      if (!token) continue;
+      if (value === undefined) {
+        if (this.classes.has(token)) this.classes.delete(token);
+        else this.classes.add(token);
+      } else if (value) {
+        this.classes.add(token);
+      } else {
+        this.classes.delete(token);
+      }
+    }
+  }
+
+  hasClass(cls: string): boolean {
+    return this.classes.has(cls);
+  }
+
+  isShown(): boolean {
+    return this.shown;
+  }
+
+  addEventListener(name: string, cb: (event?: unknown) => void): void {
+    const list = this.listeners.get(name) ?? [];
+    list.push(cb);
+    this.listeners.set(name, list);
+  }
+
+  dispatch(name: string, event: unknown = {}): void {
+    for (const cb of this.listeners.get(name) ?? []) cb(event);
+    if (name === "change" && this.parent) {
+      this.parent.dispatch(name, event);
+    }
+  }
+
+  focus(): void {}
+
+  setSelectionRange(_start: number, _end: number): void {}
+
+  findAll(tag: string): MockElement[] {
+    const target = tag.toLowerCase();
+    const out: MockElement[] = [];
+    for (const child of this.children) {
+      if (child.tag.toLowerCase() === target) out.push(child);
+      out.push(...child.findAll(tag));
+    }
+    return out;
+  }
+
+  findByClass(cls: string): MockElement[] {
+    const out: MockElement[] = [];
+    for (const child of this.children) {
+      if (child.hasClass(cls)) out.push(child);
+      out.push(...child.findByClass(cls));
+    }
+    return out;
+  }
+
+  allText(): string {
+    const parts: string[] = [];
+    if (this.text) parts.push(this.text);
+    for (const child of this.children) {
+      const sub = child.allText();
+      if (sub) parts.push(sub);
+    }
+    return parts.join(" ");
+  }
+}
+
+export class PluginSettingTab {
+  containerEl = new MockElement("div");
+  constructor(public app: unknown, public plugin: unknown) {}
   /** 与真实 SettingTab 一致：hide() 由框架实现（测试里只记调用次数）。 */
   hide(): void {
     this.hidden += 1;
   }
   hidden = 0;
 }
+
+export class WorkspaceLeaf {}
+
+export class ItemView {
+  contentEl = new MockElement("div");
+  containerEl = new MockElement("div");
+  app: unknown;
+  constructor(public leaf: unknown) {
+    this.app = (leaf as { app?: unknown } | null | undefined)?.app ?? {};
+  }
+  onOpen(): Promise<void> | void {}
+  onClose(): Promise<void> | void {}
+}
+
+export const MarkdownRenderer = {
+  render: async (
+    _app: unknown,
+    markdown: string,
+    el: { setText?: (text: string) => void },
+    _sourcePath: string,
+    _component: unknown
+  ): Promise<void> => {
+    el.setText?.(markdown);
+  },
+};
 
 /** 通知 stub：吞掉真实 DOM，但记录文案——「诊断连接」等交互的正确性靠文案断言。 */
 export const mockNotices: string[] = [];
@@ -93,17 +299,23 @@ export class TFolder {
  */
 export const mockModals: Modal[] = [];
 
-/** Modal stub：只记录 open/close（真实实现负责 DOM 与遮罩）。 */
+/** Modal stub：提供 titleEl/contentEl 节点并记录 open/close 生命周期。 */
 export class Modal {
+  titleEl = new MockElement("div");
+  contentEl = new MockElement("div");
   constructor(public app: unknown) {
     mockModals.push(this);
   }
   open(): void {
     this.opened += 1;
+    this.onOpen();
   }
   close(): void {
     this.closed += 1;
+    this.onClose();
   }
+  onOpen(): void {}
+  onClose(): void {}
   opened = 0;
   closed = 0;
 }
@@ -137,7 +349,7 @@ export class Setting {
   setDesc(_d: string) {
     return this;
   }
-  addText(cb?: (text: TextStub) => unknown): TextStub {
+  addText(cb?: (text: TextStub) => unknown): this {
     const t: TextStub = {
       setValue: () => t,
       onChange: (handler) => {
@@ -146,9 +358,9 @@ export class Setting {
       },
     };
     cb?.(t);
-    return t;
+    return this;
   }
-  addButton(cb?: (button: ButtonStub) => unknown): ButtonStub {
+  addButton(cb?: (button: ButtonStub) => unknown): this {
     const b: ButtonStub = {
       setButtonText: () => b,
       setCta: () => b,
@@ -158,6 +370,6 @@ export class Setting {
       },
     };
     cb?.(b);
-    return b;
+    return this;
   }
 }

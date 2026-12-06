@@ -66,9 +66,15 @@ export class ApprovalCenter {
     return [...this.questions.values()];
   }
 
-  /** 绑定 $events 流 clientId（ready 帧）；幂等，clientId 变化时覆盖（流重开换 id）。 */
+  /** 绑定 $events 流 clientId（ready 帧）；流重开换新 id 时清空上一代遗留待决项（服务端会重放仍活跃的 pending）。 */
   bindEventsClient(clientId: string): void {
-    if (this.clientId !== clientId) this.clientId = clientId;
+    const switched = this.clientId !== undefined && this.clientId !== clientId;
+    this.clientId = clientId;
+    if (switched && (this.approvals.size > 0 || this.questions.size > 0)) {
+      this.approvals.clear();
+      this.questions.clear();
+      this.notify();
+    }
   }
 
   /**
@@ -154,4 +160,59 @@ export class ApprovalCenter {
     }
     return this.clientId;
   }
+}
+
+export interface BackgroundNoticeState {
+  approvalIds: Set<string>;
+  questionIds: Set<string>;
+}
+
+export interface BackgroundNoticeDescriptor {
+  key: "approval.bgNotice" | "question.bgNotice";
+  params?: { toolName: string };
+}
+
+/** 后台审批/提问去重集合上限（FIFO 淘汰，防止长期运行内存增长，同时容忍 $events 重连重放）。 */
+const MAX_TRACKED_NOTICE_IDS = 256;
+
+export function createBackgroundNoticeState(): BackgroundNoticeState {
+  return { approvalIds: new Set<string>(), questionIds: new Set<string>() };
+}
+
+function trackSeenId(tracked: Set<string>, id: string): boolean {
+  if (tracked.has(id)) return false;
+  tracked.add(id);
+  while (tracked.size > MAX_TRACKED_NOTICE_IDS) {
+    const oldest = tracked.values().next().value;
+    if (oldest === undefined) break;
+    tracked.delete(oldest);
+  }
+  return true;
+}
+
+/**
+ * 同步后台审批/提问去重状态并返回面板不可见时应弹出的 Notice 描述。
+ * - 不在 pending 列表变空时清空去重集（否则 $events 重连换 clientId 清空再重放会重复弹窗），改为有界 FIFO；
+ * - 面板可见期间到达的项也登记为已见，避免用户之后隐藏面板时被旧项补弹打扰。
+ */
+export function collectBackgroundNotices(
+  state: BackgroundNoticeState,
+  pendingApprovals: readonly PendingApproval[],
+  pendingQuestions: readonly PendingQuestion[],
+  panelVisible: boolean
+): BackgroundNoticeDescriptor[] {
+  const notices: BackgroundNoticeDescriptor[] = [];
+  for (const p of pendingApprovals) {
+    if (!trackSeenId(state.approvalIds, p.eventId)) continue;
+    if (!panelVisible) {
+      notices.push({ key: "approval.bgNotice", params: { toolName: p.toolName } });
+    }
+  }
+  for (const q of pendingQuestions) {
+    if (!trackSeenId(state.questionIds, q.eventId)) continue;
+    if (!panelVisible) {
+      notices.push({ key: "question.bgNotice" });
+    }
+  }
+  return notices;
 }

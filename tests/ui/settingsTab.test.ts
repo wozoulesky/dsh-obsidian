@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { I18n } from "../../src/i18n";
 import { mockButtonOnClick, mockNotices, mockTextOnChange, resetMockSettingHandlers } from "../mocks/obsidian";
 import { DshSettingTab } from "../../src/ui/settingsTab";
@@ -64,7 +64,7 @@ describe("DshSettingTab.display", () => {
 describe("诊断连接按钮", () => {
   /** 诊断按钮需要一个能调 session.list 的 client；其余设置项沿用默认替身。 */
   function pluginWithList(list: () => Promise<unknown>, detected: string | null = null) {
-    return {
+    const plugin = {
       settings: {
         values: { ...fakePlugin().settings.values },
         save: async () => {},
@@ -74,7 +74,12 @@ describe("诊断连接按钮", () => {
       runtime: { i18n: new I18n(), client: { list } },
       // 端口探测替身：默认「没探到别的入口」，各用例按需覆盖
       findWorkingDshUrl: async () => detected,
+      applyBaseUrl: async (url: string) => {
+        plugin.settings.values.dshUrl = url;
+        await plugin.settings.save();
+      },
     };
+    return plugin;
   }
 
   const DIAGNOSE_BUTTON_INDEX = 2; // display() 顺序：重置内联会话 / 导出 i18n / 诊断连接
@@ -108,7 +113,7 @@ describe("诊断连接按钮", () => {
     expect(mockNotices.at(-1)).toContain("版本过旧");
   });
 
-  it("诊断失败但探测到另一个入口 → 落盘并提示重载，而不是报「未运行」", async () => {
+  it("诊断失败但探测到另一个入口 → 落盘并提示已自动切换并生效，而不是报「未运行」", async () => {
     resetMockSettingHandlers();
     mockNotices.length = 0;
     const plugin = pluginWithList(async () => {
@@ -120,7 +125,42 @@ describe("诊断连接按钮", () => {
 
     expect(plugin.settings.values.dshUrl).toBe("http://127.0.0.1:19387");
     expect(mockNotices.at(-1)).toContain("检测到 DSH 在 http://127.0.0.1:19387");
-    expect(mockNotices.at(-1)).toContain("重启 Obsidian");
+    expect(mockNotices.at(-1)).toContain("已自动切换并生效");
+  });
+
+  it("诊断发现新端口后立即调用 applyBaseUrl 热切换并提示无需重启", async () => {
+    mockNotices.length = 0;
+    resetMockSettingHandlers();
+    const applied: Array<{ url: string; notify?: boolean }> = [];
+    const plugin = {
+      settings: {
+        values: {
+          dshUrl: "http://127.0.0.1:19387",
+          mentionMaxChars: 10000,
+          inlineEditTimeoutSec: 60,
+          historyPageSize: 20,
+          inlineEditSessionId: "",
+          dshCredentialsPath: "",
+        },
+        save: vi.fn(async () => {}),
+      },
+      runtime: {
+        i18n: new I18n(),
+        client: { list: vi.fn(async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:19387"); }) },
+      },
+      findWorkingDshUrl: vi.fn(async () => "http://127.0.0.1:53123"),
+      applyBaseUrl: vi.fn(async (url: string, _i18n: I18n, opts?: { notify?: boolean }) => {
+        applied.push({ url, notify: opts?.notify });
+      }),
+    };
+    const tab = new DshSettingTab({} as never, plugin as never);
+    tab.display();
+    const diagnoseClick = mockButtonOnClick.at(-1);
+    expect(diagnoseClick).toBeDefined();
+    await diagnoseClick?.();
+    expect(applied).toEqual([{ url: "http://127.0.0.1:53123", notify: false }]);
+    expect(mockNotices.at(-1)).toContain("53123");
+    expect(mockNotices.at(-1)).not.toContain("重启");
   });
 
   it("探测成功 → 明确说连接正常", async () => {

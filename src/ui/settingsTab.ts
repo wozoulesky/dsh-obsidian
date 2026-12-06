@@ -20,15 +20,12 @@ export class DshSettingTab extends PluginSettingTab {
       new Notice(t("settings.diagnoseOk"));
       return;
     }
-    // 诊断失败先别急着下结论：更常见的是「地址填错了入口」——桌面 App 19387、`dsh web` 3080。
-    // 探测命中就落盘并说明要重载才生效（正式客户端是用旧地址构造的，无法就地换）。
+    // 诊断失败先别急着下结论：更常见的是「地址填错了入口」或桌面端重启换了随机端口。
+    // 探测命中后立即调用 applyBaseUrl 原地热切换并落盘，无需重启 Obsidian。
     // 覆盖 onload 探测的盲区：Obsidian 先启动、DSH 后启动时，onload 那一次什么也探不到。
     const detected = await this.plugin.findWorkingDshUrl(this.plugin.settings.values.dshUrl, true);
     if (detected !== null) {
-      this.plugin.settings.values.dshUrl = detected;
-      await this.plugin.settings.save().catch(() => {
-        // 落盘失败仍提示：内存值已改，重载后用户可自行确认设置
-      });
+      await this.plugin.applyBaseUrl(detected, this.plugin.runtime.i18n, { notify: false });
       new Notice(t("settings.dshUrlDetected", { url: detected }));
       return;
     }

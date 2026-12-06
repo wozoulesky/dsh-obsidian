@@ -35,8 +35,10 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "chat.noSessionOption": "（无会话）",
   "chat.new": "新建",
   "chat.stop": "停止",
+  "chat.stopping": "正在停止…",
   "chat.older": "加载更早",
   "chat.loadingOlder": "加载中…",
+  "chat.loadingSession": "正在加载会话…",
   "chat.listLoadFailed": "会话列表拉取失败：{message}",
   "chat.openFailed": "打开会话失败：{message}",
   "chat.pleaseCreateSession": "请先创建会话",
@@ -47,6 +49,13 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "chat.planPending": "计划模式切换中…",
   "chat.planActive": "计划模式已开启",
   "chat.noSession": "尚无会话，点击「新建」开始。",
+  "chat.disconnectedHint": "当前未连接到 DSH，请确认 DSH 已启动。",
+  "chat.connectingHint": "正在连接 DSH（{url}）…",
+  "chat.retryConnect": "重新连接",
+  "chat.retryingConnect": "正在连接…",
+  "chat.connBannerNotRunning": "DSH 未运行 · 重连中…",
+  "chat.connBannerReconnecting": "正在重连 DSH…",
+  "chat.corruptRecord": "（该条历史记录无法解析，已跳过）",
   "chat.sessionFallback": "会话 {id}",
   "chat.running": "⏳ DSH 正在工作…",
   "chat.clearDone": "已清空当前会话：新建了干净会话（历史保留在 DSH 会话列表），内联编辑专用会话也已重置",
@@ -106,6 +115,8 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "approval.allowOnce": "允许一次",
   "approval.notAccepted": "应答未被接受，请重试",
   "approval.failed": "审批应答失败，请重试：{message}",
+  "approval.otherSession": "来自后台会话：{session}",
+  "approval.bgNotice": "DSH 需要你确认操作（{toolName}），请打开 DSH 面板处理",
 
   // 提问弹窗
   "question.title": "DSH 想问你几个问题",
@@ -113,6 +124,7 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "question.submit": "提交",
   "question.notAccepted": "应答未被接受，请重试",
   "question.failed": "提问应答失败，请重试：{message}",
+  "question.bgNotice": "DSH 有问题等你回答，请打开 DSH 面板处理",
 
   // 输入框
   "input.placeholder": "给 DSH 发任务…（/ 命令，@ 提及文件，Shift+Tab 计划模式）",
@@ -147,9 +159,9 @@ export const DEFAULT_STRINGS: Record<string, string> = {
 
   // 设置
   "settings.dshUrlName": "DSH 地址",
-  "settings.dshUrlDesc": "本地 DSH 服务地址。一般不用手填——插件会自动探测可用地址（桌面版每次启动会分配随机端口；dsh web 命令默认 http://127.0.0.1:3080）；高级用户可在此手动指定。兼容 DSH 0.1.2 线、0.1.5 线与 0.2 线（已在 0.2.0-rc.2 验证）；0.1.2 之前的版本会报 401/404，详见 README 的 DSH 版本兼容性矩阵",
+  "settings.dshUrlDesc": "本地 DSH 服务地址。一般不用手填——插件会自动探测可用地址（桌面版每次启动会分配随机端口；dsh web 命令默认 http://127.0.0.1:3080）；高级用户可在此手动指定。兼容 DSH 0.1.2 线、0.1.5 线与 0.2 线（已在 0.2.2-rc.5 验证）；0.1.2 之前的版本会报 401/404，详见 README 的 DSH 版本兼容性矩阵",
   "settings.dshUrlAutoSwitched": "DSH 地址已自动切换：检测到 DSH 在 {url}（设置里的 {previous} 连不上）",
-  "settings.dshUrlDetected": "检测到 DSH 在 {url}，已保存到设置——重启 Obsidian 或重新启用插件后生效",
+  "settings.dshUrlDetected": "检测到 DSH 在 {url}，已自动切换并生效",
   "settings.mentionMaxCharsName": "@提及文件内容上限（字符）",
   "settings.mentionMaxCharsDesc": "提及文件时注入内容的最大长度，超长截断",
   "settings.inlineEditTimeoutName": "内联编辑超时（秒）",
@@ -215,8 +227,10 @@ export const EN_STRINGS: Record<string, string> = {
   "chat.noSessionOption": "(no session)",
   "chat.new": "New",
   "chat.stop": "Stop",
+  "chat.stopping": "Stopping...",
   "chat.older": "Load earlier",
   "chat.loadingOlder": "Loading…",
+  "chat.loadingSession": "Loading session...",
   "chat.listLoadFailed": "Failed to fetch the session list: {message}",
   "chat.openFailed": "Failed to open session: {message}",
   "chat.pleaseCreateSession": "Create a session first",
@@ -227,6 +241,13 @@ export const EN_STRINGS: Record<string, string> = {
   "chat.planPending": "Switching plan mode…",
   "chat.planActive": "Plan mode is on",
   "chat.noSession": "No sessions yet. Click \"New\" to start.",
+  "chat.disconnectedHint": "Not connected to DSH. Make sure DSH is running.",
+  "chat.connectingHint": "Connecting to DSH ({url})...",
+  "chat.retryConnect": "Reconnect",
+  "chat.retryingConnect": "Connecting...",
+  "chat.connBannerNotRunning": "DSH not running · reconnecting...",
+  "chat.connBannerReconnecting": "Reconnecting to DSH...",
+  "chat.corruptRecord": "(This history record could not be parsed and was skipped)",
   "chat.sessionFallback": "Session {id}",
   "chat.running": "⏳ DSH is working…",
   "chat.clearDone": "Current session cleared: a fresh session was created (history stays in the DSH session list), and the inline-edit session was reset too",
@@ -284,6 +305,8 @@ export const EN_STRINGS: Record<string, string> = {
   "approval.allowOnce": "Allow once",
   "approval.notAccepted": "Response wasn't accepted, please try again",
   "approval.failed": "Approval response failed, please try again: {message}",
+  "approval.otherSession": "From background session: {session}",
+  "approval.bgNotice": "DSH needs approval for {toolName}. Open the DSH panel to respond.",
 
   // Question dialog
   "question.title": "DSH has a few questions for you",
@@ -291,6 +314,7 @@ export const EN_STRINGS: Record<string, string> = {
   "question.submit": "Submit",
   "question.notAccepted": "Response wasn't accepted, please try again",
   "question.failed": "Question response failed, please try again: {message}",
+  "question.bgNotice": "DSH has a question for you. Open the DSH panel to respond.",
 
   // Input box
   "input.placeholder": "Give DSH a task… (/ for commands, @ to mention files, Shift+Tab for plan mode)",
@@ -325,9 +349,9 @@ export const EN_STRINGS: Record<string, string> = {
 
   // Settings
   "settings.dshUrlName": "DSH URL",
-  "settings.dshUrlDesc": "Local DSH service URL. You usually don't need to fill this in — the plugin auto-detects the address (the desktop app is assigned a random port on each launch; the dsh web command defaults to http://127.0.0.1:3080). Advanced users can specify it manually. Supports DSH 0.1.2, 0.1.5 and 0.2 lines (verified on 0.2.0-rc.2); versions before 0.1.2 return 401/404 — see the DSH version compatibility matrix in the README",
+  "settings.dshUrlDesc": "Local DSH service URL. You usually don't need to fill this in — the plugin auto-detects the address (the desktop app is assigned a random port on each launch; the dsh web command defaults to http://127.0.0.1:3080). Advanced users can specify it manually. Supports DSH 0.1.2, 0.1.5 and 0.2 lines (verified on 0.2.2-rc.5); versions before 0.1.2 return 401/404 — see the DSH version compatibility matrix in the README",
   "settings.dshUrlAutoSwitched": "DSH URL switched automatically: DSH found at {url} (the configured {previous} is unreachable)",
-  "settings.dshUrlDetected": "DSH detected at {url} and saved to settings — restart Obsidian or reload the plugin for it to take effect",
+  "settings.dshUrlDetected": "Detected DSH at {url} and switched immediately",
   "settings.mentionMaxCharsName": "Mentioned file content limit (characters)",
   "settings.mentionMaxCharsDesc": "Maximum length of file content injected when mentioning a file; longer content is truncated",
   "settings.inlineEditTimeoutName": "Inline edit timeout (seconds)",

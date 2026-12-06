@@ -128,3 +128,51 @@ describe("0.1.5 真实线上帧夹具", () => {
     expect(store.getView("s1")?.title).toBe("标题");
   });
 });
+
+describe("0.2.2 真实线上帧夹具", () => {
+  it("0.2.2 session/control 批量 projection.changes 帧消费已知键、跳过未消费键且单帧只 notify 一次", () => {
+    const store = new SessionStore();
+    let notifies = 0;
+    store.onChange(() => (notifies += 1));
+
+    store.applyControlFrame({
+      type: "projection",
+      sessionId: "s1",
+      seq: 88,
+      changes: [
+        { key: "title", val: "0.2.2 新标题" },
+        { key: "turnOutline", val: { entries: [{ seq: 1, kind: "user" }] } },
+        { key: "agentTeam", val: { members: [] } },
+        { key: "todos", val: [{ content: "适配 0.2.2", status: "in_progress" }] },
+        { key: "tokenUsage", val: { outputTokens: 42 } },
+        { key: "contextPressure", val: {} },
+      ],
+    });
+
+    expect(notifies).toBe(1);
+    const view = store.getView("s1");
+    expect(view?.title).toBe("0.2.2 新标题");
+    expect(view?.todos).toEqual([{ content: "适配 0.2.2", status: "in_progress" }]);
+    expect(view?.usage).toEqual({ outputTokens: 42 });
+    expect(view?.contextPressure).toBeUndefined();
+  });
+
+  it("0.2.2 仅含未消费投影键的批量帧不物化视图也不触发 notify", () => {
+    const store = new SessionStore();
+    let notifies = 0;
+    store.onChange(() => (notifies += 1));
+
+    store.applyControlFrame({
+      type: "projection",
+      sessionId: "cold-session",
+      seq: 12,
+      changes: [
+        { key: "turnOutline", val: { entries: [] } },
+        { key: "sessionListMetadata", val: { running: false } },
+      ],
+    });
+
+    expect(notifies).toBe(0);
+    expect(store.getView("cold-session")).toBeUndefined();
+  });
+});

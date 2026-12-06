@@ -12,3 +12,10 @@ tmp/
 
 # release tgz 生成物（GitHub Release 附件）
 *.tgz
+
+# 本地 git worktree 目录（隔离开发用，不上传 GitHub）
+.worktrees/
+
+# 本机 asm 项目标识（仅本机保留，不上传 GitHub）
+.asm-project
+

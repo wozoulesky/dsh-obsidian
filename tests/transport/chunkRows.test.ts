@@ -2,7 +2,7 @@
  * chunkrow 解包层单测（批 3）：三种 run 解包、seq/time/dt 前缀和、dt 负数、
  * event 透传、非法记录防呆、折叠器形状对齐。
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   expandChunkRow,
   expandChunkRowEvent,
@@ -178,5 +178,38 @@ describe("expandHistoryRecords", () => {
     const out = expandHistoryRecords(records);
     expect(out.map((e) => e.seq)).toEqual([0, 10, 11, 12, 30, 31, 32, 33]);
     expect(out.every((e) => typeof e.seq === "number" && typeof e.time === "number")).toBe(true);
+  });
+
+  it("expandHistoryRecords：单条畸形 chunkrow 降级为 corrupt-record 事件，不拖垮前后正常记录", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const records = [
+        { type: "event", event: { type: "user/message", seq: 1, time: 100, data: { id: "u1", role: "user", content: [{ type: "text", text: "hi" }], source: { kind: "user" } } } },
+        { type: "chunks", event: { type: "chunkrow/assistant", seq: 2, time: 101, data: { broken: true } } },
+        { type: "event", event: { type: "user/message", seq: 3, time: 102, data: { id: "u2", role: "user", content: [{ type: "text", text: "still here" }], source: { kind: "user" } } } },
+      ] as unknown as SessionHistoryRecord[];
+
+      const events = expandHistoryRecords(records);
+      expect(events).toHaveLength(3);
+      expect(events[0].type).toBe("user/message");
+      expect(events[1]).toMatchObject({ type: "dsh-bridge/corrupt-record", seq: 2, time: 101, data: { error: expect.any(String) } });
+      expect(events[2].type).toBe("user/message");
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("expandHistoryRecords：损坏记录缺少合法 seq/time 时回落为 seq:-1 / time:0；expandChunkRow 仍保持严格抛错", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const badRecord = { type: "chunks", event: null } as unknown as SessionHistoryRecord;
+      expect(() => expandChunkRow(badRecord)).toThrow();
+      const events = expandHistoryRecords([badRecord]);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ type: "dsh-bridge/corrupt-record", seq: -1, time: 0, data: { error: expect.any(String) } });
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

@@ -1,0 +1,897 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApprovalModal, DshChatView, QuestionModal } from "../../src/ui/chatView";
+import { I18n } from "../../src/i18n";
+import { SessionStore } from "../../src/core/store";
+import type { DshRuntime } from "../../src/main";
+import type { MuxState } from "../../src/transport/muxStream";
+import type { PendingApproval, PendingQuestion } from "../../src/core/approvalCenter";
+import type { AskUserQuestionAnswerItem } from "../../src/transport/types";
+import {
+  MockElement,
+  WorkspaceLeaf,
+  mockButtonOnClick,
+  mockModals,
+  mockNotices,
+  resetMockSettingHandlers,
+} from "../mocks/obsidian";
+
+describe("QuestionModal 与 ApprovalModal", () => {
+  it("QuestionModal 单选改选不残留旧选项（修复原 Set 只加不删 bug）", async () => {
+    resetMockSettingHandlers();
+    let submitted: AskUserQuestionAnswerItem[] = [];
+    const center = {
+      answerQuestion: vi.fn(async (_p, answers: AskUserQuestionAnswerItem[]) => {
+        submitted = answers;
+        return true;
+      }),
+    };
+    const modal = new QuestionModal(
+      {} as never,
+      {
+        eventId: "e1",
+        sessionId: "s1",
+        questions: [
+          {
+            id: "q1",
+            question: "选一个",
+            multiSelect: false,
+            options: [{ label: "A" }, { label: "B" }],
+          },
+        ],
+      },
+      center,
+      () => {},
+      new I18n()
+    );
+    modal.onOpen();
+    const inputs = (
+      modal.contentEl as unknown as { findAll(tag: string): Array<{ checked: boolean; dispatch(ev: string): void }> }
+    ).findAll("input");
+    inputs[0].checked = true;
+    inputs[0].dispatch("change");
+    inputs[0].checked = false;
+    inputs[1].checked = true;
+    inputs[1].dispatch("change");
+
+    await mockButtonOnClick.at(-1)?.();
+    expect(submitted).toEqual([{ id: "q1", selected: ["B"] }]);
+  });
+
+  it("QuestionModal 多选与自由输入均正确提交", async () => {
+    resetMockSettingHandlers();
+    let submitted: AskUserQuestionAnswerItem[] = [];
+    const center = {
+      answerQuestion: vi.fn(async (_p, answers: AskUserQuestionAnswerItem[]) => {
+        submitted = answers;
+        return true;
+      }),
+    };
+    const modal = new QuestionModal(
+      {} as never,
+      {
+        eventId: "e2",
+        sessionId: "s1",
+        questions: [
+          { id: "q1", question: "多选", multiSelect: true, options: [{ label: "X" }, { label: "Y" }] },
+          { id: "q2", question: "补充", options: [] },
+        ],
+      },
+      center,
+      () => {},
+      new I18n()
+    );
+    modal.onOpen();
+    const inputs = (
+      modal.contentEl as unknown as {
+        findAll(tag: string): Array<{ checked: boolean; value: string; dispatch(ev: string): void }>;
+      }
+    ).findAll("input");
+    inputs[0].checked = true;
+    inputs[0].dispatch("change");
+    inputs[1].checked = true;
+    inputs[1].dispatch("change");
+    inputs[0].checked = false;
+    inputs[0].dispatch("change");
+    inputs[2].value = "自定义";
+    inputs[2].dispatch("input");
+
+    await mockButtonOnClick.at(-1)?.();
+    expect(submitted).toEqual([
+      { id: "q1", selected: ["Y"] },
+      { id: "q2", selected: [], custom: "自定义" },
+    ]);
+  });
+
+  it("ApprovalModal 带跨会话标签时展示来源会话提示并能正常批准", async () => {
+    resetMockSettingHandlers();
+    const decideApproval = vi.fn(async () => true);
+    const modal = new ApprovalModal(
+      {} as never,
+      { eventId: "e3", sessionId: "s2", toolName: "write_file", reason: "写笔记" },
+      { decideApproval },
+      () => {},
+      new I18n(),
+      "后台会话 B"
+    );
+    modal.onOpen();
+    const allText = (modal.contentEl as unknown as { allText(): string }).allText();
+    expect(allText).toContain("后台会话 B");
+    await mockButtonOnClick.at(-1)?.();
+    expect(decideApproval).toHaveBeenCalledWith(expect.objectContaining({ eventId: "e3" }), "allowed-once");
+  });
+});
+
+interface ChatViewHarnessOptions {
+  muxState?: MuxState | null;
+  serviceDown?: boolean;
+  sessions?: Array<{ sessionId: string; updatedAt: number; cwd?: string }>;
+  currentId?: string;
+}
+
+function createChatViewHarness(opts: ChatViewHarnessOptions = {}) {
+  const store = new SessionStore();
+  const i18n = new I18n();
+  const connListeners = new Set<() => void>();
+  const approvalListeners = new Set<() => void>();
+  const pendingApprovals: PendingApproval[] = [];
+  const pendingQuestions: PendingQuestion[] = [];
+  const titles = new Map<string, string>();
+  const sessions = [...(opts.sessions ?? [])];
+
+  const manager = {
+    sessions,
+    currentId: opts.currentId as string | undefined,
+    sessionTitle: vi.fn((id: string) => titles.get(id) ?? store.getView(id)?.title ?? `会话 ${id}`),
+    refresh: vi.fn(async () => {}),
+    openSession: vi.fn(async (id: string) => {
+      manager.currentId = id;
+      store.applyFollowSnapshot(id, {
+        type: "snapshot",
+        header: { version: 1, id, createdAt: 1 },
+        cursor: 1,
+        records: [
+          {
+            type: "event",
+            event: {
+              seq: 1,
+              time: 1,
+              type: "user/message",
+              data: { id: "u1", content: [{ type: "text", text: `hi ${id}` }], source: { kind: "user" } },
+            },
+          },
+        ],
+        hasMore: false,
+        projections: { asOfSeq: 1, values: { title: titles.get(id) ?? `标题 ${id}` } },
+      });
+    }),
+    loadOlder: vi.fn(async (_id: string) => false),
+    loadCommands: vi.fn(async (_id: string) => []),
+    cachedCommands: vi.fn(() => null),
+    newSession: vi.fn(async () => "s-new"),
+    cancel: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
+    modelCatalog: vi.fn(async () => ({
+      ok: true as const,
+      value: { default: { provider: "ds", model: "chat" }, routableProviders: [], groups: [], failures: [] },
+    })),
+    selectModel: vi.fn(),
+    promptContent: vi.fn(),
+    runCommand: vi.fn(),
+  };
+
+  const approvals = {
+    get pendingApprovals() {
+      return [...pendingApprovals];
+    },
+    get pendingQuestions() {
+      return [...pendingQuestions];
+    },
+    onChange(listener: () => void) {
+      approvalListeners.add(listener);
+      return () => approvalListeners.delete(listener);
+    },
+    decideApproval: vi.fn(async (p: PendingApproval) => {
+      const idx = pendingApprovals.findIndex((x) => x.eventId === p.eventId);
+      if (idx >= 0) pendingApprovals.splice(idx, 1);
+      return true;
+    }),
+    answerQuestion: vi.fn(async (q: PendingQuestion) => {
+      const idx = pendingQuestions.findIndex((x) => x.eventId === q.eventId);
+      if (idx >= 0) pendingQuestions.splice(idx, 1);
+      return true;
+    }),
+  };
+
+  const workspaceListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+  const pluginApp = {
+    vault: {
+      on: vi.fn(() => ({})),
+      offref: vi.fn(),
+      getFiles: vi.fn(() => []),
+      getAllFolders: vi.fn(() => []),
+      getAbstractFileByPath: vi.fn(() => null),
+      adapter: { list: vi.fn(async () => ({ files: [], folders: [] })) },
+    },
+    workspace: {
+      on: vi.fn((event: string, cb: (...args: unknown[]) => void) => {
+        const set = workspaceListeners.get(event) ?? new Set();
+        set.add(cb);
+        workspaceListeners.set(event, set);
+        return { event, cb };
+      }),
+      offref: vi.fn((ref: { event?: string; cb?: (...args: unknown[]) => void }) => {
+        if (ref?.event && ref?.cb) {
+          workspaceListeners.get(ref.event)?.delete(ref.cb);
+        }
+      }),
+    },
+  };
+
+  const runtime = {
+    plugin: {
+      app: pluginApp,
+    },
+    settings: {
+      values: { mentionMaxChars: 8000, inlineEditSessionId: "" },
+      dshUrl: "http://127.0.0.1:53123",
+      save: vi.fn(async () => {}),
+    },
+    i18n,
+    muxState: opts.muxState === undefined ? "connected" : opts.muxState,
+    mux: { serviceDown: opts.serviceDown ?? false },
+    store,
+    manager,
+    approvals,
+    onConnectionChange(listener: () => void) {
+      connListeners.add(listener);
+      return () => connListeners.delete(listener);
+    },
+    retryConnection: vi.fn(async () => false),
+  } as unknown as DshRuntime & {
+    muxState: MuxState | null;
+    mux: { serviceDown: boolean };
+  };
+
+  const leaf = new WorkspaceLeaf() as unknown as { app?: unknown };
+  leaf.app = pluginApp;
+  const view = new DshChatView(leaf as never, runtime);
+
+  const emitConnectionChange = () => {
+    for (const l of connListeners) l();
+  };
+  const emitApprovalsChange = () => {
+    for (const l of approvalListeners) l();
+  };
+  const emitWorkspaceEvent = (event: "active-leaf-change" | "layout-change") => {
+    for (const cb of workspaceListeners.get(event) ?? []) cb();
+  };
+
+  return {
+    view,
+    runtime,
+    store,
+    manager,
+    approvals,
+    pendingApprovals,
+    pendingQuestions,
+    titles,
+    sessions,
+    emitConnectionChange,
+    emitApprovalsChange,
+    emitWorkspaceEvent,
+  };
+}
+
+describe("DshChatView 体验打磨与生命周期回归", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    mockModals.length = 0;
+    mockNotices.length = 0;
+    resetMockSettingHandlers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("isPanelVisible 反映 containerEl.isShown()，并在 onClose 后始终返回 false", async () => {
+    const { view } = createChatViewHarness();
+    const container = view.containerEl as unknown as MockElement;
+
+    container.shown = true;
+    expect(view.isPanelVisible()).toBe(true);
+
+    container.shown = false;
+    expect(view.isPanelVisible()).toBe(false);
+
+    container.shown = true;
+    await view.onOpen();
+    expect(view.isPanelVisible()).toBe(true);
+
+    await view.onClose();
+    expect(view.isPanelVisible()).toBe(false);
+  });
+
+  it("断线空态展示指引与重连按钮，点击重连显示连接中状态，连上后自动隐藏横幅并拉取会话", async () => {
+    const { view, runtime, manager, sessions, emitConnectionChange } = createChatViewHarness({
+      muxState: "reconnecting",
+      serviceDown: true,
+    });
+    manager.refresh.mockRejectedValueOnce(new Error("connect ECONNREFUSED 127.0.0.1:53123"));
+
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    // 1. 失败 Notice 使用人话诊断文案
+    expect(mockNotices.at(-1)).toContain("本机 DSH 似乎没有在运行");
+    expect(mockNotices.at(-1)).toContain("ECONNREFUSED");
+
+    const content = view.contentEl as unknown as MockElement;
+    const banner = content.findByClass("dsh-conn-banner")[0];
+    const emptyWrap = content.findByClass("dsh-empty-wrap")[0];
+    expect(banner.hasClass("dsh-hidden")).toBe(false);
+    expect(banner.allText()).toContain("DSH 未运行");
+    expect(emptyWrap.hasClass("dsh-hidden")).toBe(false);
+    expect(emptyWrap.allText()).toContain("当前未连接到 DSH");
+
+    const retryBtns = emptyWrap.findAll("button");
+    expect(retryBtns).toHaveLength(1);
+    expect(retryBtns[0].hasClass("dsh-hidden")).toBe(false);
+
+    // 2. 点击「重新连接」：立即禁用并显示「正在连接…」
+    let resolveRetry!: (ok: boolean) => void;
+    (runtime.retryConnection as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () => new Promise<boolean>((r) => (resolveRetry = r))
+    );
+    retryBtns[0].dispatch("click");
+    expect(retryBtns[0].disabled).toBe(true);
+    expect(retryBtns[0].text).toBe("正在连接…");
+
+    // 3. 重连成功：模拟 mux 连上并存在会话 -> 自动打开首个会话，横幅/空态收起
+    sessions.push({ sessionId: "s-recovered", updatedAt: 10 });
+    manager.refresh.mockResolvedValueOnce(undefined);
+    runtime.muxState = "connected";
+    runtime.mux.serviceDown = false;
+    emitConnectionChange();
+    resolveRetry(true);
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(manager.openSession).toHaveBeenCalledWith("s-recovered");
+    expect(banner.hasClass("dsh-hidden")).toBe(true);
+    expect(emptyWrap.hasClass("dsh-hidden")).toBe(true);
+
+    await view.onClose();
+  });
+
+  it("openSession 进行中显示加载会话提示；并发切换仅最新 epoch 生效", async () => {
+    const { view, manager } = createChatViewHarness({
+      sessions: [
+        { sessionId: "s1", updatedAt: 2 },
+        { sessionId: "s2", updatedAt: 1 },
+      ],
+    });
+
+    let resolveS1!: () => void;
+    let resolveS2!: () => void;
+    manager.openSession.mockImplementationOnce(
+      () =>
+        new Promise<void>((r) => {
+          resolveS1 = r;
+        })
+    );
+
+    const openPromise = view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    const content = view.contentEl as unknown as MockElement;
+    const emptyWrap = content.findByClass("dsh-empty-wrap")[0];
+    expect(emptyWrap.hasClass("dsh-hidden")).toBe(false);
+    expect(emptyWrap.allText()).toContain("正在加载会话");
+
+    // 在 s1 尚在加载时，从下拉框切换到 s2
+    const select = content.findAll("select")[0];
+    manager.openSession.mockImplementationOnce(
+      (id: string) =>
+        new Promise<void>((r) => {
+          resolveS2 = () => {
+            manager.currentId = id;
+            r();
+          };
+        })
+    );
+    select.value = "s2";
+    select.dispatch("change");
+
+    // s1 晚到完成不应覆盖 s2 的加载状态
+    resolveS1();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(emptyWrap.hasClass("dsh-hidden")).toBe(false);
+    expect(emptyWrap.allText()).toContain("正在加载会话");
+
+    resolveS2();
+    await openPromise;
+    await vi.advanceTimersByTimeAsync(200);
+    expect(manager.currentId).toBe("s2");
+
+    await view.onClose();
+  });
+
+  it("停止按钮进入「正在停止…」，随 !running、5s 兜底、cancel 失败复位，并在 onClose 清理定时器", async () => {
+    const { view, manager, store } = createChatViewHarness({
+      sessions: [{ sessionId: "s1", updatedAt: 1 }],
+    });
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    const content = view.contentEl as unknown as MockElement;
+    const stopBtn = content.findAll("button").find((b) => b.text === "停止");
+    expect(stopBtn).toBeDefined();
+
+    // 让会话处于运行中
+    store.applyFollowEvent("s1", {
+      type: "event",
+      event: { seq: 2, time: 2, type: "turn/start", data: { turn: 1 } },
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    // 1. 点击停止 -> 进入 pending，超过 5s 自动兜底恢复
+    stopBtn!.dispatch("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopBtn!.disabled).toBe(true);
+    expect(stopBtn!.text).toBe("正在停止…");
+
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(stopBtn!.disabled).toBe(false);
+    expect(stopBtn!.text).toBe("停止");
+
+    // 2. 再次点击停止，收到 turn/end (!view.running) 立即恢复
+    stopBtn!.dispatch("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopBtn!.disabled).toBe(true);
+    store.applyFollowEvent("s1", {
+      type: "event",
+      event: { seq: 3, time: 3, type: "turn/end", data: { reason: { kind: "aborted" } } },
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(stopBtn!.disabled).toBe(false);
+    expect(stopBtn!.text).toBe("停止");
+
+    // 3. cancel 抛错时立刻恢复并弹人话错误
+    store.applyFollowEvent("s1", {
+      type: "event",
+      event: { seq: 4, time: 4, type: "turn/start", data: { turn: 2 } },
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    manager.cancel.mockRejectedValueOnce(new Error("connect ECONNREFUSED 127.0.0.1:53123"));
+    stopBtn!.dispatch("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopBtn!.disabled).toBe(false);
+    expect(stopBtn!.text).toBe("停止");
+    expect(mockNotices.at(-1)).toContain("本机 DSH 似乎没有在运行");
+
+    // 4. pending 中途 onClose() 清理定时器且不抛错
+    stopBtn!.dispatch("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopBtn!.disabled).toBe(true);
+    await view.onClose();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("view.hasMore=false 立即隐藏「加载更早」；loadOlder 前插补偿滚动高度且普通流式渲染绝不在 DOM 变更后读 scrollHeight", async () => {
+    const { view, manager, store } = createChatViewHarness({
+      sessions: [{ sessionId: "s-long", updatedAt: 1 }],
+    });
+    manager.openSession.mockImplementationOnce(async (id: string) => {
+      manager.currentId = id;
+      store.applyFollowSnapshot(id, {
+        type: "snapshot",
+        header: { version: 1, id, createdAt: 1 },
+        cursor: 5,
+        records: [
+          {
+            type: "event",
+            event: {
+              seq: 5,
+              time: 5,
+              type: "user/message",
+              data: { id: "u5", content: [{ type: "text", text: "latest" }], source: { kind: "user" } },
+            },
+          },
+        ],
+        hasMore: true,
+        projections: { asOfSeq: 5, values: { title: "长会话" } },
+      });
+    });
+
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    const content = view.contentEl as unknown as MockElement;
+    const msgEl = content.findByClass("dsh-chat-messages")[0];
+    const olderBtn = msgEl.findAll("button")[0];
+    expect(olderBtn.hasClass("dsh-hidden-visually")).toBe(false);
+
+    // 模拟用户滚到顶部附近并设置可观测的 scrollHeight 属性
+    let currentHeight = 300;
+    let heightReads = 0;
+    Object.defineProperty(msgEl, "scrollHeight", {
+      configurable: true,
+      get() {
+        heightReads += 1;
+        return currentHeight;
+      },
+    });
+    msgEl.clientHeight = 200;
+    msgEl.scrollTop = 10;
+
+    // 1. 普通流式事件到达：renderNow 只在 DOM 变更前读 1 次 scrollHeight，变更后绝不再读！
+    heightReads = 0;
+    store.applyFollowEvent("s-long", {
+      type: "event",
+      event: { seq: 6, time: 6, type: "assistant/message", data: { message: { id: "a6", content: [{ type: "text", text: "stream" }] } } },
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(heightReads).toBe(1);
+
+    // 2. 点击「加载更早」：prepend 后高度从 300 涨到 750 -> scrollTop 应补偿 +450 (=460)
+    msgEl.scrollTop = 10;
+    manager.loadOlder.mockImplementationOnce(async (id: string) => {
+      store.prependHistory(
+        id,
+        [{ seq: 1, time: 1, type: "user/message", data: { id: "u1", content: [{ type: "text", text: "old" }], source: { kind: "user" } } }],
+        false
+      );
+      currentHeight = 750;
+      return false;
+    });
+
+    heightReads = 0;
+    olderBtn.dispatch("click");
+    await vi.advanceTimersByTimeAsync(200);
+
+    // 仅在点击捕获(1) + renderNow 前(1) + renderNow 后补偿(1) 读取，且 scrollTop 精确补偿
+    expect(msgEl.scrollTop).toBe(460);
+    expect(olderBtn.hasClass("dsh-hidden-visually")).toBe(true);
+
+    // 3. 下一帧普通渲染不再走补偿分支（只读 1 次）
+    heightReads = 0;
+    store.applyFollowEvent("s-long", {
+      type: "event",
+      event: { seq: 7, time: 7, type: "user/message", data: { id: "u7", content: [{ type: "text", text: "next" }], source: { kind: "user" } } },
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(heightReads).toBe(1);
+
+    // 4. 新打开 hasMore=false 的短会话，初次渲染即隐藏「加载更早」
+    manager.openSession.mockImplementationOnce(async (id: string) => {
+      manager.currentId = id;
+      store.applyFollowSnapshot(id, {
+        type: "snapshot",
+        header: { version: 1, id, createdAt: 1 },
+        cursor: 1,
+        records: [
+          {
+            type: "event",
+            event: {
+              seq: 1,
+              time: 1,
+              type: "user/message",
+              data: { id: "u1", content: [{ type: "text", text: "short" }], source: { kind: "user" } },
+            },
+          },
+        ],
+        hasMore: false,
+        projections: { asOfSeq: 1, values: { title: "短会话" } },
+      });
+    });
+    const select = content.findAll("select")[0];
+    select.value = "s-short";
+    // 预设 options 允许切换
+    await (view as unknown as { openConversation(id: string): Promise<void> }).openConversation("s-short");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(olderBtn.hasClass("dsh-hidden-visually")).toBe(true);
+
+    await view.onClose();
+  });
+
+  it("连续审批队列自动推进且后台会话附带来源标签；onClose 后不再弹出后续审批框", async () => {
+    const { view, pendingApprovals, titles, emitApprovalsChange } = createChatViewHarness({
+      sessions: [
+        { sessionId: "s1", updatedAt: 2 },
+        { sessionId: "s2", updatedAt: 1 },
+      ],
+    });
+    titles.set("s2", "后台会话 Two");
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    pendingApprovals.push(
+      { eventId: "a1", sessionId: "s1", toolName: "read_file", reason: "读当前" },
+      { eventId: "a2", sessionId: "s2", toolName: "write_file", reason: "写后台" },
+      { eventId: "a3", sessionId: "s2", toolName: "bash", reason: "关窗后不弹" }
+    );
+    emitApprovalsChange();
+
+    // 首个弹窗是当前会话 s1（不带后台标签）
+    expect(mockModals).toHaveLength(1);
+    const modal1 = mockModals[0];
+    expect((modal1.contentEl as unknown as MockElement).allText()).not.toContain("来自后台会话");
+
+    // 批准 a1 -> 关闭后微任务立即弹出 a2（带后台会话标签）
+    await mockButtonOnClick.at(-1)?.();
+    await Promise.resolve();
+    expect(mockModals).toHaveLength(2);
+    const modal2 = mockModals[1];
+    expect((modal2.contentEl as unknown as MockElement).allText()).toContain("后台会话 Two");
+
+    // 先关闭 ChatView，再关闭/批准 modal2 -> queueMicrotask 守卫生效，不会弹出 a3
+    await view.onClose();
+    await mockButtonOnClick.at(-1)?.();
+    await Promise.resolve();
+    expect(mockModals).toHaveLength(2);
+  });
+
+  it("手动关闭 ApprovalModal / QuestionModal 不得触发无限重弹死循环，仅在决定或已消失后推进队列", async () => {
+    const { view, pendingApprovals, pendingQuestions, emitApprovalsChange } = createChatViewHarness({
+      sessions: [{ sessionId: "s1", updatedAt: 1 }],
+    });
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    // 1. ApprovalModal：手动 close() 未做决定 -> 下一个微任务不得重新弹出
+    pendingApprovals.push(
+      { eventId: "a1", sessionId: "s1", toolName: "read_file", reason: "读文件" },
+      { eventId: "a2", sessionId: "s1", toolName: "write_file", reason: "写文件" }
+    );
+    emitApprovalsChange();
+    expect(mockModals).toHaveLength(1);
+
+    mockModals[0].close();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(mockModals).toHaveLength(1);
+
+    // 再次可见检查打开 a1，此次点击批准 -> resolved=true 立即推进到 a2
+    (view as unknown as { maybeShowNextApproval(): void }).maybeShowNextApproval();
+    expect(mockModals).toHaveLength(2);
+    await mockButtonOnClick.at(-1)?.();
+    await Promise.resolve();
+    expect(mockModals).toHaveLength(3);
+
+    // 若远端已提前消解 a2，随后用户手动 close() 也应继续推进（此时队列为空，不抛错）
+    pendingApprovals.splice(0, pendingApprovals.length);
+    mockModals[2].close();
+    await Promise.resolve();
+    expect(mockModals).toHaveLength(3);
+
+    // 2. QuestionModal：手动 close() 未提交 -> 下一个微任务不得重新弹出
+    pendingQuestions.push(
+      { eventId: "q1", sessionId: "s1", questions: [{ id: "k1", question: "选", options: [] }] },
+      { eventId: "q2", sessionId: "s1", questions: [{ id: "k2", question: "再选", options: [] }] }
+    );
+    emitApprovalsChange();
+    expect(mockModals).toHaveLength(4);
+
+    mockModals[3].close();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(mockModals).toHaveLength(4);
+
+    // 再次可见检查打开 q1，此次点击提交 -> resolved=true 立即推进到 q2
+    (view as unknown as { maybeShowNextApproval(): void }).maybeShowNextApproval();
+    expect(mockModals).toHaveLength(5);
+    await mockButtonOnClick.at(-1)?.();
+    await Promise.resolve();
+    expect(mockModals).toHaveLength(6);
+
+    await view.onClose();
+  });
+
+  it("非阻塞启动初连失败后，后台热切/自动连上触发 onConnectionChange 时自动刷新列表、填充下拉并打开首会话（并发守卫不重跑）", async () => {
+    const { view, runtime, manager, sessions, emitConnectionChange } = createChatViewHarness({
+      muxState: "reconnecting",
+      serviceDown: true,
+    });
+    manager.refresh.mockRejectedValueOnce(new Error("connect ECONNREFUSED 127.0.0.1:53123"));
+
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    const content = view.contentEl as unknown as MockElement;
+    const select = content.findAll("select")[0];
+    expect(select.options.map((o) => o.value)).toEqual([""]);
+    expect(manager.currentId).toBeUndefined();
+
+    // 模拟后台连接恢复：refresh 拉回两条会话，且连续两次触发 onConnectionChange
+    let resolveRefresh!: () => void;
+    manager.refresh.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveRefresh = () => {
+            sessions.push(
+              { sessionId: "s-auto-1", updatedAt: 20 },
+              { sessionId: "s-auto-2", updatedAt: 10 }
+            );
+            resolve();
+          };
+        })
+    );
+    runtime.muxState = "connected";
+    runtime.mux.serviceDown = false;
+    emitConnectionChange();
+    emitConnectionChange();
+
+    resolveRefresh();
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(manager.refresh).toHaveBeenCalledTimes(2); // 初次失败 1 次 + 连上并发守卫同步 1 次
+    expect(manager.openSession).toHaveBeenCalledTimes(1);
+    expect(manager.openSession).toHaveBeenCalledWith("s-auto-1");
+    expect(select.options.map((o) => o.value)).toEqual(["", "s-auto-1", "s-auto-2"]);
+    expect(select.value).toBe("s-auto-1");
+    expect(content.findByClass("dsh-empty-wrap")[0].hasClass("dsh-hidden")).toBe(true);
+
+    await view.onClose();
+  });
+
+  it("applyBaseUrl 已先刷新会话列表后连接变为 connected 时，renderConnectionState 同步下拉并自动打开首会话", async () => {
+    const { view, runtime, manager, sessions, emitConnectionChange } = createChatViewHarness({
+      muxState: "reconnecting",
+      serviceDown: false,
+    });
+    manager.refresh.mockRejectedValueOnce(new Error("connect ECONNREFUSED 127.0.0.1:53123"));
+
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    // 模拟 main.ts applyBaseUrl 已经把会话放进 manager.sessions，随后 mux 变为 connected
+    sessions.push({ sessionId: "s-hot", updatedAt: 30 });
+    runtime.muxState = "connected";
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(200);
+
+    const select = (view.contentEl as unknown as MockElement).findAll("select")[0];
+    expect(select.options.map((o) => o.value)).toEqual(["", "s-hot"]);
+    expect(select.value).toBe("s-hot");
+    expect(manager.openSession).toHaveBeenCalledWith("s-hot");
+
+    await view.onClose();
+  });
+
+  it("面板折叠/隐藏（isShown=false）时不弹审批与提问弹窗；切回可见后自动补弹", async () => {
+    const { view, pendingApprovals, pendingQuestions, emitApprovalsChange, emitWorkspaceEvent } =
+      createChatViewHarness({
+        sessions: [{ sessionId: "s1", updatedAt: 1 }],
+      });
+    const container = view.containerEl as unknown as MockElement;
+    container.shown = false;
+
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    pendingApprovals.push({ eventId: "a-hide", sessionId: "s1", toolName: "bash", reason: "隐藏时" });
+    pendingQuestions.push({ eventId: "q-hide", sessionId: "s1", questions: [{ id: "k1", question: "问", options: [] }] });
+    emitApprovalsChange();
+
+    expect(mockModals).toHaveLength(0);
+
+    // 面板恢复可见并触发 layout-change：挂起的审批与提问弹窗随即弹出
+    container.shown = true;
+    emitWorkspaceEvent("layout-change");
+    expect(mockModals).toHaveLength(2);
+
+    await view.onClose();
+  });
+
+  it("openSession 失败时头部 <select> 必须回弹到原 currentId，避免下拉与正文会话错位", async () => {
+    const { view, manager } = createChatViewHarness({
+      sessions: [
+        { sessionId: "s1", updatedAt: 2 },
+        { sessionId: "s2", updatedAt: 1 },
+      ],
+    });
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    const select = (view.contentEl as unknown as MockElement).findAll("select")[0];
+    expect(select.value).toBe("s1");
+    expect(manager.currentId).toBe("s1");
+
+    manager.openSession.mockRejectedValueOnce(new Error("connect ECONNREFUSED 127.0.0.1:53123"));
+    select.value = "s2";
+    select.dispatch("change");
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(manager.currentId).toBe("s1");
+    expect(select.value).toBe("s1");
+    expect(mockNotices.at(-1)).toContain("本机 DSH 似乎没有在运行");
+
+    await view.onClose();
+  });
+
+  it("loadOlder 在途切换会话时，旧会话返回的 hasMore 不得污染新会话的「加载更早」按钮状态", async () => {
+    const { view, manager, store } = createChatViewHarness({
+      sessions: [
+        { sessionId: "s-old", updatedAt: 2 },
+        { sessionId: "s-new", updatedAt: 1 },
+      ],
+    });
+    manager.openSession.mockImplementation(async (id: string) => {
+      manager.currentId = id;
+      store.applyFollowSnapshot(id, {
+        type: "snapshot",
+        header: { version: 1, id, createdAt: 1 },
+        cursor: 2,
+        records: [
+          {
+            type: "event",
+            event: {
+              seq: 2,
+              time: 2,
+              type: "user/message",
+              data: { id: `u-${id}`, content: [{ type: "text", text: id }], source: { kind: "user" } },
+            },
+          },
+        ],
+        hasMore: (id === "s-old" ? true : undefined) as unknown as boolean,
+        projections: { asOfSeq: 2, values: { title: id } },
+      });
+    });
+
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    const content = view.contentEl as unknown as MockElement;
+    const msgEl = content.findByClass("dsh-chat-messages")[0];
+    const olderBtn = msgEl.findAll("button")[0];
+    const select = content.findAll("select")[0];
+
+    let resolveOlder!: (hasMore: boolean) => void;
+    manager.loadOlder.mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => (resolveOlder = resolve))
+    );
+    olderBtn.dispatch("click");
+
+    // loadOlder("s-old") 未返回前，用户切换到 s-new（hasMore=undefined）
+    select.value = "s-new";
+    select.dispatch("change");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(manager.currentId).toBe("s-new");
+    expect(olderBtn.hasClass("dsh-hidden-visually")).toBe(false);
+
+    // s-old 的 loadOlder 返回 hasMore=false：不得隐藏 s-new 的按钮
+    resolveOlder(false);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(olderBtn.hasClass("dsh-hidden-visually")).toBe(false);
+
+    await view.onClose();
+  });
+
+  it("冷启动 bootstrapping=true 期间旧端口 ECONNREFUSED 不弹误报 Notice，且空态保持「正在连接」直到引导完成", async () => {
+    const { view, runtime, manager, emitConnectionChange } = createChatViewHarness({
+      muxState: "reconnecting",
+      serviceDown: true,
+    });
+    runtime.bootstrapping = true;
+    manager.refresh.mockRejectedValueOnce(new Error("connect ECONNREFUSED 127.0.0.1:49876"));
+
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    // 引导期间绝不误弹「会话列表拉取失败：DSH 未运行」
+    expect(mockNotices).toHaveLength(0);
+    const content = view.contentEl as unknown as MockElement;
+    const emptyWrap = content.findByClass("dsh-empty-wrap")[0];
+    expect(emptyWrap.allText()).toContain("正在连接 DSH");
+
+    // 引导结束仍未连上：空态自然切换为「未连接到 DSH」指引
+    runtime.bootstrapping = false;
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(emptyWrap.allText()).toContain("当前未连接到 DSH");
+
+    await view.onClose();
+  });
+});
