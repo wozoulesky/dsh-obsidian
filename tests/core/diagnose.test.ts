@@ -768,10 +768,12 @@ describe("0.2.2 零外部命令多级端口发现与人话错误格式化", () =
     }
   });
 
-  it("formatDshActionError：已知失败类型拼接诊断建议，未知类型保留原错", () => {
+  it("formatDshActionError：传输/鉴权错误拼接诊断建议，服务端业务自由文本与未知错误不误套诊断提示", () => {
     const dict: Record<string, string> = {
       "chat.sendFailed": "发送失败：{message}",
       "diag.notRunning": "本机 DSH 似乎没有在运行",
+      "diag.authFailed": "认证失败（401）",
+      "diag.notResponding": "DSH 无响应",
     };
     const t = (k: string, p?: Record<string, string | number>) =>
       (dict[k] ?? k).replace(/\{(\w+)\}/g, (_, name: string) => String(p?.[name] ?? ""));
@@ -779,6 +781,26 @@ describe("0.2.2 零外部命令多级端口发现与人话错误格式化", () =
     expect(formatDshActionError("chat.sendFailed", new Error("connect ECONNREFUSED 127.0.0.1:53123"), t)).toContain(
       "本机 DSH 似乎没有在运行"
     );
+    expect(formatDshActionError("chat.sendFailed", { code: "auth/secret-invalid", message: "bad secret" }, t)).toContain(
+      "认证失败（401）"
+    );
+    expect(formatDshActionError("chat.sendFailed", { code: "transport/timeout", message: "no response" }, t)).toContain(
+      "DSH 无响应"
+    );
+    // 业务自由文本含 credentials / timed out：绝不能误套本地凭据或断连诊断
+    expect(
+      formatDshActionError("chat.sendFailed", new Error("Missing API credentials for provider openai"), t)
+    ).toBe("发送失败：Missing API credentials for provider openai");
+    expect(
+      formatDshActionError("chat.sendFailed", new Error("tool call timed out"), t)
+    ).toBe("发送失败：tool call timed out");
+    expect(
+      formatDshActionError(
+        "chat.sendFailed",
+        Object.assign(new Error("Missing API credentials"), { code: "provider/error" }),
+        t
+      )
+    ).toBe("发送失败：Missing API credentials");
     expect(formatDshActionError("chat.sendFailed", new Error("weird opaque error"), t)).toBe(
       "发送失败：weird opaque error"
     );

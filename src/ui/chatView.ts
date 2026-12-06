@@ -254,7 +254,8 @@ export class DshChatView extends ItemView {
     this.renderEmptyState(this.view);
     this.render();
 
-    await this.syncSessionsOnConnect({ notifyOnError: true });
+    // 启动期后台端口引导仍在跑时，旧端口 ECONNREFUSED 属正常过渡态，不弹误报 Notice
+    await this.syncSessionsOnConnect({ notifyOnError: this.runtime.bootstrapping !== true });
     if (this.closed) return;
     this.maybeShowNextApproval();
     // 宿主级模型目录（TASK-030 项 1）：与是否已有会话无关，打开面板即拉一次；失败静默隐藏选择区
@@ -789,8 +790,10 @@ export class DshChatView extends ItemView {
   }
 
   private formatRpcError(actionKey: string, error: { code: string; message: string }): string {
-    const detail = error.code.startsWith("auth/") ? `${error.code}: ${error.message}` : error.message;
-    return formatDshActionError(actionKey, detail, this.translate);
+    if (error.code.startsWith("auth/") || error.code.startsWith("transport/")) {
+      return formatDshActionError(actionKey, `${error.code}: ${error.message}`, this.translate);
+    }
+    return this.translate(actionKey, { message: error.message });
   }
 
   private async syncSessionsOnConnect(opts?: { notifyOnError?: boolean }): Promise<void> {
@@ -854,7 +857,8 @@ export class DshChatView extends ItemView {
 
   private renderConnectionBanner(): void {
     if (!this.connBannerEl) return;
-    const banner = describeConnectionBanner(this.runtime.muxState, this.runtime.mux.serviceDown, this.translate);
+    const serviceDown = this.runtime.mux.serviceDown && this.runtime.bootstrapping !== true;
+    const banner = describeConnectionBanner(this.runtime.muxState, serviceDown, this.translate);
     this.connBannerEl.toggleClass("dsh-hidden", !banner.visible);
     if (banner.visible) {
       this.connBannerTextEl.setText(banner.text);
@@ -869,7 +873,7 @@ export class DshChatView extends ItemView {
         hasView: view !== undefined,
         loadingSession: this.loadingSession,
         muxState: this.runtime.muxState,
-        serviceDown: this.runtime.mux.serviceDown,
+        serviceDown: this.runtime.mux.serviceDown && this.runtime.bootstrapping !== true,
         baseUrl: this.runtime.settings.dshUrl,
       },
       this.translate

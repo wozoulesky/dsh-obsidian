@@ -401,6 +401,9 @@ function dropReplacedNodes(view: SessionView, startSeq: number, endSeq: number):
   }
 }
 
+/** 跨折叠页单调递增的坏记录占位节点序号，防止 prependHistory 拼接两页时 seq=-1 的同索引节点撞 id。 */
+let nextCorruptNodeSeq = 0;
+
 /** 把一个 SessionEvent 折叠进视图模型（纯函数，原地更新 view）。 */
 export function foldEvent(view: SessionView, event: SessionEvent): void {
   if (typeof event !== "object" || event === null) return;
@@ -629,7 +632,7 @@ export function foldEvent(view: SessionView, event: SessionEvent): void {
     case CORRUPT_RECORD_EVENT_TYPE:
       view.nodes.push({
         kind: "notice",
-        id: `corrupt-${seq}-${view.nodes.length}`,
+        id: `corrupt-${seq}-${++nextCorruptNodeSeq}`,
         reason: "corrupt-record",
         seq,
         rev: 0,

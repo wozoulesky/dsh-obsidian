@@ -126,9 +126,8 @@ export class SessionManager {
   }
 
   private displayTitle(s: SessionSummary): string {
-    // 线上 list 的 projections 只有 sessionListMetadata/imageLimits/modelSelection（无 title，官方核实）；
-    // 标题靠 control baseline 播种进 store 视图——优先读视图，list 字段仅作兜底。
-    const viewTitle = this.deps.store.getView(s.sessionId)?.title;
+    // 标题优先读 store（含轻量标题缓存，不受重视图 LRU 淘汰影响），list 字段作兜底。
+    const viewTitle = this.deps.store.getTitle(s.sessionId);
     if (typeof viewTitle === "string" && viewTitle.length > 0) return viewTitle;
     const title = s.projections?.values?.title;
     if (typeof title === "string" && title.length > 0) return title;
@@ -155,8 +154,8 @@ export class SessionManager {
   sessionTitle(sessionId: string): string {
     const summary = this.byId.get(sessionId);
     if (summary) return this.displayTitle(summary);
-    // 列表尚无该会话（新建未刷新）时也读 store 视图标题兜底
-    const viewTitle = this.deps.store.getView(sessionId)?.title;
+    // 列表尚无该会话（新建未刷新）时也读 store 标题兜底
+    const viewTitle = this.deps.store.getTitle(sessionId);
     if (typeof viewTitle === "string" && viewTitle.length > 0) return viewTitle;
     return this.deps.t("chat.sessionFallback", { id: sessionId.slice(0, 8) });
   }

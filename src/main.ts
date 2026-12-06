@@ -18,8 +18,10 @@ import { createRefindState, onConnected, onDiscoveryResult, onReconnectFailure, 
 
 /** 探测超时：回环上健康 DSH 的 `session/list` 是毫秒级，3s 只用兜住「端口被占用但不应答」的僵死情况。 */
 const PROBE_TIMEOUT_MS = 3000;
-/** 窗口聚焦触发自愈的最小间隔（ms），避免频繁切窗反复扫描端口。 */
+/** 窗口聚焦触发轻量探测的最小间隔（ms），避免频繁切窗反复探测。 */
 const FOCUS_REFIND_THROTTLE_MS = 5000;
+/** 窗口聚焦允许触发全段临时端口扫描的最小间隔（ms），避免 DSH 未运行时切窗反复扫端口。 */
+const FOCUS_SCAN_THROTTLE_MS = 30_000;
 
 export interface DshRuntime {
   plugin: DshPlugin;
@@ -33,6 +35,8 @@ export interface DshRuntime {
   approvals: ApprovalCenter;
   inlineEdit: InlineEditService;
   muxState: MuxState | null;
+  /** 启动期后台端口引导是否仍在进行（供聊天视图在冷启动换端口前抑制误报提示）。 */
+  bootstrapping?: boolean;
   onConnectionChange(listener: () => void): () => void;
   retryConnection(): Promise<boolean>;
 }
@@ -50,6 +54,7 @@ export default class DshPlugin extends Plugin {
   private notifiedApprovalIds = new Set<string>();
   private notifiedQuestionIds = new Set<string>();
   private lastFocusRefindAt = 0;
+  private lastFocusScanAt = 0;
   private disposed = false;
   private disposers: Array<() => void> = [];
   private retryPromise: Promise<boolean> | null = null;
@@ -153,6 +158,7 @@ export default class DshPlugin extends Plugin {
         approvals,
         inlineEdit: undefined as unknown as InlineEditService,
         muxState: null,
+        bootstrapping: true,
         onConnectionChange: (listener) => {
           this.connectionListeners.add(listener);
           return () => {
@@ -205,13 +211,16 @@ export default class DshPlugin extends Plugin {
       });
       this.addSettingTab(new DshSettingTab(this.app, this));
       this.lastFocusRefindAt = Date.now();
+      this.lastFocusScanAt = this.lastFocusRefindAt;
       this.registerDomEvent(window, "focus", () => {
         if (this.disposed || runtime.muxState === "connected") return;
         const now = Date.now();
         if (now - this.lastFocusRefindAt < FOCUS_REFIND_THROTTLE_MS) return;
         this.lastFocusRefindAt = now;
-        resetRefindCooldown(this.refindState);
-        void this.tryRefindDshUrl(i18n);
+        const allowScan = now - this.lastFocusScanAt >= FOCUS_SCAN_THROTTLE_MS;
+        if (allowScan) this.lastFocusScanAt = now;
+        // 切窗只做一次独立探测，不重置后台退避档位（避免 onRefused 紧接着再扫一轮）
+        void this.tryFocusRefindDshUrl(i18n, allowScan);
       });
 
       client.mux.start();
@@ -289,11 +298,12 @@ export default class DshPlugin extends Plugin {
     // 与 candidateDshUrls 同一条纪律：本地端口发现只对 loopback 成立。
     // 用户若刻意配了远端 DSH，绝不能用本机随机端口把它顶掉。
     const loopback = isLoopbackUrl(configuredUrl);
-    // Stage 1：L1 静态候选（19387/3080）+ L2 零扫描快速发现（/proc/net/tcp 或 0.2.1 Cookie）
+    // Stage 1：L2 零扫描快速发现（/proc/net/tcp 或 0.2.1 Cookie）优先于 L1 静态兜底（19387/3080），
+    // 避免同时运行 dsh web（3080）时把桌面版重启自愈劫持到 3080。
     const fastDiscovered = loopback
       ? (await discoverDshUrls({ scan: false }).catch(() => [] as string[])).filter((url) => !sameUrl(url, configuredUrl))
       : [];
-    const stage1Candidates = [...new Set([...candidateDshUrls(configuredUrl), ...fastDiscovered])];
+    const stage1Candidates = [...new Set([...fastDiscovered, ...candidateDshUrls(configuredUrl)])];
     const stage1Hit = await firstReachableDshUrl(stage1Candidates, (url) => this.probeDshUrl(url));
     if (stage1Hit !== null || !allowScan || !loopback) return stage1Hit;
 
@@ -330,6 +340,9 @@ export default class DshPlugin extends Plugin {
       }
     } catch (err) {
       console.error("[dsh-bridge] 启动后台探测失败:", err);
+    } finally {
+      if (this.runtime) this.runtime.bootstrapping = false;
+      if (!this.disposed) this.notifyConnectionListeners();
     }
   }
 
@@ -460,6 +473,34 @@ export default class DshPlugin extends Plugin {
       await this.applyBaseUrl(reachable, i18n, { notify: true, previous: currentUrl });
     } catch (err) {
       console.error("[dsh-bridge] 重新发现 DSH 入口失败:", err);
+    } finally {
+      state.refinding = false;
+    }
+  }
+
+  /**
+   * 窗口切回触发的单次自愈探测：
+   * - 命中新端口 → 原地热切；
+   * - 未命中 → 保持后台渐进退避档位与冷却状态不变，避免一次切窗连带触发多次全段端口扫描。
+   */
+  private async tryFocusRefindDshUrl(i18n: I18n, allowScan: boolean): Promise<void> {
+    const state = this.refindState;
+    if (this.disposed || state.refinding) return;
+    const runtime = this.runtime;
+    if (!runtime || this.runtime.muxState === "connected") return;
+    state.refinding = true;
+    try {
+      const currentUrl = runtime.client.baseUrlForTest;
+      if (!isLoopbackUrl(currentUrl)) return;
+      const reachable = await this.findWorkingDshUrl(currentUrl, allowScan);
+      if (this.disposed || runtime.muxState === "connected" || !sameUrl(runtime.client.baseUrlForTest, currentUrl)) {
+        return;
+      }
+      if (reachable !== null) {
+        await this.applyBaseUrl(reachable, i18n, { notify: true, previous: currentUrl });
+      }
+    } catch (err) {
+      console.error("[dsh-bridge] 窗口聚焦重新发现 DSH 入口失败:", err);
     } finally {
       state.refinding = false;
     }

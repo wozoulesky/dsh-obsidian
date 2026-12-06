@@ -320,31 +320,36 @@ describe("SessionStore 批4 follow/control 帧", () => {
     expect(store.getView("s1")?.title).toBe("keep-me");
   });
 
-  it("LRU 淘汰：超过 maxCachedSessions 淘汰最旧的非受保护会话，受保护会话永不淘汰", () => {
+  it("LRU 淘汰：超过 maxCachedSessions 淘汰最旧的非受保护视图，受保护会话不淘汰且被淘汰会话仍保留标题与标题水位", () => {
     const store = new SessionStore({ maxCachedSessions: 2 });
     store.setProtectedSessionIds(["s1"]);
     store.applyProjection("s1", "title", "one", 1);
-    store.applyProjection("s2", "title", "two", 1);
+    store.applyProjection("s2", "title", "two", 10);
     store.applyProjection("s3", "title", "three", 1);
     expect(store.getView("s1")?.title).toBe("one");
     expect(store.getView("s2")).toBeUndefined();
     expect(store.getView("s3")?.title).toBe("three");
+    // 视图虽被淘汰，标题缓存仍保留且 higher-seq-wins 水位不退化
+    expect(store.getTitle("s2")).toBe("two");
+    expect(store.applyProjection("s2", "title", "stale-two", 5)).toBe(false);
+    expect(store.getTitle("s2")).toBe("two");
+    expect(store.ensureView("s2").title).toBe("two");
   });
 
-  it("LRU 访问刷新顺序且淘汰同步清理 projections 水位", () => {
+  it("LRU 访问刷新顺序且淘汰同步清理非标题 projections 水位", () => {
     const store = new SessionStore({ maxCachedSessions: 2 });
-    store.applyProjection("s1", "title", "one", 10);
-    store.applyProjection("s2", "title", "two", 100);
+    store.applyProjection("s1", "plan", { active: true, pending: false }, 10);
+    store.applyProjection("s2", "plan", { active: true, pending: false }, 100);
     // 访问更新 s1，使 s2 成为最旧
-    store.applyProjection("s1", "title", "one-v2", 11);
-    store.applyProjection("s3", "title", "three", 1);
-    expect(store.getView("s1")?.title).toBe("one-v2");
+    store.applyProjection("s1", "plan", { active: false, pending: false }, 11);
+    store.applyProjection("s3", "plan", { active: true, pending: false }, 1);
+    expect(store.getView("s1")?.plan.active).toBe(false);
     expect(store.getView("s2")).toBeUndefined();
-    expect(store.getView("s3")?.title).toBe("three");
+    expect(store.getView("s3")?.plan.active).toBe(true);
 
-    // s2 被淘汰后其旧 seq=100 水位已清理：重新以 seq=1 写入应成功
-    store.applyProjection("s2", "title", "two-reseeded", 1);
-    expect(store.getView("s2")?.title).toBe("two-reseeded");
+    // s2 被淘汰后其旧 seq=100 非标题水位已清理：重新以 seq=1 写入应成功
+    store.applyProjection("s2", "plan", { active: false, pending: true }, 1);
+    expect(store.getView("s2")?.plan).toEqual({ active: false, pending: true });
   });
 
   it("applyFollowSnapshot 写入 hasMore，prependHistory 可更新或保留 hasMore", () => {
@@ -380,11 +385,23 @@ describe("SessionStore 批4 follow/control 帧", () => {
     expect(view?.nodes[2]).toMatchObject({ kind: "user", text: "after" });
     expect(view?.firstSeq).toBe(10);
     expect(view?.lastSeq).toBe(12);
+
+    // 跨页各有一条无 seq（seq=-1）坏记录且位于相同页内索引：合并后节点 id 必须互不重复（防止 nodeCache 覆盖）
+    store.prependHistory("s1", [
+      userEvent(1, "older-before"),
+      { type: "dsh-bridge/corrupt-record", seq: -1, time: 0, data: {} },
+    ]);
+    const merged = store.getView("s1");
+    const corruptIds = (merged?.nodes ?? [])
+      .filter((n) => n.kind === "notice" && n.reason === "corrupt-record")
+      .map((n) => n.id);
+    expect(corruptIds).toHaveLength(2);
+    expect(new Set(corruptIds).size).toBe(2);
   });
 
-  it("prependHistory 遇到跨页已结束的回合时保持 running=false，未结束的长回合保留 running=true", () => {
+  it("prependHistory 以尾页视图 running 为权威：跨页结束或旧页孤立 turn/start 均不复活 running=true", () => {
     const store = new SessionStore();
-    // 尾页只有 turn/end（上一回合在前一页开始、在尾页结束 → 空闲会话）
+    // 场景 1：尾页有 turn/end（跨页正常结束 → 空闲）
     store.applyFollowSnapshot(
       "s1",
       makeSnapshot([
@@ -394,21 +411,35 @@ describe("SessionStore 批4 follow/control 帧", () => {
     expect(store.getView("s1")?.running).toBe(false);
 
     store.prependHistory("s1", [
-      { type: "event", event: { type: "turn/start", seq: 10, time: 10, data: {} } }.event,
+      { type: "turn/start", seq: 10, time: 10, data: {} },
       userEvent(11, "older"),
     ]);
     expect(store.getView("s1")?.running).toBe(false);
 
-    // 另一会话：尾页没有 turn/end，说明前页开启的回合仍在进行中
+    // 场景 2：尾页无 turn/end（如旧回合中途 DSH 崩溃重启），尾页本身 running=false → 前插旧页孤立 turn/start 不得复活 running
     store.applyFollowSnapshot(
       "s2",
       makeSnapshot([
-        { type: "event", event: userEvent(20, "mid-turn") },
+        { type: "event", event: userEvent(20, "after-crash") },
       ])
     );
+    expect(store.getView("s2")?.running).toBe(false);
     store.prependHistory("s2", [
       { type: "turn/start", seq: 10, time: 10, data: {} },
     ]);
-    expect(store.getView("s2")?.running).toBe(true);
+    expect(store.getView("s2")?.running).toBe(false);
+
+    // 场景 3：尾页本身正在运行（running=true）→ 前插旧页已结束回合仍保持 running=true
+    store.applyFollowSnapshot(
+      "s3",
+      makeSnapshot([
+        { type: "event", event: { type: "turn/start", seq: 30, time: 30, data: {} } },
+      ])
+    );
+    expect(store.getView("s3")?.running).toBe(true);
+    store.prependHistory("s3", [
+      { type: "turn/end", seq: 20, time: 20, data: { reason: { kind: "completed" } } },
+    ]);
+    expect(store.getView("s3")?.running).toBe(true);
   });
 });

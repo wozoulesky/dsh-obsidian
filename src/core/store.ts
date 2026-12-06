@@ -10,6 +10,8 @@ interface ProjectionCell {
 }
 
 const DEFAULT_MAX_CACHED_SESSIONS = 32;
+/** 轻量会话标题缓存上限：独立于重视图 LRU，避免 >32 个会话时下拉退化成「会话 xxxxxxxx」。 */
+const MAX_CACHED_TITLES = 512;
 
 const CONSUMED_PROJECTION_KEYS = new Set([
   "title",
@@ -30,6 +32,8 @@ export interface SessionStoreOptions {
 export class SessionStore {
   private views = new Map<string, SessionView>();
   private projections = new Map<string, Map<string, ProjectionCell>>();
+  /** 轻量标题缓存（含 higher-seq-wins 水位）：views LRU 淘汰时不丢标题也不退化水位。 */
+  private titles = new Map<string, { value: string; seq: number }>();
   private listeners = new Set<() => void>();
   private readonly maxCachedSessions: number;
   private protectedIds = new Set<string>();
@@ -58,11 +62,30 @@ export class SessionStore {
     }
   }
 
+  private recordTitle(sessionId: string, title: string, seq: number): boolean {
+    const prev = this.titles.get(sessionId);
+    if (prev && prev.seq > seq) return false;
+    this.titles.delete(sessionId);
+    this.titles.set(sessionId, { value: title, seq });
+    if (this.titles.size > MAX_CACHED_TITLES) {
+      for (const id of this.titles.keys()) {
+        if (this.titles.size <= MAX_CACHED_TITLES) break;
+        if (this.protectedIds.has(id) || this.views.has(id)) continue;
+        this.titles.delete(id);
+      }
+    }
+    return true;
+  }
+
   private evictIfNeeded(): void {
     if (this.views.size <= this.maxCachedSessions) return;
     for (const id of this.views.keys()) {
       if (this.views.size <= this.maxCachedSessions) break;
       if (this.protectedIds.has(id)) continue;
+      const evicted = this.views.get(id);
+      if (evicted?.title && !this.titles.has(id)) {
+        this.recordTitle(id, evicted.title, evicted.lastSeq);
+      }
       this.views.delete(id);
       this.projections.delete(id);
     }
@@ -88,6 +111,8 @@ export class SessionStore {
     let view = this.views.get(sessionId);
     if (!view) {
       view = createSessionView(sessionId);
+      const cachedTitle = this.titles.get(sessionId)?.value;
+      if (cachedTitle) view.title = cachedTitle;
       this.views.set(sessionId, view);
       this.evictIfNeeded();
     } else {
@@ -98,6 +123,11 @@ export class SessionStore {
 
   getView(sessionId: string): SessionView | undefined {
     return this.views.get(sessionId);
+  }
+
+  /** 读取会话标题：优先读活视图，视图已被 LRU 淘汰时回退到轻量标题缓存。 */
+  getTitle(sessionId: string): string | null {
+    return this.views.get(sessionId)?.title ?? this.titles.get(sessionId)?.value ?? null;
   }
 
   /**
@@ -112,6 +142,11 @@ export class SessionStore {
    */
   applyProjection(sessionId: string, key: string, value: unknown, seq: number): boolean {
     if (!CONSUMED_PROJECTION_KEYS.has(key)) return false;
+    if (key === "title") {
+      if (typeof value !== "string" || value.length === 0) return false;
+      const prevTitle = this.titles.get(sessionId);
+      if (prevTitle && prevTitle.seq > seq) return false;
+    }
     const prevCells = this.projections.get(sessionId);
     const prev = prevCells?.get(key);
     if (prev && prev.seq > seq) return false; // higher-seq-wins
@@ -121,6 +156,7 @@ export class SessionStore {
     this.projections.set(sessionId, cells);
     if (key === "title") {
       if (typeof value === "string" && value.length > 0) {
+        this.recordTitle(sessionId, value, seq);
         view.title = value;
         return true;
       }
@@ -315,11 +351,9 @@ export class SessionStore {
       rebuilt.nodes = [...rebuilt.nodes, ...current.nodes];
       if (current.lastSeq > rebuilt.lastSeq) rebuilt.lastSeq = current.lastSeq;
       if (rebuilt.firstSeq === -1 && current.firstSeq >= 0) rebuilt.firstSeq = current.firstSeq;
-      if (current.running) {
-        rebuilt.running = true;
-      } else if (current.lastTurnEndSeq > rebuilt.lastTurnStartSeq) {
-        rebuilt.running = false;
-      }
+      // 尾页视图代表会话当前的权威运行态（含在飞 assistantStream 播种），
+      // 前插更早的历史页绝不能把已空闲会话复活成 running=true（如旧页残留未配对的崩溃 turn/start）。
+      rebuilt.running = current.running;
       if (current.lastTurnStartSeq > rebuilt.lastTurnStartSeq) rebuilt.lastTurnStartSeq = current.lastTurnStartSeq;
       if (current.lastTurnEndSeq > rebuilt.lastTurnEndSeq) rebuilt.lastTurnEndSeq = current.lastTurnEndSeq;
       rebuilt.title = current.title ?? rebuilt.title;
@@ -350,6 +384,10 @@ export class SessionStore {
     if (!view) return;
     this.touchSession(sessionId);
     view.title = title;
+    if (title.length > 0) {
+      const prevSeq = this.titles.get(sessionId)?.seq ?? view.lastSeq;
+      this.recordTitle(sessionId, title, prevSeq);
+    }
     this.notify();
   }
 
@@ -357,6 +395,7 @@ export class SessionStore {
   dropView(sessionId: string): void {
     this.views.delete(sessionId);
     this.projections.delete(sessionId);
+    this.titles.delete(sessionId);
     this.notify();
   }
 }

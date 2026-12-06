@@ -868,4 +868,30 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
 
     await view.onClose();
   });
+
+  it("冷启动 bootstrapping=true 期间旧端口 ECONNREFUSED 不弹误报 Notice，且空态保持「正在连接」直到引导完成", async () => {
+    const { view, runtime, manager, emitConnectionChange } = createChatViewHarness({
+      muxState: "reconnecting",
+      serviceDown: true,
+    });
+    runtime.bootstrapping = true;
+    manager.refresh.mockRejectedValueOnce(new Error("connect ECONNREFUSED 127.0.0.1:49876"));
+
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    // 引导期间绝不误弹「会话列表拉取失败：DSH 未运行」
+    expect(mockNotices).toHaveLength(0);
+    const content = view.contentEl as unknown as MockElement;
+    const emptyWrap = content.findByClass("dsh-empty-wrap")[0];
+    expect(emptyWrap.allText()).toContain("正在连接 DSH");
+
+    // 引导结束仍未连上：空态自然切换为「未连接到 DSH」指引
+    runtime.bootstrapping = false;
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(emptyWrap.allText()).toContain("当前未连接到 DSH");
+
+    await view.onClose();
+  });
 });

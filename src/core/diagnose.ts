@@ -728,9 +728,34 @@ export async function firstReachableDshUrl(
   return index === -1 ? null : candidates[index];
 }
 
+/** Node 网络层 errno 白名单（未包装成 TransportFailure 时的底层 socket 错误）。 */
+const NODE_NETWORK_ERRNOS = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT"]);
+
+/**
+ * 仅对传输层/认证层故障提取诊断提示键；服务端业务自由文本（如 "Missing API credentials for provider openai"
+ * 或 "tool call timed out"）绝不误套本地 DSH 凭据/断连建议。
+ */
+function actionFailureHintKey(err: unknown, raw: string): string | null {
+  const code = typeof err === "object" && err !== null ? (err as { code?: unknown }).code : undefined;
+  if (typeof code === "string" && code.length > 0) {
+    if (code.startsWith("auth/") || code.startsWith("transport/") || NODE_NETWORK_ERRNOS.has(code)) {
+      return failureHintKeyFor(`${code}: ${raw}`);
+    }
+    return null;
+  }
+  // 无结构化 code 时，只匹配强传输/鉴权契约特征（errno / HTTP 状态 / 显式 auth/ 或 transport/ 码 / 传输超时前缀），
+  // 跳过宽泛的自由文本关键词（如 credentials / timed out）。
+  if (/ECONNREFUSED/.test(raw)) return failureHintKey("notRunning");
+  if (/\bENOTFOUND\b|EAI_AGAIN|getaddrinfo/i.test(raw)) return failureHintKey("unreachable");
+  if (/ETIMEDOUT|timeout after|\btransport\/timeout\b/i.test(raw)) return failureHintKey("notResponding");
+  if (/HTTP\s*404/.test(raw)) return failureHintKey("versionMismatch");
+  if (/HTTP\s*(401|403)|\bauth\//.test(raw)) return failureHintKey("authFailed");
+  return null;
+}
+
 /**
  * 把操作异常格式化为可读提示：已知连接/鉴权/版本故障附加对应 `diag.*` 处置建议，
- * 未知错误只保留原始错误消息，不编造结论。
+ * 业务错误与未知错误只保留原始错误消息，不编造或误套连接诊断结论。
  */
 export function formatDshActionError(
   actionKey: string,
@@ -738,7 +763,7 @@ export function formatDshActionError(
   t: (key: string, params?: Record<string, string | number>) => string
 ): string {
   const raw = describeUnknown(err);
-  const hintKey = failureHintKeyFor(raw);
+  const hintKey = actionFailureHintKey(err, raw);
   const message = hintKey ? `${t(hintKey)} (${raw})` : raw;
   return t(actionKey, { message });
 }

@@ -198,8 +198,8 @@ describe("ApprovalCenter（0.1.2-rc.1 waterfall 契约）", () => {
   });
 });
 
-describe("collectBackgroundNotices（面板外后台提醒去重与清理）", () => {
-  it("面板不可见时按 eventId 仅提醒一次，并在解决后修剪旧 ID", () => {
+describe("collectBackgroundNotices（面板外后台提醒去重与防重连重复）", () => {
+  it("面板不可见时按 eventId 仅提醒一次，且 $events 重连清空再重放同一 eventId 不重复弹 Notice", () => {
     const state = createBackgroundNoticeState();
     const a1: PendingApproval = { eventId: "a1", sessionId: "s1", toolName: "bash" };
     const a2: PendingApproval = { eventId: "a2", sessionId: "s2", toolName: "write_file" };
@@ -215,25 +215,29 @@ describe("collectBackgroundNotices（面板外后台提醒去重与清理）", (
       { key: "approval.bgNotice", params: { toolName: "write_file" } },
     ]);
 
-    // a1 与 q1 已解决，state 必须修剪，避免长期运行泄漏
-    expect(collectBackgroundNotices(state, [a2], [], false)).toEqual([]);
-    expect([...state.approvalIds]).toEqual(["a2"]);
-    expect([...state.questionIds]).toEqual([]);
+    // 模拟 $events 重连换 clientId：bindEventsClient 先清空队列（[]），随后服务端重放同一批 eventId
+    expect(collectBackgroundNotices(state, [], [], false)).toEqual([]);
+    expect(collectBackgroundNotices(state, [a1, a2], [q1], false)).toEqual([]);
   });
 
-  it("面板可见时不弹后台 Notice，但仍同步修剪已解决 ID", () => {
+  it("面板可见期间到达的项登记为已见但不弹 Notice，之后隐藏面板也不补弹旧项，且集合受 FIFO 上限约束", () => {
     const state = createBackgroundNoticeState();
     const a1: PendingApproval = { eventId: "a1", sessionId: "s1", toolName: "bash" };
+    const a2: PendingApproval = { eventId: "a2", sessionId: "s1", toolName: "write_file" };
     const q1: PendingQuestion = { eventId: "q1", sessionId: "s1", questions: [] };
 
-    expect(collectBackgroundNotices(state, [a1], [q1], false)).toHaveLength(2);
-    // 面板打开后所有项解决：即便此时 panelVisible=true，集合也要清空
-    expect(collectBackgroundNotices(state, [], [], true)).toEqual([]);
-    expect(state.approvalIds.size).toBe(0);
-    expect(state.questionIds.size).toBe(0);
+    // 面板可见期间新到审批与提问：不弹后台 Notice，同时登记为已见
+    expect(collectBackgroundNotices(state, [a1], [q1], true)).toEqual([]);
 
-    // 面板可见期间新到审批：不弹后台 Notice，也不预占去重集合
-    expect(collectBackgroundNotices(state, [a1], [], true)).toEqual([]);
-    expect(state.approvalIds.size).toBe(0);
+    // 随后用户隐藏面板，再有新审批 a2 到达：仅提醒新项 a2，不补弹已见过的 a1/q1
+    expect(collectBackgroundNotices(state, [a1, a2], [q1], false)).toEqual([
+      { key: "approval.bgNotice", params: { toolName: "write_file" } },
+    ]);
+
+    // 有界 FIFO：持续涌入 >256 条不同 eventId 时集合大小封顶，不无限增长
+    for (let i = 0; i < 300; i++) {
+      collectBackgroundNotices(state, [{ eventId: `bulk-${i}`, sessionId: "s1", toolName: "bash" }], [], true);
+    }
+    expect(state.approvalIds.size).toBeLessThanOrEqual(256);
   });
 });

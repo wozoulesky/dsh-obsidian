@@ -318,7 +318,11 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     plugin.onunload();
   });
 
-  it("window focus 解除退避冷却并在 5s 节流窗内防重，仅在未连接时触发自愈", async () => {
+  it("window focus 分级节流（5s 轻量 / 30s 扫描），不重置后台退避档位也不引发二次扫描，仅在未连接时触发", async () => {
+    const baseNow = Date.now();
+    let nowMs = baseNow;
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+
     const plugin = new DshPlugin(null as never, null as never);
     vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(false);
     const findSpy = vi.spyOn(plugin, "findWorkingDshUrl").mockResolvedValue(null);
@@ -340,30 +344,56 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
 
     // 若已连接，focus 不应触发发现
     mux.onState?.("connected");
+    nowMs = baseNow + 10_000;
     focusListener?.handler();
     await flush();
     expect(findSpy).not.toHaveBeenCalled();
 
-    // 断开后首次 focus 立即解除冷却并扫描（相对 onload 之后 10s，不受启动防抖窗口限制）
-    const baseNow = Date.now();
-    let nowMs = baseNow + 10_000;
-    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    // 断开后推进到二档退避冷却（givenUp=true，cooldownLevel=1，阈值 8 次失败）
     mux.onState?.("reconnecting");
+    // 1..3(miss1), 4(miss2→givenUp@level0), 5..7(3次冷却解锁→level1), 8(miss1), 9(miss2→givenUp@level1)
+    for (let i = 0; i < 9; i++) {
+      mux.onRefused?.();
+      await flush();
+    }
+    findSpy.mockClear();
+
+    // 10s 时切窗仅做单次 Stage 1 轻量发现（allowScan=false）
+    nowMs = baseNow + 10_000;
     focusListener?.handler();
     await flush();
     expect(findSpy).toHaveBeenCalledTimes(1);
+    expect(findSpy).toHaveBeenLastCalledWith("http://127.0.0.1:3080", false);
 
-    // 5s 节流窗内再次 focus 不重复扫描
+    // 切窗后连续 4 次 onRefused 仍不触发扫描（证明既没立刻双扫，也没把二档退避清零回 3 次阈值）
+    for (let i = 0; i < 4; i++) {
+      mux.onRefused?.();
+      await flush();
+    }
+    expect(findSpy).toHaveBeenCalledTimes(1);
+
+    // 5s 节流窗内再次 focus 不重复触发
     nowMs = baseNow + 12_000;
     focusListener?.handler();
     await flush();
     expect(findSpy).toHaveBeenCalledTimes(1);
 
-    // 超过 5s 后再次 focus 放行
+    // 超过 5s 但不足 30s：仍只走 Stage 1（allowScan=false）
     nowMs = baseNow + 15_500;
     focusListener?.handler();
     await flush();
     expect(findSpy).toHaveBeenCalledTimes(2);
+    expect(findSpy).toHaveBeenLastCalledWith("http://127.0.0.1:3080", false);
+
+    // 超过 30s 扫描节流窗：放行一次全段扫描（allowScan=true），且后续 onRefused 仍不立刻补扫
+    nowMs = baseNow + 31_000;
+    focusListener?.handler();
+    await flush();
+    expect(findSpy).toHaveBeenCalledTimes(3);
+    expect(findSpy).toHaveBeenLastCalledWith("http://127.0.0.1:3080", true);
+    mux.onRefused?.();
+    await flush();
+    expect(findSpy).toHaveBeenCalledTimes(3);
 
     plugin.onunload();
   });
@@ -501,22 +531,35 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     plugin.onunload();
   });
 
-  it("findWorkingDshUrl 两阶段发现：Stage 1 L1 静态候选命中时不触发 L3 扫描", async () => {
+  it("findWorkingDshUrl 两阶段发现：Stage 1 中快速发现的动态端口优先于 19387/3080 静态兜底，且命中时不触发 L3 扫描", async () => {
     const plugin = new DshPlugin(null as never, null as never);
-    vi.spyOn(plugin, "probeDshUrl").mockImplementation(async (url) => url === "http://127.0.0.1:19387");
+    // 同时开着 dsh web (3080) 与桌面版动态端口 (56516)，设置里是已过期的桌面端口 51111
+    state.initialSettings = { dshUrl: "http://127.0.0.1:51111", inlineEditSessionId: "inline-s1" };
+    vi.spyOn(plugin, "probeDshUrl").mockImplementation(
+      async (url) => url === "http://127.0.0.1:3080" || url === "http://127.0.0.1:56516"
+    );
     const discoverCalls: Array<Record<string, unknown> | undefined> = [];
     state.discoverOverride = async (opts) => {
       discoverCalls.push(opts as Record<string, unknown> | undefined);
-      return [];
+      return opts?.scan === false ? ["http://127.0.0.1:56516"] : [];
     };
 
     await plugin.onload();
     await flush();
     discoverCalls.length = 0;
 
-    const found = await plugin.findWorkingDshUrl("http://127.0.0.1:3080", true);
-    expect(found).toBe("http://127.0.0.1:19387");
+    const found = await plugin.findWorkingDshUrl("http://127.0.0.1:51111", true);
+    expect(found).toBe("http://127.0.0.1:56516");
     expect(discoverCalls.every((c) => c?.scan === false)).toBe(true);
+    expect(discoverCalls.some((c) => c?.scan === true)).toBe(false);
+
+    // 无动态发现时仍由静态候选 19387 兜底，且不触发 L3 扫描
+    state.discoverOverride = async (opts) => {
+      discoverCalls.push(opts as Record<string, unknown> | undefined);
+      return [];
+    };
+    vi.spyOn(plugin, "probeDshUrl").mockImplementation(async (url) => url === "http://127.0.0.1:19387");
+    expect(await plugin.findWorkingDshUrl("http://127.0.0.1:3080", true)).toBe("http://127.0.0.1:19387");
     expect(discoverCalls.some((c) => c?.scan === true)).toBe(false);
 
     plugin.onunload();
