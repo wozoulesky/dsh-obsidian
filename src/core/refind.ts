@@ -10,21 +10,18 @@
 export const REFIND_FAILURES = 3;
 
 /** 连续多少轮发现都找不到可用地址后暂停，避免每 2s 白跑一次 discovery。 */
-export const REFIND_MAX_MISSES = 5;
+export const REFIND_MAX_MISSES = 2;
 
 /**
- * 暂停后经过多少次重连失败再解除暂停（冷却期）。
+ * 暂停后渐进退避冷却步长（重连失败次数序列：3 → 8 → 15 → 30，并在末档封顶）。
  *
- * 实测一次「发现 + 探测全部候选」只需 37–100ms（DSH 未运行时也没有慢路径），
- * 所以冷却期不必很长 —— 取 3（ECONNREFUSED 下 2s 轮询 ≈6 秒一次发现），
- * 与首次触发阈值对称：用户先开 Obsidian、DSH 几分钟后才起来时，
- * 最坏等待是「DSH 就绪 + 6 秒」，而不是「DSH 就绪 + 60 秒」。
- *
- * 无脑每 2s 都跑发现也没问题（<5% 占空比），但保留冷却期能让
- * 「发现这条路对当前环境确实无效」（例如非桌面端拿不到 Cookie 库）时
- * 不至于持续打日志/耗电。
+ * 首次进入冷却只需 3 次失败即可解除（≈6 秒），后续连续找不到时逐步拉长等待，
+ * 既能让 DSH 后启动快速恢复，也能避免在非桌面端或长期未启动 DSH 时反复跑扫描。
  */
-export const REFIND_COOLDOWN_FAILURES = 3;
+export const REFIND_COOLDOWN_STEPS = [3, 8, 15, 30] as const;
+
+/** 保留首个冷却值常量以兼容已有引用。 */
+export const REFIND_COOLDOWN_FAILURES = REFIND_COOLDOWN_STEPS[0];
 
 /** 自愈状态机（全部为显式字段，便于断言与调试）。 */
 export interface RefindState {
@@ -42,12 +39,14 @@ export interface RefindState {
   givenUp: boolean;
   /** 自「暂停」起又累计了多少次重连失败；用于冷却期计数。 */
   failsSinceGiveUp: number;
+  /** 当前退避档位（索引入 REFIND_COOLDOWN_STEPS），连上或手动重置清零。 */
+  cooldownLevel: number;
   /** 发现流程是否正在跑（互斥）。 */
   refinding: boolean;
 }
 
 export function createRefindState(): RefindState {
-  return { failures: 0, misses: 0, givenUp: false, refinding: false, failsSinceGiveUp: 0 };
+  return { failures: 0, misses: 0, givenUp: false, refinding: false, failsSinceGiveUp: 0, cooldownLevel: 0 };
 }
 
 /** 连上了：全部计数清零，包括 givenUp（下次断线要能重新发现）。 */
@@ -56,23 +55,35 @@ export function onConnected(state: RefindState): void {
   state.misses = 0;
   state.givenUp = false;
   state.failsSinceGiveUp = 0;
+  state.cooldownLevel = 0;
+}
+
+/** 立刻解除冷却并重置退避档位（用于窗口切回或手动重试）。 */
+export function resetRefindCooldown(state: RefindState): void {
+  state.givenUp = false;
+  state.misses = 0;
+  state.failsSinceGiveUp = 0;
+  state.cooldownLevel = 0;
+  if (state.failures < REFIND_FAILURES) state.failures = REFIND_FAILURES;
 }
 
 /**
  * 记录一次重连失败。
  *
- * 若当前处于「暂停」状态，则累计冷却计数；满 `REFIND_COOLDOWN_FAILURES` 后
- * 解除暂停、重新开始发现 —— 这是「DSH 后启动」能恢复的关键：
+ * 若当前处于「暂停」状态，则累计冷却计数；满当前档位阈值（`REFIND_COOLDOWN_STEPS`）后
+ * 解除暂停、升档退避并重新开始发现 —— 这是「DSH 后启动」能恢复的关键：
  * 用户可能先开 Obsidian 很久才开 DSH，插件不能在那之前就永久放弃。
  */
 export function onReconnectFailure(state: RefindState): void {
   state.failures += 1;
   if (state.givenUp) {
     state.failsSinceGiveUp += 1;
-    if (state.failsSinceGiveUp >= REFIND_COOLDOWN_FAILURES) {
+    const threshold = REFIND_COOLDOWN_STEPS[Math.min(state.cooldownLevel, REFIND_COOLDOWN_STEPS.length - 1)];
+    if (state.failsSinceGiveUp >= threshold) {
       state.givenUp = false;
       state.failsSinceGiveUp = 0;
       state.misses = 0;
+      if (state.cooldownLevel < REFIND_COOLDOWN_STEPS.length - 1) state.cooldownLevel += 1;
     }
   }
 }
@@ -95,6 +106,7 @@ export function shouldRefind(state: RefindState): boolean {
 export function onDiscoveryResult(state: RefindState, reachable: boolean): boolean {
   if (reachable) {
     state.misses = 0;
+    state.cooldownLevel = 0;
     return true;
   }
   state.misses += 1;
