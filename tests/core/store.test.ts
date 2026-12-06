@@ -262,4 +262,123 @@ describe("SessionStore 批4 follow/control 帧", () => {
     store.applyControlFrame({ type: "jobs", sessionId: "s1", jobs: [{ id: "j1" }] });
     expect(changed).toBe(0); // jobs 忽略且不触发 notify
   });
+
+  it("0.2.2 批量 projection.changes 帧：更新多个键、忽略未知/畸形键、整帧只 notify 一次", () => {
+    const store = new SessionStore();
+    let notifies = 0;
+    store.onChange(() => (notifies += 1));
+    store.applyControlFrame({
+      type: "projection",
+      sessionId: "s1",
+      seq: 42,
+      changes: [
+        { key: "title", val: "新标题" },
+        { key: "turnOutline", val: { big: "ignored" } },
+        { key: "todos", val: [{ content: "任务一", status: "in_progress" }] },
+        { key: "contextPressure", val: {} },
+      ],
+    });
+    expect(notifies).toBe(1);
+    expect(store.getView("s1")?.title).toBe("新标题");
+    expect(store.getView("s1")?.todos).toEqual([{ content: "任务一", status: "in_progress" }]);
+    expect(store.getView("s1")?.contextPressure).toBeUndefined();
+  });
+
+  it("空 changes 数组或畸形旧帧/畸形项不抛错也不误触发 notify", () => {
+    const store = new SessionStore();
+    let notifies = 0;
+    store.onChange(() => (notifies += 1));
+    expect(() => store.applyControlFrame({ type: "projection", sessionId: "s1", seq: 1, changes: [] })).not.toThrow();
+    expect(() =>
+      store.applyControlFrame({
+        type: "projection",
+        sessionId: "s1",
+        seq: 2,
+        changes: [null, { key: 123, val: "x" }],
+      } as unknown as SessionControlFrame)
+    ).not.toThrow();
+    expect(() =>
+      store.applyControlFrame({ type: "projection", sessionId: "s1", seq: 3, key: undefined as unknown as string, value: 1 })
+    ).not.toThrow();
+    expect(notifies).toBe(0);
+    expect(store.getView("s1")).toBeUndefined();
+  });
+
+  it("白名单过滤：未消费键（turnOutline/agentTeam）不创建视图且不挤占 LRU 缓存", () => {
+    const store = new SessionStore({ maxCachedSessions: 1 });
+    store.applyProjection("s1", "title", "keep-me", 1);
+    store.applyControlFrame({
+      type: "projection",
+      sessionId: "s-ignored",
+      seq: 10,
+      changes: [
+        { key: "turnOutline", val: { nodes: [] } },
+        { key: "agentTeam", val: { members: [] } },
+      ],
+    });
+    expect(store.getView("s-ignored")).toBeUndefined();
+    expect(store.getView("s1")?.title).toBe("keep-me");
+  });
+
+  it("LRU 淘汰：超过 maxCachedSessions 淘汰最旧的非受保护会话，受保护会话永不淘汰", () => {
+    const store = new SessionStore({ maxCachedSessions: 2 });
+    store.setProtectedSessionIds(["s1"]);
+    store.applyProjection("s1", "title", "one", 1);
+    store.applyProjection("s2", "title", "two", 1);
+    store.applyProjection("s3", "title", "three", 1);
+    expect(store.getView("s1")?.title).toBe("one");
+    expect(store.getView("s2")).toBeUndefined();
+    expect(store.getView("s3")?.title).toBe("three");
+  });
+
+  it("LRU 访问刷新顺序且淘汰同步清理 projections 水位", () => {
+    const store = new SessionStore({ maxCachedSessions: 2 });
+    store.applyProjection("s1", "title", "one", 10);
+    store.applyProjection("s2", "title", "two", 100);
+    // 访问更新 s1，使 s2 成为最旧
+    store.applyProjection("s1", "title", "one-v2", 11);
+    store.applyProjection("s3", "title", "three", 1);
+    expect(store.getView("s1")?.title).toBe("one-v2");
+    expect(store.getView("s2")).toBeUndefined();
+    expect(store.getView("s3")?.title).toBe("three");
+
+    // s2 被淘汰后其旧 seq=100 水位已清理：重新以 seq=1 写入应成功
+    store.applyProjection("s2", "title", "two-reseeded", 1);
+    expect(store.getView("s2")?.title).toBe("two-reseeded");
+  });
+
+  it("applyFollowSnapshot 写入 hasMore，prependHistory 可更新或保留 hasMore", () => {
+    const store = new SessionStore();
+    store.applyFollowSnapshot("s1", makeSnapshot([], { asOfSeq: 1, values: {} }));
+    expect(store.getView("s1")?.hasMore).toBe(false);
+
+    store.applyFollowSnapshot("s1", { ...makeSnapshot([]), hasMore: true });
+    expect(store.getView("s1")?.hasMore).toBe(true);
+
+    store.prependHistory("s1", [userEvent(1, "older")]);
+    expect(store.getView("s1")?.hasMore).toBe(true);
+
+    store.prependHistory("s1", [userEvent(0, "oldest")], false);
+    expect(store.getView("s1")?.hasMore).toBe(false);
+  });
+
+  it("applyFollowSnapshot 遇到损坏记录逐条降级为 corrupt-record 提示且不破坏正常 seq 边界", () => {
+    const store = new SessionStore();
+    const badChunkRecord = { type: "chunks", event: { type: "chunkrow/text-chunks", data: { broken: true } } };
+    store.applyFollowSnapshot(
+      "s1",
+      makeSnapshot([
+        { type: "event", event: userEvent(10, "before") },
+        badChunkRecord as unknown as Extract<SessionFollowFrame, { type: "snapshot" }>["records"][number],
+        { type: "event", event: userEvent(12, "after") },
+      ])
+    );
+    const view = store.getView("s1");
+    expect(view?.nodes).toHaveLength(3);
+    expect(view?.nodes[0]).toMatchObject({ kind: "user", text: "before" });
+    expect(view?.nodes[1]).toMatchObject({ kind: "notice", reason: "corrupt-record", seq: -1 });
+    expect(view?.nodes[2]).toMatchObject({ kind: "user", text: "after" });
+    expect(view?.firstSeq).toBe(10);
+    expect(view?.lastSeq).toBe(12);
+  });
 });

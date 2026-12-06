@@ -156,4 +156,38 @@ describe("ApprovalCenter（0.1.2-rc.1 waterfall 契约）", () => {
     expect(calls[0].clientId).toBe("gen-2"); // 应答用最新代 clientId
     expect(calls[0].eventId).toBe("e1");
   });
+
+  it("$events 流重开换新 clientId 时清空上一代遗留的审批与提问待办", () => {
+    const center = new ApprovalCenter({} as never);
+    let changes = 0;
+    center.onChange(() => (changes += 1));
+
+    center.ingest({ type: "ready", clientId: "c1", host: { home: "C:/Users/test" } });
+    center.ingest({ type: "waterfall", eventId: "e1", event: "approval/request", agentId: "s1", request: { toolName: "bash" } });
+    center.ingest({ type: "waterfall", eventId: "e2", event: "user-questions/request", agentId: "s1", request: { questions: [] } });
+    expect(center.pendingApprovals).toHaveLength(1);
+    expect(center.pendingQuestions).toHaveLength(1);
+
+    const before = changes;
+    center.ingest({ type: "ready", clientId: "c2", host: { home: "C:/Users/test" } });
+    expect(center.pendingApprovals).toHaveLength(0);
+    expect(center.pendingQuestions).toHaveLength(0);
+    expect(changes).toBe(before + 1);
+  });
+
+  it("重复相同 clientId 或队列为空时切换 clientId 不误清空也不误触发 notify", () => {
+    const center = new ApprovalCenter({} as never);
+    let changes = 0;
+    center.onChange(() => (changes += 1));
+
+    center.ingest({ type: "ready", clientId: "c1", host: { home: "C:/Users/test" } });
+    center.ingest({ type: "ready", clientId: "c2", host: { home: "C:/Users/test" } });
+    expect(changes).toBe(0);
+
+    center.ingest({ type: "waterfall", eventId: "e1", event: "approval/request", agentId: "s1", request: { toolName: "bash" } });
+    expect(changes).toBe(1);
+    center.ingest({ type: "ready", clientId: "c2", host: { home: "C:/Users/test" } });
+    expect(center.pendingApprovals).toHaveLength(1);
+    expect(changes).toBe(1);
+  });
 });

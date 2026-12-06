@@ -235,6 +235,34 @@ describe("foldEvent", () => {
       expect(node.toolCards[0]).toMatchObject({ id: "c9", name: "bash", status: "running" });
     }
   });
+
+  it("dsh-bridge/corrupt-record 折叠为 notice(reason='corrupt-record') 且推进 seq 边界", () => {
+    const view = createSessionView("s1");
+    foldEvent(view, { type: "dsh-bridge/corrupt-record", seq: 7, time: 7000, data: { error: "bad chunk" } });
+    expect(view.nodes).toHaveLength(1);
+    expect(view.nodes[0]).toMatchObject({ kind: "notice", reason: "corrupt-record", seq: 7 });
+    expect(view.firstSeq).toBe(7);
+    expect(view.lastSeq).toBe(7);
+  });
+
+  it("dsh-bridge/corrupt-record 未知 seq(-1) 折叠为 notice 且不覆盖 firstSeq/lastSeq", () => {
+    const view = createSessionView("s1");
+    foldEvent(view, ev("user/message", 5, { id: "m1", role: "user", content: [{ type: "text", text: "hi" }], source: { kind: "user" } }));
+    foldEvent(view, { type: "dsh-bridge/corrupt-record", seq: -1, time: 0, data: { error: "bad chunk" } });
+    expect(view.nodes).toHaveLength(2);
+    expect(view.nodes[1]).toMatchObject({ kind: "notice", reason: "corrupt-record", seq: -1 });
+    expect(view.firstSeq).toBe(5);
+    expect(view.lastSeq).toBe(5);
+  });
+
+  it("foldEvent 对非对象或 null 畸形事件安全跳过不抛错", () => {
+    const view = createSessionView("s1");
+    expect(() => foldEvent(view, null as unknown as SessionEvent)).not.toThrow();
+    expect(() => foldEvent(view, "corrupt" as unknown as SessionEvent)).not.toThrow();
+    expect(view.nodes).toHaveLength(0);
+    expect(view.firstSeq).toBe(-1);
+    expect(view.lastSeq).toBe(-1);
+  });
 });
 
 /**

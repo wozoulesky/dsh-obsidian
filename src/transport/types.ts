@@ -433,7 +433,19 @@ export type SessionControlFrame =
     }
   | { type: "queue"; sessionId: string; items: QueuedInboxItem[] }
   | { type: "jobs"; sessionId: string; jobs: unknown[] }
-  | { type: "projection"; sessionId: string; key: string; value: unknown; seq: number };
+  | {
+      type: "projection";
+      sessionId: string;
+      seq: number;
+      changes: ReadonlyArray<{ key: string; val: unknown }>;
+    }
+  | {
+      type: "projection";
+      sessionId: string;
+      key: string;
+      value: unknown;
+      seq: number;
+    };
 
 /* ---- 模型目录与选择（TASK-030 项 1；契约来源：dsh-api-session-controller 描述符 + 真机实测） ----
  *

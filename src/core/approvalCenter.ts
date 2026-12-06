@@ -66,9 +66,15 @@ export class ApprovalCenter {
     return [...this.questions.values()];
   }
 
-  /** 绑定 $events 流 clientId（ready 帧）；幂等，clientId 变化时覆盖（流重开换 id）。 */
+  /** 绑定 $events 流 clientId（ready 帧）；流重开换新 id 时清空上一代遗留待决项（服务端会重放仍活跃的 pending）。 */
   bindEventsClient(clientId: string): void {
-    if (this.clientId !== clientId) this.clientId = clientId;
+    const switched = this.clientId !== undefined && this.clientId !== clientId;
+    this.clientId = clientId;
+    if (switched && (this.approvals.size > 0 || this.questions.size > 0)) {
+      this.approvals.clear();
+      this.questions.clear();
+      this.notify();
+    }
   }
 
   /**
