@@ -647,6 +647,127 @@ describe("0.2.2 零外部命令多级端口发现与人话错误格式化", () =
     }
   });
 
+  it("discoverDshUrls：开放端口存在挂起 HTTP 服务时，指纹探测仍受 maxScanMs 封顶且返回已命中的 DSH 端口", async () => {
+    const dshServer = http.createServer((_req, res) => {
+      res.writeHead(401, { "cache-control": "no-store" });
+      res.end();
+    });
+    const hangingServer = http.createServer((_req, _res) => {
+      // intentionally never responds
+    });
+    await new Promise<void>((resolve) => dshServer.listen(0, "127.0.0.1", resolve));
+    const addr1 = dshServer.address();
+    const dshPort = typeof addr1 === "object" && addr1 ? addr1.port : 0;
+    const preferredHanging = dshPort < 65535 ? dshPort + 1 : dshPort - 1;
+    await new Promise<void>((resolve) => {
+      hangingServer.once("error", () => hangingServer.listen(0, "127.0.0.1", resolve));
+      hangingServer.listen(preferredHanging, "127.0.0.1", resolve);
+    });
+    const addr2 = hangingServer.address();
+    const hangingPort = typeof addr2 === "object" && addr2 ? addr2.port : 0;
+    const first = Math.max(1024, Math.min(dshPort, hangingPort));
+    const last = Math.min(65535, Math.max(dshPort, hangingPort));
+    try {
+      const startedAt = Date.now();
+      const urls = await discoverDshUrls({
+        platform: "darwin",
+        cookieFilePaths: [],
+        scan: true,
+        scanRange: { first, last },
+        maxScanMs: 150,
+      });
+      const elapsed = Date.now() - startedAt;
+      expect(urls).toEqual([`http://127.0.0.1:${dshPort}`]);
+      expect(elapsed).toBeLessThan(350);
+    } finally {
+      dshServer.close();
+      hangingServer.close();
+    }
+  });
+
+  it("discoverDshUrls：自定义 fingerprintPort 挂起与 Linux /proc/net/tcp 挂起服务同样受 maxScanMs 封顶", async () => {
+    const startedInjected = Date.now();
+    const injectedUrls = await discoverDshUrls({
+      platform: "darwin",
+      cookieFilePaths: [],
+      scan: true,
+      scanPorts: async () => [53123, 53124],
+      fingerprintPort: (port) => (port === 53123 ? Promise.resolve(true) : new Promise(() => {})),
+      maxScanMs: 120,
+    });
+    expect(injectedUrls).toEqual(["http://127.0.0.1:53123"]);
+    expect(Date.now() - startedInjected).toBeLessThan(300);
+
+    const dshServer = http.createServer((_req, res) => {
+      res.writeHead(401, { "cache-control": "no-store" });
+      res.end();
+    });
+    const hangingServer = http.createServer((_req, _res) => {});
+    await new Promise<void>((resolve) => dshServer.listen(0, "127.0.0.1", resolve));
+    await new Promise<void>((resolve) => hangingServer.listen(0, "127.0.0.1", resolve));
+    const dshPort = (dshServer.address() as { port: number }).port;
+    const hangingPort = (hangingServer.address() as { port: number }).port;
+    const toHex = (p: number) => p.toString(16).toUpperCase().padStart(4, "0");
+    try {
+      const startedProc = Date.now();
+      const procUrls = await discoverDshUrls({
+        platform: "linux",
+        cookieFilePaths: [],
+        procNetTcpPaths: ["/proc/net/tcp"],
+        readFile: async () =>
+          Buffer.from(
+            `  sl local rem st\n  0: 0100007F:${toHex(dshPort)} 00000000:0000 0A\n  1: 0100007F:${toHex(hangingPort)} 00000000:0000 0A\n`,
+            "utf8"
+          ),
+        scan: false,
+        maxScanMs: 120,
+      });
+      expect(procUrls).toEqual([`http://127.0.0.1:${dshPort}`]);
+      expect(Date.now() - startedProc).toBeLessThan(300);
+    } finally {
+      dshServer.close();
+      hangingServer.close();
+    }
+  });
+
+  it("discoverDshUrls：扫描中途触发 maxScanMs 超时时放弃剩余端口并返回已命中结果", async () => {
+    const dshServer = http.createServer((_req, res) => {
+      res.writeHead(401, { "cache-control": "no-store" });
+      res.end();
+    });
+    const listenPreferred = async (start: number): Promise<number> => {
+      for (let candidate = start; candidate < start + 100; candidate++) {
+        const bound = await new Promise<number | null>((resolve) => {
+          const onErr = () => resolve(null);
+          dshServer.once("error", onErr);
+          dshServer.listen(candidate, "127.0.0.1", () => {
+            dshServer.off("error", onErr);
+            resolve(candidate);
+          });
+        });
+        if (bound !== null) return bound;
+      }
+      await new Promise<void>((resolve) => dshServer.listen(0, "127.0.0.1", resolve));
+      return (dshServer.address() as { port: number }).port;
+    };
+    const dshPort = await listenPreferred(20000);
+    try {
+      const startedAt = Date.now();
+      const urls = await discoverDshUrls({
+        platform: "darwin",
+        cookieFilePaths: [],
+        scan: true,
+        // 从 dshPort 扫到 65535（>45,000 端口）必然在 120ms 内触发超时截断
+        scanRange: { first: dshPort, last: 65535 },
+        maxScanMs: 120,
+      });
+      expect(urls).toEqual([`http://127.0.0.1:${dshPort}`]);
+      expect(Date.now() - startedAt).toBeLessThan(350);
+    } finally {
+      dshServer.close();
+    }
+  });
+
   it("formatDshActionError：已知失败类型拼接诊断建议，未知类型保留原错", () => {
     const dict: Record<string, string> = {
       "chat.sendFailed": "发送失败：{message}",

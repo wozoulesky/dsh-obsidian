@@ -423,9 +423,13 @@ export function fingerprintDshPort(port: number, opts?: { timeoutMs?: number }):
  * 256 个 worker 各自拉取下一个端口：`ECONNREFUSED` 立即释放槽位继续推进，
  * 避免固定分批等待个别挂起端口。
  */
-async function defaultScanPorts(first: number, last: number, shouldStop?: () => boolean): Promise<number[]> {
-  if (first > last) return [];
-  const listening: number[] = [];
+async function defaultScanPorts(
+  first: number,
+  last: number,
+  shouldStop?: () => boolean,
+  listening: number[] = []
+): Promise<number[]> {
+  if (first > last) return listening;
   let next = first;
   const workerCount = Math.min(POOL_CONCURRENCY, last - first + 1);
   const worker = async (): Promise<void> => {
@@ -489,31 +493,57 @@ export async function discoverDshUrls(opts: DiscoverDshUrlsOptions = {}): Promis
   }
 }
 
-/** 并发执行 DSH 指纹过滤，保留命中端口（降序、去重）。 */
+function makeFingerprintFn(
+  custom: ((port: number) => Promise<boolean>) | undefined,
+  budgetMs: number
+): (port: number) => Promise<boolean> {
+  if (custom) return custom;
+  const timeoutMs = Math.max(1, Math.min(FINGERPRINT_TIMEOUT_MS, budgetMs));
+  return (port: number) => fingerprintDshPort(port, { timeoutMs });
+}
+
+/** 并发执行 DSH 指纹过滤，在 `budgetMs` 预算内实时收集命中端口（超时即返回已匹配部分，降序、去重）。 */
 async function filterPortsByFingerprint(
   ports: number[],
-  fingerprint: (port: number) => Promise<boolean>
+  fingerprint: (port: number) => Promise<boolean>,
+  budgetMs: number
 ): Promise<number[]> {
+  if (budgetMs <= 0) return [];
   const candidates = Array.from(new Set(ports.filter(isValidPort))).sort((a, b) => b - a);
   if (candidates.length === 0) return [];
-  const results = await Promise.all(
+
+  const matched: number[] = [];
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const checks = Promise.all(
     candidates.map((port) =>
       Promise.resolve()
         .then(() => fingerprint(port))
         .then(
-          (ok) => ok === true,
-          () => false
+          (ok) => {
+            if (ok === true) matched.push(port);
+          },
+          () => {
+            /* 单个端口指纹失败不影响其他候选 */
+          }
         )
     )
   );
-  return candidates.filter((_, index) => results[index]);
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimer(resolve, budgetMs);
+  });
+  try {
+    await Promise.race([checks, timeout]);
+  } finally {
+    clearTimer(timer);
+  }
+  return matched.slice().sort((a, b) => b - a);
 }
 
 async function discoverProcNetTcpPorts(
   opts: DiscoverDshUrlsOptions,
   platform: string,
   readFile: (path: string) => Promise<Buffer>,
-  fingerprint: (port: number) => Promise<boolean>
+  remainingBudget: () => number
 ): Promise<number[]> {
   const shouldCheck =
     opts.procNetTcpPaths !== undefined ||
@@ -531,7 +561,10 @@ async function discoverProcNetTcpPorts(
       // 文件不存在或无权限 → 换下一条路径，不抛
     }
   }
-  return filterPortsByFingerprint(Array.from(rawPorts), fingerprint);
+  if (rawPorts.size === 0) return [];
+  const remaining = remainingBudget();
+  const fingerprint = makeFingerprintFn(opts.fingerprintPort, remaining);
+  return filterPortsByFingerprint(Array.from(rawPorts), fingerprint, remaining);
 }
 
 async function discoverCookiePorts(
@@ -558,18 +591,23 @@ async function discoverDshPorts(opts: DiscoverDshUrlsOptions): Promise<number[]>
   const startedAt = now();
   const readFile = opts.readFile ?? defaultReadFile;
   const platform = resolvePlatform(opts.platform);
-  const fingerprint = opts.fingerprintPort ?? fingerprintDshPort;
+  const maxScanMs = opts.maxScanMs ?? DEFAULT_MAX_SCAN_MS;
+  const remainingBudget = (): number => Math.max(0, maxScanMs - (now() - startedAt));
 
-  const procPorts = await discoverProcNetTcpPorts(opts, platform, readFile, fingerprint);
+  const procPorts = await discoverProcNetTcpPorts(opts, platform, readFile, remainingBudget);
   if (procPorts.length > 0) return procPorts;
 
   const cookiePorts = await discoverCookiePorts(opts, readFile);
   if (cookiePorts.length > 0) return cookiePorts; // 已有精确结果，不浪费扫描时间
   if (opts.scan !== true) return [];
 
-  // 总预算含前序读取耗时：已花掉多少，就只把剩下的留给扫描。
-  const limit = Math.max(0, (opts.maxScanMs ?? DEFAULT_MAX_SCAN_MS) - (now() - startedAt));
-  const scanned = await scanWithBudget(opts, limit, platform);
+  // 总预算含前序读取与指纹过滤：若启用真实扫描，预留部分预算给最终指纹验证，避免扫满超时后零预算丢弃已命中端口。
+  const limit = remainingBudget();
+  const scanBudget =
+    opts.scanPorts === undefined && limit > 1
+      ? Math.max(1, limit - Math.min(200, Math.floor(limit * 0.3)))
+      : limit;
+  const scanned = await scanWithBudget(opts, scanBudget, platform);
   const validScanned = Array.from(new Set(scanned.filter(isValidPort))).sort((a, b) => b - a);
   if (validScanned.length === 0) return [];
 
@@ -577,20 +615,24 @@ async function discoverDshPorts(opts: DiscoverDshUrlsOptions): Promise<number[]>
   if (opts.scanPorts !== undefined && opts.fingerprintPort === undefined) {
     return validScanned;
   }
-  return filterPortsByFingerprint(validScanned, fingerprint);
+  const remaining = remainingBudget();
+  const fingerprint = makeFingerprintFn(opts.fingerprintPort, remaining);
+  return filterPortsByFingerprint(validScanned, fingerprint, remaining);
 }
 
-/** 在 `limit` 毫秒预算内跑扫描；超时/抛错一律降级为空结果。 */
+/** 在 `limit` 毫秒预算内跑扫描；超时返回截止前已发现的监听端口并停止继续探测，抛错降级为空。 */
 async function scanWithBudget(opts: DiscoverDshUrlsOptions, limit: number, platform: string): Promise<number[]> {
   if (limit <= 0) return [];
   let stopped = false;
   const range = opts.scanRange ?? defaultEphemeralRange(platform);
-  const runner = opts.scanPorts ?? (() => defaultScanPorts(range.first, range.last, () => stopped));
+  const partialListening: number[] = [];
+  const runner =
+    opts.scanPorts ?? (() => defaultScanPorts(range.first, range.last, () => stopped, partialListening));
   let timer: ReturnType<typeof setTimeout> | null = null;
   const timeout = new Promise<number[]>((resolve) => {
     timer = setTimer(() => {
       stopped = true;
-      resolve([]);
+      resolve(partialListening.slice().sort((a, b) => b - a));
     }, limit);
   });
   try {
