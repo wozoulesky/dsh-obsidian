@@ -12,18 +12,18 @@ Most Obsidian ↔ agent bridges wrap a web UI or shell out to a CLI. This one is
 - **Inline edit with a word-level diff** — select text, give an instruction, review the diff, apply; `Cmd+Z` undoes it.
 - **Approvals land where you are** — DSH's write/exec confirmations and its questions appear inside the panel, no window switching, and they survive a reconnect.
 - **Connection diagnosis** — `401` / `404` / connection-refused are translated into an actionable conclusion (Settings → *Diagnose connection*).
-- **Engineered to last** — 760+ unit tests, strict TypeScript build, byte-reproducible artifacts, listed in the community directory.
+- **Engineered to last** — 790+ unit tests, strict TypeScript build, byte-reproducible artifacts, listed in the community directory.
 
 The plugin is a client, not a runtime: it needs a local DSH to talk to (see Prerequisites). If something looks wrong, the diagnose button will tell you which of the two it is.
 
 ## Prerequisites
 
-- A running DSH instance on your machine. **Don't worry about the port**: since DSH 0.2.1 the desktop app is assigned a **random port on each launch** (it used to pin `19387`), and the `dsh web` command defaults to `3080`. Because DSH 0.2.2+ no longer writes desktop cookies to disk, the plugin uses **non-blocking startup + zero-command multi-tier port discovery**: startup opens immediately without blocking the UI, while background discovery probes saved URL → Linux `/proc/net/tcp` and legacy 0.2.1 Cookie DB → static candidates (`19387` / `3080`) → fast 256-concurrency sliding-window loopback ephemeral port scan (`HEAD /` 401 fingerprint + re-signed `session/list`), then saves and hot-switches once found — **you normally don't need to type an address**. It also **self-heals while running**: if DSH restarts or changes ports, the plugin re-probes after a backoff cooldown, wakes on Obsidian window focus (tiered throttling) or manual retry, and **hot-switches in place** when Settings → *Diagnose connection* finds a live port — **no reload needed**
-- Your vault must be inside DSH's accessible directory scope (decided by DSH's sandbox / workspace config)
-- **Obsidian ≥ 1.7.2, desktop build only**. These are two different constraints:
-  - `1.7.2` is an Obsidian **version** requirement (sidebar `revealLeaf` and related APIs). Upgrade Obsidian if you are below it.
-  - "Desktop build" is an Obsidian **client-form** requirement, unrelated to the version: the plugin signs its auth cookie with the secret in `~/.dsh/.credentials.yaml`, and mobile has no Node filesystem access, so it cannot sign one. Hence `isDesktopOnly: true`.
-  - **This does not constrain how you run DSH**: auth uses the same `client-connection/browser-session` secret in `~/.dsh/.credentials.yaml`, regardless of whether DSH runs as the desktop app or via `dsh web`; `3080` (the `dsh web` default) is already a built-in static candidate. The desktop app is fully verified on real hardware; `dsh web` follows the same auth and protocol path but has **not been separately end-to-end tested** (see the compatibility table below).
+- **A running local DSH instance** — **no port setup needed**. Even though the DSH desktop app picks a random port on every launch (and `dsh web` defaults to `3080`), the plugin starts immediately without blocking Obsidian, locates the live port in the background, and reconnects automatically if DSH starts later or restarts on a new port.
+- **Your vault is inside DSH's accessible workspace** (controlled by DSH's sandbox / workspace settings).
+- **Obsidian ≥ 1.7.2, desktop build only** (two separate requirements):
+  - **Version ≥ 1.7.2**: required for sidebar layout APIs (`revealLeaf`, etc.).
+  - **Desktop only (`isDesktopOnly: true`)**: the plugin reads the local signing secret from `~/.dsh/.credentials.yaml` to authenticate with DSH, which requires desktop Node filesystem access (unavailable on mobile).
+  - **Works with DSH desktop app and `dsh web`**: both share the same `~/.dsh/.credentials.yaml` auth secret, and `3080` (`dsh web` default) is checked automatically. The desktop app is verified end-to-end on real hardware; `dsh web` uses the same protocol path but hasn't been separately end-to-end tested yet (see Compatibility below).
 
 ## Features
 
@@ -69,12 +69,15 @@ Long sessions stay bounded: when DSH compacts history, replaced messages collaps
 
 ## Installation (Community Plugins)
 
-1. Settings → Third-party plugins → Browse → search **DSH Bridge** → Install → Enable (desktop only)
-2. Just make sure DSH is running — **no address to fill in**: startup is non-blocking, and the plugin runs zero-command multi-tier discovery in the background to locate the real port and save it back to settings. If DSH starts later — or restarts on a new port — focusing the Obsidian window, clicking retry in the panel, or waiting for background backoff discovery reconnects automatically; if it still cannot connect, click **Diagnose connection** in settings, which also hot-switches in place without reloading.
+1. Open **Settings → Community plugins → Browse**, search **DSH Bridge**, then **Install** and **Enable** (desktop only).
+2. Make sure DSH is running locally — **you don't need to fill in an address**. The plugin finds DSH's port in the background and saves it automatically.
+3. Click the robot icon in the left ribbon (or run **Open DSH panel** from the command palette) to start chatting.
 
-The UI language **follows your Obsidian language setting automatically** by default (Chinese in Chinese locales, English elsewhere), and can also be switched explicitly to **中文** or **English** in Settings → *Interface language* (takes effect immediately for the settings tab, status bar, and chat panel; command palette names update after reload).
+If DSH starts after Obsidian or restarts on a new port, simply switch back to Obsidian, click **Reconnect** in the panel, or click **Diagnose connection** in Settings — it reconnects in place with no reload needed.
 
-Prefer a manual install? Grab the latest artifacts from the [GitHub releases page](https://github.com/wozoulesky/dsh-obsidian/releases) and extract them into `vault/.obsidian/plugins/dsh-bridge/`.
+**Interface language:** Follows your Obsidian language automatically by default (Chinese in Chinese locales, English elsewhere). You can also switch anytime in **Settings → Interface language** (`Follow Obsidian` / `中文` / `English`): settings, status bar, ribbon tooltip, and open chat panels update immediately, and command palette names update after reloading the plugin.
+
+Prefer a manual install? Download `main.js`, `manifest.json`, and `styles.css` from the [GitHub releases page](https://github.com/wozoulesky/dsh-obsidian/releases) and place them into `vault/.obsidian/plugins/dsh-bridge/`.
 
 ## Installation (local / dev)
 
@@ -90,7 +93,7 @@ All data flows through your local DSH to its configured model providers, using t
 
 The plugin ships with built-in Chinese and English UI string tables, plus optional JSON override support for any custom language or wording:
 
-1. In the plugin settings tab, click **Export i18n template** — this creates `dsh-bridge.i18n.json` at the **root of your vault** (visible in Obsidian's file explorer) using the currently active built-in language.
+1. In the plugin settings tab, click **Export i18n template** — this creates `dsh-bridge.i18n.json` at the **root of your vault** (visible in Obsidian's file explorer) using the currently active built-in language. If the file already exists, you'll be asked to confirm before overwriting it.
 2. Replace the values with your translations (or hand the file to your local DSH / any translator).
 3. Reload Obsidian (or disable/enable the plugin) to apply — repeatable.
 
@@ -106,20 +109,21 @@ npm test       # unit tests
 
 ## Architecture
 
-Transport: unary RPC over Node `http` (`POST /api/<namespace>/<method>` with `{args}` payload + self-signed browser-session cookie); live streams over a bundled `ws` WebSocket (`/api/remote.mux` — `session/follow`, `session/control`, `$events`). A core layer folds session events into view models; a UI layer renders the sidebar and modals.
+- **Transport**: Unary RPC over Node `http` (`POST /api/<namespace>/<method>` with `{args}` payload + self-signed browser-session cookie); live streams over a bundled `ws` WebSocket (`/api/remote.mux` — `session/follow`, `session/control`, `$events`). A core layer folds session events into view models; a UI layer renders the sidebar and modals.
+- **Zero-command port discovery & self-healing** (for DSH 0.2.1+ random ports and DSH 0.2.2+ without disk cookies): startup is non-blocking, while background discovery probes saved URL → Linux `/proc/net/tcp` and legacy 0.2.1 Cookie DB → static candidates (`19387` / `3080`) → 256-concurrency loopback ephemeral port scan (`HEAD /` 401 fingerprint + re-signed `session/list`), then saves and hot-switches in place. While running, reconnect failures trigger backoff cooldown discovery, waking immediately on Obsidian window focus (tiered throttling), panel retry, or Settings → *Diagnose connection*.
 
 ### DSH compatibility
 
 | DSH version line | Plugin version | Status |
 | --- | --- | --- |
-| **0.2.3 line** (protocol-audited against `0.2.3-alpha.4`) | 0.2.0+ (current branch) | ✅ **Forward-compatible (not yet verified against a live 0.2.3 desktop app)**: automatic dual-endpoint fallback between `models/catalog` and `session/modelCatalog`; cookie auth and WS mux frame protocol remain compatible |
-| **0.2.2 line** (verified on `0.2.2-rc.5`) | 0.2.0+ (current branch) | ✅ **Protocol-layer verification and in-Obsidian 1.15.1 UI acceptance both pass** (2026-12-06): verified zero-command multi-tier port discovery without disk cookies (found random port in 787ms and auto-hot-switched in the background across a live DSH restart without reloading Obsidian), batched `projection.changes` updates (title/context/output), `session/follow` `activate` negotiation, streaming chat, history pagination with scroll anchoring, approval modal (incl. Esc dismiss without loop and reveal recovery), connection diagnosis, and inline-edit diff preview; `session/attachment` `ImageAttachmentRef` and `corrupt-record` fallback are covered by unit tests |
-| **0.2.0 / 0.2.1 line** (verified on `0.2.0-rc.2`) | 0.1.8+ | ✅ **Protocol-layer verification and in-Obsidian UI acceptance both pass** (2026-10-01): the plugin's own code connected to a live 0.2.0-rc.2 over real HTTP + WebSocket — authentication, all 18 RPC endpoints, and the `$events` / `session/control` / `session/follow` streams pass; and a real Obsidian 1.13.7 accepted @-mentions, streaming output, approval-gated file writes, inline-edit diff, and port auto-detection. Since 0.2.1 the desktop app is assigned a random port on each launch (`dsh web` still defaults to 3080), now covered by both legacy Cookie DB lookup and zero-command loopback scan. Per-item record and verification boundaries: [docs/dsh-0.2-compat-audit-2026-10-01.md](docs/dsh-0.2-compat-audit-2026-10-01.md) (see its expiry note for the port claim) |
-| **0.1.5 line** (verified on `0.1.5-rc.1`) | 0.1.6+ (incl. 0.1.7) | ✅ **Verified end to end** on a real vault (2026-09-13): streamed output, approvals, inline-edit diff, reconnect |
-| **`dsh web` launch mode** (defaults to port 3080) | 0.2.0+ | ⚠️ **not separately end-to-end tested**. Auth, RPC envelope, and WS frame protocol are identical to the desktop app (same `client-connection/browser-session` secret in `~/.dsh/.credentials.yaml`), and `19387` and `3080` are built-in static candidates (checked in `19387 / 3080` order), so it is expected to work; but as of 0.2.0 it has not been run through full acceptance on a real `dsh web` instance. Please open an issue if you hit problems. |
-| **0.1.2 line** (`0.1.2-rc.1`, `0.1.2`) | 0.1.5+ | ✅ **Supported** — the contract this plugin was built against. 0.1.6+ keeps it working through capability probing: the 0.1.5 streaming channel is requested field by field and dropped automatically if the server rejects it. Verified on a real machine at plugin 0.1.5, covered by unit tests since |
-| before 0.1.2 (e.g. `0.1.0-rc.6`) | ≤ 0.1.4 | ❌ **Not supported** — returns 401/404. Upgrade DSH, or stay on plugin 0.1.4 |
-| newer than 0.2.3 (0.3+) | latest plugin | ⚠️ **Unverified** — DSH ships often and has evolved endpoints and stream contracts across releases (0.1.2 → 0.1.5 → 0.2.2 → 0.2.3). If the panel breaks after a DSH upgrade, check for a plugin update first |
+| **0.2.3 line** (audited on `0.2.3-alpha.4`) | 0.3.0+ | ✅ **Forward-compatible** (not yet live-tested on a 0.2.3 desktop app): automatic fallback between `models/catalog` and `session/modelCatalog`; auth and WS mux protocol remain compatible |
+| **0.2.2 line** (verified on `0.2.2-rc.5`) | 0.3.0+ | ✅ **Verified end-to-end in Obsidian 1.15.1** (2026-12-06): zero-command port discovery without disk cookies (~0.8s) + live DSH restart auto-hot-switch, batched `projection.changes`, `session/follow` `activate`, streaming chat, scroll-anchored pagination, approvals, diagnosis, inline-edit diff, and live language switching; `ImageAttachmentRef` and `corrupt-record` fallback covered by unit tests |
+| **0.2.0 / 0.2.1 line** (verified on `0.2.0-rc.2`) | 0.1.8+ | ✅ **Verified end-to-end in Obsidian 1.13.7** (2026-10-01): auth, all 18 RPC endpoints, 3 mux streams, @-mentions, approvals, inline-edit diff, and random port auto-detection (Cookie DB + loopback scan). Detailed record: [docs/dsh-0.2-compat-audit-2026-10-01.md](docs/dsh-0.2-compat-audit-2026-10-01.md) |
+| **0.1.5 line** (verified on `0.1.5-rc.1`) | 0.1.6+ (incl. 0.1.7) | ✅ **Verified end-to-end** on a real vault (2026-09-13): streamed output, approvals, inline-edit diff, reconnect |
+| **`dsh web` launch mode** (default port `3080`) | 0.2.0+ | ⚠️ **Not separately end-to-end tested**: uses the same `~/.dsh/.credentials.yaml` auth and RPC/WS protocol as the desktop app, with `19387 / 3080` checked as built-in static candidates. Open an issue if you hit problems |
+| **0.1.2 line** (`0.1.2-rc.1`, `0.1.2`) | 0.1.5+ | ✅ **Supported** via capability probing (automatically drops unsupported 0.1.5 stream fields). Verified at 0.1.5 and kept covered by unit tests |
+| Before 0.1.2 (e.g. `0.1.0-rc.6`) | ≤ 0.1.4 | ❌ **Not supported** — returns 401/404. Upgrade DSH, or stay on plugin 0.1.4 |
+| Newer than 0.2.3 (0.3+) | latest plugin | ⚠️ **Unverified** — DSH evolves endpoints across releases; if the panel breaks after a DSH upgrade, check for a plugin update first |
 
 **Direct filesystem access (disclosed for community review):** DSH's browser-session authentication requires reading the signing secret from `~/.dsh/.credentials.yaml` (the DSH process's credentials store, outside the vault). The plugin reads this file **read-only** — it never writes, never logs its contents, and only uses the secret to sign the per-request cookie required by DSH's browser-session API (0.1.2-rc.1 onwards). The vault API cannot reach this path (it is outside the vault root), so Node `fs` is required for this one purpose.
 
