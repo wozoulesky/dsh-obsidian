@@ -35,7 +35,18 @@ describe("DshSettings.load", () => {
     await settings.load();
     expect(settings.values.historyPageSize).toBe(5);
     expect(settings.values.mentionMaxChars).toBe(DEFAULT_SETTINGS.mentionMaxChars);
+    expect(settings.values.language).toBe("auto");
     expect(settings.dshUrl).toBe("http://loaded:3080"); // 访问器去掉尾部斜杠
+  });
+
+  it("language 保留合法值（auto/zh/en），非法持久化值自动归一化回 auto", async () => {
+    const valid = makeSettings({ language: "en" });
+    await valid.settings.load();
+    expect(valid.settings.values.language).toBe("en");
+
+    const invalid = makeSettings({ language: "fr-FR" });
+    await invalid.settings.load();
+    expect(invalid.settings.values.language).toBe("auto");
   });
 });
 

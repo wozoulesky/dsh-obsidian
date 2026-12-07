@@ -420,7 +420,7 @@ export class RemoteMuxTransport {
           socket = new WebSocket(this.muxUrl(), { handshakeTimeout: 5000, headers: headers ?? {} });
         } catch (err) {
           failWithoutSocket(
-            new RemoteStreamCarrierError(`WebSocket 构造失败：${err instanceof Error ? err.message : String(err)}`)
+            new RemoteStreamCarrierError(`WebSocket construction failed: ${err instanceof Error ? err.message : String(err)}`)
           );
           return;
         }

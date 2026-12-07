@@ -156,7 +156,7 @@ export class ApprovalCenter {
 
   private requireClientId(): string {
     if (this.clientId === undefined) {
-      throw new Error("[dsh-bridge] 尚未收到 $events ready 帧（clientId 未绑定），无法应答");
+      throw new Error("[dsh-bridge] $events ready frame not received yet (clientId unbound)");
     }
     return this.clientId;
   }

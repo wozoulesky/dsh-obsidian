@@ -35,6 +35,7 @@ export class DshInputBox {
   private pendingImages: ReadyImage[] = [];
   private attachBar!: HTMLElement;
   private chipsEl!: HTMLElement;
+  private addBtn?: HTMLButtonElement;
   /** 已渲染的 chip 数量：为 0 且无待清理项时完全不碰 DOM（也避免无谓的 empty()）。 */
   private renderedChips = 0;
   /** IME 组合输入中（compositionstart → true，compositionend → false）：此期间 Enter 归输入法。 */
@@ -104,6 +105,13 @@ export class DshInputBox {
     this.updateSuggest();
   }
 
+  /** 语言切换后原地刷新输入框占位符、图片按钮与联想弹层文案。 */
+  refreshLanguage(): void {
+    this.textarea.placeholder = this.runtime.i18n.t("input.placeholder");
+    this.addBtn?.setText(this.runtime.i18n.t("input.attachImage"));
+    this.refreshSuggest();
+  }
+
   /* ---- 图片附件（TASK-030 项 3）---- */
 
   /** 附件条：已选图片 chip + 📎 按钮（建在 wrap 之后，不影响联想弹层的绝对定位）。 */
@@ -112,6 +120,7 @@ export class DshInputBox {
     this.chipsEl = this.attachBar.createDiv({ cls: "dsh-attach-chips" });
     const addBtn = this.attachBar.createEl("button", { cls: "dsh-attach-add", text: this.runtime.i18n.t("input.attachImage"), attr: { type: "button" } });
     addBtn.addEventListener("click", () => void this.attachImage());
+    this.addBtn = addBtn;
   }
 
   /** 选中 vault 内图片：vault API 读字节 → 按 imageLimits 校验 → 入待发队列。 */

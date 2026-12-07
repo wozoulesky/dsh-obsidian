@@ -12,7 +12,7 @@ import { InlineEditService } from "./core/inlineEdit";
 import { DshChatView, VIEW_TYPE_DSH_CHAT } from "./ui/chatView";
 import { InlineEditModal } from "./ui/inlineEditModal";
 import { DshSettingTab } from "./ui/settingsTab";
-import { I18n, loadI18n, resolveObsidianLanguage } from "./i18n";
+import { I18n, loadI18n, resolveEffectiveLanguage } from "./i18n";
 import { candidateDshUrls, discoverDshUrls, firstReachableDshUrl, isLoopbackUrl, sameUrl } from "./core/diagnose";
 import { createRefindState, onConnected, onDiscoveryResult, onReconnectFailure, resetRefindCooldown, shouldRefind } from "./core/refind";
 
@@ -45,6 +45,7 @@ export default class DshPlugin extends Plugin {
   settings = new DshSettings(this);
   runtime!: DshRuntime;
   statusBarEl!: HTMLElement;
+  private ribbonEl: HTMLElement | null = null;
   /** 两条全局长流的生命周期（onload 创建，onunload stop）。 */
   private globalStreams: GlobalStreams | null = null;
 
@@ -58,6 +59,7 @@ export default class DshPlugin extends Plugin {
   private disposed = false;
   private disposers: Array<() => void> = [];
   private retryPromise: Promise<boolean> | null = null;
+  private languageEpoch = 0;
 
   async onload(): Promise<void> {
     try {
@@ -66,19 +68,10 @@ export default class DshPlugin extends Plugin {
       await this.settings.load();
       this.statusBarEl = this.addStatusBarItem();
 
-      // UI 语言跟随 Obsidian：中文环境用中文，其它语言用内置英文；读取失败回落中文。
-      // `getLanguage()` 自 Obsidian 1.8.7 起提供，而本插件 minAppVersion 是 1.7.2，
-      // 因此用 requireApiVersion 守卫：老宿主上不调用该 API，交给 resolveObsidianLanguage 回落中文，
-      // 绝不在 1.7.x 上因缺函数而抛错拖垮 onload。
-      const lang = resolveObsidianLanguage(() =>
-        requireApiVersion("1.8.7") ? getLanguage() : undefined
-      );
-      const i18n = await loadI18n(
-        // 优先级：vault 根 dsh-bridge.i18n.json（用户可见可编辑，TASK-015）→ 插件目录 i18n.json（兼容旧路径）
-        ["dsh-bridge.i18n.json", `${this.manifest.dir ?? `.obsidian/plugins/${this.manifest.id}`}/i18n.json`],
-        (path) => this.app.vault.adapter.read(path),
-        lang
-      );
+      // UI 语言：支持设置页手动锁定（zh/en）或自动跟随 Obsidian（auto）。
+      // `getLanguage()` 自 Obsidian 1.8.7 起提供，老宿主（1.7.2–1.8.6）回退读取 localStorage.language，
+      // 均拿不到或异常时回落中文，绝不在老宿主上因缺函数而拖垮 onload。
+      const i18n = await this.loadCurrentI18n();
 
       const store = new SessionStore();
       // 非阻塞启动：先以已配置地址立刻建连并完成视图/命令/设置注册，后台并行探测与发现新端口。
@@ -93,21 +86,13 @@ export default class DshPlugin extends Plugin {
           onRefused: () => {
             if (this.disposed) return;
             onReconnectFailure(this.refindState);
-            if (shouldRefind(this.refindState)) void this.tryRefindDshUrl(i18n);
+            if (shouldRefind(this.refindState)) void this.tryRefindDshUrl(runtime.i18n);
             this.notifyConnectionListeners();
           },
           onState: (state) => {
             if (this.disposed) return;
             runtime.muxState = state;
-            // 断线原因要能落到状态栏：ECONNREFUSED = DSH 没在跑（最高频的「为什么连不上」），
-            // 此时直接说「未运行」，而不是让用户对着「重连中…」猜。
-            this.statusBarEl.setText(
-              state === "connected"
-                ? i18n.t("main.statusConnected")
-                : client.mux.serviceDown
-                  ? i18n.t("main.statusNotRunning")
-                  : i18n.t("main.statusReconnecting")
-            );
+            this.updateStatusBar();
             if (state === "connected") {
               // 连上了：清零换端口自愈的全部状态（下次断线要能重新自愈）
               onConnected(this.refindState);
@@ -135,9 +120,9 @@ export default class DshPlugin extends Plugin {
         store,
         vaultPath: this.vaultPath(),
         settings: this.settings,
-        t: (key, params) => i18n.t(key, params),
+        t: (key, params) => runtime.i18n.t(key, params),
         // 服务端重启会丢掉进行中的回合（从未落库），重连对账时半截气泡被摘除——告知一次，避免文字静默消失
-        onInterruptedTurnDropped: () => new Notice(i18n.t("chat.interruptedTurnDropped")),
+        onInterruptedTurnDropped: () => new Notice(runtime.i18n.t("chat.interruptedTurnDropped")),
       });
       this.globalStreams = new GlobalStreams(client, store, approvals, {
         // 全局流消费循环里的**非预期**异常（帧契约变化/解析 bug）必须留下痕迹：
@@ -167,7 +152,7 @@ export default class DshPlugin extends Plugin {
         },
         retryConnection: () => this.retryConnection(),
       };
-      runtime.inlineEdit = new InlineEditService({ manager, store, settings: this.settings, t: (key, params) => i18n.t(key, params) });
+      runtime.inlineEdit = new InlineEditService({ manager, store, settings: this.settings, t: (key, params) => runtime.i18n.t(key, params) });
       this.runtime = runtime;
 
       this.syncProtectedSessions();
@@ -182,17 +167,17 @@ export default class DshPlugin extends Plugin {
             this.hasVisibleChatPanel()
           );
           for (const item of notices) {
-            new Notice(i18n.t(item.key, item.params));
+            new Notice(runtime.i18n.t(item.key, item.params));
           }
         })
       );
 
       this.registerView(VIEW_TYPE_DSH_CHAT, (leaf: WorkspaceLeaf) => new DshChatView(leaf, runtime));
-      this.addRibbonIcon("bot", i18n.t("main.openPanel"), () => void this.activateView());
-      this.addCommand({ id: "open-panel", name: i18n.t("main.openPanel"), callback: () => void this.activateView() });
+      this.ribbonEl = this.addRibbonIcon("bot", runtime.i18n.t("main.openPanel"), () => void this.activateView());
+      this.addCommand({ id: "open-panel", name: runtime.i18n.t("main.openPanel"), callback: () => void this.activateView() });
       this.addCommand({
         id: "new-session",
-        name: i18n.t("main.newSession"),
+        name: runtime.i18n.t("main.newSession"),
         callback: async () => {
           try {
             await manager.newSession();
@@ -200,13 +185,13 @@ export default class DshPlugin extends Plugin {
             const view = this.app.workspace.getLeavesOfType(VIEW_TYPE_DSH_CHAT)[0]?.view;
             if (view instanceof DshChatView) view.refreshHeader();
           } catch (err) {
-            new Notice(i18n.t("main.newSessionFailed", { message: err instanceof Error ? err.message : String(err) }));
+            new Notice(runtime.i18n.t("main.newSessionFailed", { message: err instanceof Error ? err.message : String(err) }));
           }
         },
       });
       this.addCommand({
         id: "inline-edit",
-        name: i18n.t("main.inlineEdit"),
+        name: runtime.i18n.t("main.inlineEdit"),
         editorCallback: (editor: Editor) => new InlineEditModal(this.app, this.runtime, editor).open(),
       });
       this.addSettingTab(new DshSettingTab(this.app, this));
@@ -220,11 +205,11 @@ export default class DshPlugin extends Plugin {
         const allowScan = now - this.lastFocusScanAt >= FOCUS_SCAN_THROTTLE_MS;
         if (allowScan) this.lastFocusScanAt = now;
         // 切窗只做一次独立探测，不重置后台退避档位（避免 onRefused 紧接着再扫一轮）
-        void this.tryFocusRefindDshUrl(i18n, allowScan);
+        void this.tryFocusRefindDshUrl(runtime.i18n, allowScan);
       });
 
       client.mux.start();
-      void this.bootstrapConnection(configuredUrl, i18n);
+      void this.bootstrapConnection(configuredUrl);
     } catch (err) {
       try {
         const dir = this.manifest.dir ?? `.obsidian/plugins/${this.manifest.id}`;
@@ -318,8 +303,67 @@ export default class DshPlugin extends Plugin {
     return firstReachableDshUrl(stage2Candidates, (url) => this.probeDshUrl(url));
   }
 
+  /**
+   * 读取 Obsidian 宿主语言：1.8.7+ 走官方 getLanguage()；
+   * 更老版本兜底读 localStorage.language——Obsidian 仅在用户主动切换过语言后才写入该键，
+   * 键缺失代表宿主流水线默认的英文界面；仅当拿不到 localStorage 或读抛错时回落 undefined（默认中文）。
+   */
+  private readHostLanguage(): string | undefined {
+    if (requireApiVersion("1.8.7")) return getLanguage();
+    try {
+      const storage = typeof window !== "undefined" ? window.localStorage : undefined;
+      if (!storage) return undefined;
+      return storage.getItem("language") || "en";
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async loadCurrentI18n(): Promise<I18n> {
+    const lang = resolveEffectiveLanguage(this.settings.values.language, () => this.readHostLanguage());
+    return loadI18n(
+      // 优先级：vault 根 dsh-bridge.i18n.json（用户可见可编辑，TASK-015）→ 插件目录 i18n.json（兼容旧路径）
+      ["dsh-bridge.i18n.json", `${this.manifest.dir ?? `.obsidian/plugins/${this.manifest.id}`}/i18n.json`],
+      (path) => this.app.vault.adapter.read(path),
+      lang
+    );
+  }
+
+  private updateStatusBar(): void {
+    if (!this.statusBarEl || !this.runtime) return;
+    const { muxState, mux, i18n } = this.runtime;
+    if (muxState === null) return;
+    // 断线原因要能落到状态栏：ECONNREFUSED = DSH 没在跑（最高频的「为什么连不上」），
+    // 此时直接说「未运行」，而不是让用户对着「重连中…」猜。
+    this.statusBarEl.setText(
+      muxState === "connected"
+        ? i18n.t("main.statusConnected")
+        : mux.serviceDown
+          ? i18n.t("main.statusNotRunning")
+          : i18n.t("main.statusReconnecting")
+    );
+  }
+
+  /** 设置页切换语言后原地重新加载 i18n 并刷新状态栏与所有已打开聊天面板（命令面板名需重载生效）。 */
+  async reloadLanguage(): Promise<void> {
+    if (this.disposed || !this.runtime) return;
+    const epoch = ++this.languageEpoch;
+    const nextI18n = await this.loadCurrentI18n();
+    if (this.disposed || !this.runtime || epoch !== this.languageEpoch) return;
+    this.runtime.i18n = nextI18n;
+    this.ribbonEl?.setAttribute?.("aria-label", nextI18n.t("main.openPanel"));
+    this.updateStatusBar();
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_DSH_CHAT)) {
+      const view = leaf.view as { refreshLanguage?: () => void };
+      if (typeof view.refreshLanguage === "function") view.refreshLanguage();
+    }
+    if (nextI18n.overrideSource !== null) {
+      new Notice(nextI18n.t("settings.languageOverrideNotice", { path: nextI18n.overrideSource }));
+    }
+  }
+
   /** 启动后后台连接引导：先探已保存地址，不通且为 loopback 时再发起快速发现并原地热切换。 */
-  private async bootstrapConnection(configuredUrl: string, i18n: I18n): Promise<void> {
+  private async bootstrapConnection(configuredUrl: string): Promise<void> {
     try {
       const ok = await this.probeDshUrl(configuredUrl);
       if (this.disposed || !sameUrl(this.runtime.client.baseUrlForTest, configuredUrl)) return;
@@ -336,7 +380,7 @@ export default class DshPlugin extends Plugin {
       if (this.disposed || !sameUrl(this.runtime.client.baseUrlForTest, configuredUrl)) return;
       if (this.runtime.muxState === "connected") return;
       if (found !== null) {
-        await this.applyBaseUrl(found, i18n, { notify: true, previous: configuredUrl });
+        await this.applyBaseUrl(found, this.runtime.i18n, { notify: true, previous: configuredUrl });
       }
     } catch (err) {
       console.error("[dsh-bridge] 启动后台探测失败:", err);
@@ -526,6 +570,7 @@ export default class DshPlugin extends Plugin {
 
   onunload(): void {
     this.disposed = true;
+    this.ribbonEl = null;
     for (const dispose of this.disposers) dispose();
     this.disposers = [];
     this.connectionListeners.clear();

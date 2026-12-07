@@ -48,6 +48,7 @@ export class DshChatView extends ItemView {
   private headerEl!: HTMLElement;
   /** 头部会话下拉：只建一次，之后由 syncSelectOptions 增量同步（见 headerSelect.ts）。 */
   private headerSelect: HTMLSelectElement | null = null;
+  private newBtn?: HTMLButtonElement;
   private connBannerEl!: HTMLElement;
   private connBannerTextEl!: HTMLElement;
   private connBannerRetryBtn!: HTMLButtonElement;
@@ -496,6 +497,7 @@ export class DshChatView extends ItemView {
     stopBtn.addEventListener("click", () => {
       void this.handleStop();
     });
+    this.newBtn = newBtn;
     this.stopBtn = stopBtn;
     this.headerSelect = select;
     return select;
@@ -543,6 +545,28 @@ export class DshChatView extends ItemView {
   /** 外部（如命令面板）触发会话列表变化后刷新头部下拉。 */
   refreshHeader(): void {
     this.renderHeader();
+  }
+
+  /** 设置页切换界面语言后原地刷新所有静态控件与已渲染节点文案。 */
+  refreshLanguage(): void {
+    if (this.closed) return;
+    const t = this.translate;
+    this.newBtn?.setText(t("chat.new"));
+    if (this.stopBtn) this.stopBtn.setText(t(this.stopPending ? "chat.stopping" : "chat.stop"));
+    if (this.olderBtn) this.olderBtn.setText(t(this.olderLoading ? "chat.loadingOlder" : "chat.older"));
+    if (this.runningEl) this.runningEl.setText(t("chat.running"));
+    this.syncRetryButtons();
+    this.input?.refreshLanguage();
+    // 只令节点签名失效而不提前摘 DOM：让 renderNow() 先量取真实滚动位置（避免塌缩成 atBottom 跳底），再逐个原位重建。
+    for (const cached of this.nodeCache.values()) cached.sig = "";
+    this.metricsText = null;
+    this.todosSig = null;
+    this.modelSig = null;
+    this.goalSig = null;
+    this.renderHeader();
+    this.renderConnectionBanner();
+    this.renderEmptyState(this.view);
+    this.renderNow();
   }
 
   /* ---- 模型选择区（TASK-030 项 1）---- */
@@ -882,6 +906,8 @@ export class DshChatView extends ItemView {
     if (spec.visible) {
       this.emptyTextEl.setText(spec.text);
       this.emptyRetryBtn.toggleClass("dsh-hidden", !spec.showRetry);
+    } else {
+      this.emptyTextEl.setText("");
     }
   }
 
@@ -1283,7 +1309,9 @@ export class QuestionModal extends Modal {
               answer.selected = cb.checked ? [opt.label] : [];
             }
           });
-          label.appendText(opt.label + (opt.description ? `（${opt.description}）` : ""));
+          label.appendText(
+            opt.description ? this.i18n.t("question.optionDesc", { label: opt.label, desc: opt.description }) : opt.label
+          );
           this.contentEl.createEl("br");
         }
       }

@@ -603,11 +603,10 @@ async function discoverDshPorts(opts: DiscoverDshUrlsOptions): Promise<number[]>
 
   // 总预算含前序读取与指纹过滤：若启用真实扫描，预留部分预算给最终指纹验证，避免扫满超时后零预算丢弃已命中端口。
   const limit = remainingBudget();
-  const scanBudget =
-    opts.scanPorts === undefined && limit > 1
-      ? Math.max(1, limit - Math.min(200, Math.floor(limit * 0.3)))
-      : limit;
-  const scanned = await scanWithBudget(opts, scanBudget, platform);
+  const fingerprintReserve =
+    opts.scanPorts === undefined && limit > 1 ? Math.min(200, Math.floor(limit * 0.3)) : 0;
+  const scanBudget = fingerprintReserve > 0 ? Math.max(1, limit - fingerprintReserve) : limit;
+  const scanned = await scanWithBudget(opts, scanBudget, platform, now);
   const validScanned = Array.from(new Set(scanned.filter(isValidPort))).sort((a, b) => b - a);
   if (validScanned.length === 0) return [];
 
@@ -615,19 +614,27 @@ async function discoverDshPorts(opts: DiscoverDshUrlsOptions): Promise<number[]>
   if (opts.scanPorts !== undefined && opts.fingerprintPort === undefined) {
     return validScanned;
   }
-  const remaining = remainingBudget();
-  const fingerprint = makeFingerprintFn(opts.fingerprintPort, remaining);
-  return filterPortsByFingerprint(validScanned, fingerprint, remaining);
+  // 真实扫描若因回环高并发 ECONNREFUSED 轻微超期导致 remainingBudget() 归零，仍保底兑现已预留的指纹预算。
+  const fingerprintBudget = Math.max(remainingBudget(), fingerprintReserve);
+  const fingerprint = makeFingerprintFn(opts.fingerprintPort, fingerprintBudget);
+  return filterPortsByFingerprint(validScanned, fingerprint, fingerprintBudget);
 }
 
 /** 在 `limit` 毫秒预算内跑扫描；超时返回截止前已发现的监听端口并停止继续探测，抛错降级为空。 */
-async function scanWithBudget(opts: DiscoverDshUrlsOptions, limit: number, platform: string): Promise<number[]> {
+async function scanWithBudget(
+  opts: DiscoverDshUrlsOptions,
+  limit: number,
+  platform: string,
+  now: () => number
+): Promise<number[]> {
   if (limit <= 0) return [];
   let stopped = false;
+  const scanDeadline = now() + limit;
   const range = opts.scanRange ?? defaultEphemeralRange(platform);
   const partialListening: number[] = [];
   const runner =
-    opts.scanPorts ?? (() => defaultScanPorts(range.first, range.last, () => stopped, partialListening));
+    opts.scanPorts ??
+    (() => defaultScanPorts(range.first, range.last, () => stopped || now() >= scanDeadline, partialListening));
   let timer: ReturnType<typeof setTimeout> | null = null;
   const timeout = new Promise<number[]>((resolve) => {
     timer = setTimer(() => {

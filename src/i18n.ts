@@ -15,6 +15,9 @@ export type I18nParams = Record<string, string | number>;
 /** 内置语言：中文（zh，历史默认）与英文（en，跟随 Obsidian 语言设置）。 */
 export type Language = "zh" | "en";
 
+/** 用户在设置页可选的语言模式：跟随 Obsidian 或手动锁定中/英文。 */
+export type LanguageSetting = "auto" | Language;
+
 /** 默认 UI 文案（中文基准）。用户可通过插件目录下的 i18n.json 覆盖，交给本地 DSH 翻译。 */
 export const DEFAULT_STRINGS: Record<string, string> = {
   // 通用
@@ -125,6 +128,7 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "question.notAccepted": "应答未被接受，请重试",
   "question.failed": "提问应答失败，请重试：{message}",
   "question.bgNotice": "DSH 有问题等你回答，请打开 DSH 面板处理",
+  "question.optionDesc": "{label}（{desc}）",
 
   // 输入框
   "input.placeholder": "给 DSH 发任务…（/ 命令，@ 提及文件，Shift+Tab 计划模式）",
@@ -174,11 +178,21 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "settings.resetButton": "重置",
   "settings.resetDone": "已重置：下次内联编辑将创建全新会话",
   "settings.resetFailed": "重置失败：{message}",
+  "settings.languageName": "界面语言",
+  "settings.languageDesc": "默认跟随 Obsidian 语言设置（中文显示中文，其它语言显示英文）。切换后界面立即生效，命令面板中的命令名称在重载插件后更新",
+  "settings.languageDescWithOverride": "默认跟随 Obsidian 语言设置。注意：当前正在使用外部覆盖文件 {path}，删除该文件可恢复内置中/英文切换",
+  "settings.languageAuto": "跟随 Obsidian",
+  "settings.languageOverrideNotice": "已保存语言设置，但外部覆盖文件 {path} 正在生效；如需使用内置语言请删除该文件后重载插件",
   "settings.exportI18nName": "导出 i18n 翻译模板",
-  "settings.exportI18nDesc": "在 vault 根目录生成 dsh-bridge.i18n.json（Obsidian 可见可编辑），翻译后重载插件生效；优先于插件目录 i18n.json",
+  "settings.exportI18nDesc": "在 vault 根目录生成 dsh-bridge.i18n.json（按当前语言导出，Obsidian 可见可编辑），翻译后重载插件生效；优先于插件目录 i18n.json",
+  "settings.exportI18nDescWithOverride": "在 vault 根目录生成 dsh-bridge.i18n.json（按当前语言导出，翻译后重载插件生效）。当前已生效：{path}",
   "settings.exportI18nButton": "导出",
   "settings.exportI18nDone": "已导出 dsh-bridge.i18n.json 到 vault 根目录，翻译后重载插件生效",
   "settings.exportI18nFailed": "导出失败：{message}",
+  "settings.exportOverwriteTitle": "覆盖已有翻译文件？",
+  "settings.exportOverwriteDesc": "vault 根目录已存在 {path}，继续导出将覆盖你当前的自定义翻译。",
+  "settings.exportOverwriteCancel": "取消",
+  "settings.exportOverwriteConfirm": "覆盖导出",
 
   // 连接诊断（把 401/404/ECONNREFUSED 这类原始错误码翻译成可执行结论；见 src/core/diagnose.ts）
   "settings.diagnoseName": "诊断连接",
@@ -227,10 +241,10 @@ export const EN_STRINGS: Record<string, string> = {
   "chat.noSessionOption": "(no session)",
   "chat.new": "New",
   "chat.stop": "Stop",
-  "chat.stopping": "Stopping...",
+  "chat.stopping": "Stopping…",
   "chat.older": "Load earlier",
   "chat.loadingOlder": "Loading…",
-  "chat.loadingSession": "Loading session...",
+  "chat.loadingSession": "Loading session…",
   "chat.listLoadFailed": "Failed to fetch the session list: {message}",
   "chat.openFailed": "Failed to open session: {message}",
   "chat.pleaseCreateSession": "Create a session first",
@@ -242,11 +256,11 @@ export const EN_STRINGS: Record<string, string> = {
   "chat.planActive": "Plan mode is on",
   "chat.noSession": "No sessions yet. Click \"New\" to start.",
   "chat.disconnectedHint": "Not connected to DSH. Make sure DSH is running.",
-  "chat.connectingHint": "Connecting to DSH ({url})...",
+  "chat.connectingHint": "Connecting to DSH ({url})…",
   "chat.retryConnect": "Reconnect",
-  "chat.retryingConnect": "Connecting...",
-  "chat.connBannerNotRunning": "DSH not running · reconnecting...",
-  "chat.connBannerReconnecting": "Reconnecting to DSH...",
+  "chat.retryingConnect": "Connecting…",
+  "chat.connBannerNotRunning": "DSH not running · reconnecting…",
+  "chat.connBannerReconnecting": "Reconnecting to DSH…",
   "chat.corruptRecord": "(This history record could not be parsed and was skipped)",
   "chat.sessionFallback": "Session {id}",
   "chat.running": "⏳ DSH is working…",
@@ -261,10 +275,10 @@ export const EN_STRINGS: Record<string, string> = {
   "chat.turnEndedUnexpectedly": "This turn ended unexpectedly ({reason}), so the message above may not have been fully executed.",
   "chat.commandLine": "{status} Command {name}",
   "chat.commandLineWithText": "{status} Command {name}: {text}",
-  "chat.toolRunning": "(running)",
-  "chat.toolError": "(failed)",
+  "chat.toolRunning": " (running)",
+  "chat.toolError": " (failed)",
   "chat.reasoning": "Reasoning",
-  "chat.reasoningRunning": "(generating)",
+  "chat.reasoningRunning": " (generating)",
   "chat.contextUsage": "Context {used} / {window}",
   "chat.contextUsageNoWindow": "Context {used}",
   "chat.usageOutput": "Output {tokens}",
@@ -315,6 +329,7 @@ export const EN_STRINGS: Record<string, string> = {
   "question.notAccepted": "Response wasn't accepted, please try again",
   "question.failed": "Question response failed, please try again: {message}",
   "question.bgNotice": "DSH has a question for you. Open the DSH panel to respond.",
+  "question.optionDesc": "{label} ({desc})",
 
   // Input box
   "input.placeholder": "Give DSH a task… (/ for commands, @ to mention files, Shift+Tab for plan mode)",
@@ -364,11 +379,21 @@ export const EN_STRINGS: Record<string, string> = {
   "settings.resetButton": "Reset",
   "settings.resetDone": "Reset: the next inline edit will create a brand-new session",
   "settings.resetFailed": "Reset failed: {message}",
+  "settings.languageName": "Interface language",
+  "settings.languageDesc": "Follows Obsidian's language setting by default (Chinese for Chinese locales, English otherwise). UI updates immediately; command palette names update after reloading the plugin",
+  "settings.languageDescWithOverride": "Follows Obsidian's language setting by default. Note: external override file {path} is currently active — delete it to use built-in languages",
+  "settings.languageAuto": "Follow Obsidian",
+  "settings.languageOverrideNotice": "Language setting saved, but external override file {path} is currently active; delete it and reload the plugin to use built-in languages",
   "settings.exportI18nName": "Export i18n translation template",
-  "settings.exportI18nDesc": "Writes dsh-bridge.i18n.json to the vault root (visible and editable in Obsidian). Changes take effect after reloading the plugin; it takes precedence over i18n.json in the plugin folder",
+  "settings.exportI18nDesc": "Writes dsh-bridge.i18n.json to the vault root (exported in the current language; visible and editable in Obsidian). Changes take effect after reloading the plugin; it takes precedence over i18n.json in the plugin folder",
+  "settings.exportI18nDescWithOverride": "Writes dsh-bridge.i18n.json to the vault root (exported in the current language; reload the plugin to apply). Currently active: {path}",
   "settings.exportI18nButton": "Export",
   "settings.exportI18nDone": "Exported dsh-bridge.i18n.json to the vault root. Changes take effect after reloading the plugin",
   "settings.exportI18nFailed": "Export failed: {message}",
+  "settings.exportOverwriteTitle": "Overwrite existing translation file?",
+  "settings.exportOverwriteDesc": "{path} already exists in your vault root. Continuing will overwrite your current custom translations.",
+  "settings.exportOverwriteCancel": "Cancel",
+  "settings.exportOverwriteConfirm": "Overwrite",
 
   // Connection diagnostics (translates raw errors like 401/404/ECONNREFUSED into actionable conclusions; see src/core/diagnose.ts)
   "settings.diagnoseName": "Diagnose connection",
@@ -393,8 +418,14 @@ export const EN_STRINGS: Record<string, string> = {
   "command.permission.desc": "Switch permission preset (sandbox mode + approval policy)",
 };
 
-function builtinTable(lang: Language): Record<string, string> {
+export function builtinStrings(lang: Language): Record<string, string> {
   return lang === "en" ? EN_STRINGS : DEFAULT_STRINGS;
+}
+
+/** 归一化插件设置里的语言偏好：非 zh/en 一律归为 auto（跟随 Obsidian）。 */
+export function resolveLanguageSetting(raw: unknown): LanguageSetting {
+  if (raw === "zh" || raw === "en") return raw;
+  return "auto";
 }
 
 /**
@@ -422,15 +453,40 @@ export function resolveObsidianLanguage(read?: (() => string | undefined) | null
   }
 }
 
+/** 结合用户偏好设置与宿主语言，得到生效内置语言：手动指定 zh/en 优先，auto 跟随宿主。 */
+export function resolveEffectiveLanguage(
+  setting: LanguageSetting,
+  readHost?: (() => string | undefined) | null
+): Language {
+  const normalized = resolveLanguageSetting(setting);
+  if (normalized === "zh" || normalized === "en") return normalized;
+  return resolveObsidianLanguage(readHost);
+}
+
+function ownString(table: Record<string, string>, key: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : undefined;
+}
+
 export class I18n {
   /** 归一化后的当前语言；main.ts 可据此把设置界面也切到同一语言。 */
   readonly lang: Language;
+  /** 若加载了外部覆盖文件，记录其路径（null 表示纯内置表）。 */
+  readonly overrideSource: string | null;
+  private readonly overrides: Record<string, string>;
 
   constructor(
-    private overrides: Record<string, string> = {},
-    lang: string = "zh"
+    overrides: Record<string, string> = {},
+    lang: string = "zh",
+    overrideSource: string | null = null
   ) {
     this.lang = resolveLanguage(lang);
+    this.overrideSource = overrideSource;
+    const clean = Object.create(null) as Record<string, string>;
+    for (const [key, value] of Object.entries(overrides)) {
+      // 忽略空字符串覆盖，防止用户误留空字段把按钮/标题变成空白
+      if (typeof value === "string" && value.length > 0) clean[key] = value;
+    }
+    this.overrides = clean;
   }
 
   /**
@@ -438,9 +494,9 @@ export class I18n {
    * 最后返回 key 本身。支持 {param} 占位符。
    */
   t(key: string, params?: I18nParams): string {
-    const primary = builtinTable(this.lang);
-    const secondary = builtinTable(this.lang === "en" ? "zh" : "en");
-    let text = this.overrides[key] ?? primary[key] ?? secondary[key] ?? key;
+    const primary = builtinStrings(this.lang);
+    const secondary = builtinStrings(this.lang === "en" ? "zh" : "en");
+    let text = this.overrides[key] ?? ownString(primary, key) ?? ownString(secondary, key) ?? key;
     if (params) {
       text = text.replace(/\{(\w+)\}/g, (m, name: string) =>
         params[name] !== undefined ? String(params[name]) : m
@@ -467,12 +523,12 @@ export async function loadI18n(
       if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
       const overrides: Record<string, string> = {};
       for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-        if (typeof value === "string") overrides[key] = value;
+        if (typeof value === "string" && value.length > 0) overrides[key] = value;
       }
-      return new I18n(overrides, lang);
+      return new I18n(overrides, lang, path);
     } catch {
       continue; // 文件缺失/读取失败/解析失败：尝试下一个候选
     }
   }
-  return new I18n({}, lang);
+  return new I18n({}, lang, null);
 }

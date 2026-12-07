@@ -102,6 +102,29 @@ describe("QuestionModal 与 ApprovalModal", () => {
     ]);
   });
 
+  it("QuestionModal 选项描述随语言使用对应括号（中文全角 / 英文半角）", () => {
+    resetMockSettingHandlers();
+    const make = (lang: "zh" | "en") => {
+      const modal = new QuestionModal(
+        {} as never,
+        {
+          eventId: `e-desc-${lang}`,
+          sessionId: "s1",
+          questions: [
+            { id: "q1", question: "Pick one", options: [{ label: "Alpha", description: "fast" }] },
+          ],
+        },
+        { answerQuestion: vi.fn(async () => true) },
+        () => {},
+        new I18n({}, lang)
+      );
+      modal.onOpen();
+      return (modal.contentEl as unknown as { allText(): string }).allText();
+    };
+    expect(make("zh")).toContain("Alpha（fast）");
+    expect(make("en")).toContain("Alpha (fast)");
+  });
+
   it("ApprovalModal 带跨会话标签时展示来源会话提示并能正常批准", async () => {
     resetMockSettingHandlers();
     const decideApproval = vi.fn(async () => true);
@@ -891,6 +914,67 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
     emitConnectionChange();
     await vi.advanceTimersByTimeAsync(200);
     expect(emptyWrap.allText()).toContain("当前未连接到 DSH");
+
+    await view.onClose();
+  });
+
+  it("refreshLanguage 切换为英文后原地刷新头部按钮、输入提示、附件按钮、运行状态与节点文案", async () => {
+    const { view, runtime, store } = createChatViewHarness({
+      sessions: [{ sessionId: "s1", updatedAt: 1 }],
+    });
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    store.applyFollowEvent("s1", {
+      type: "event",
+      event: {
+        seq: 2,
+        time: 2,
+        type: "assistant/message",
+        data: {
+          message: {
+            id: "a2",
+            content: [{ type: "tool-call", id: "t1", name: "read_file", arguments: "{}" }],
+          },
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(200);
+
+    const content = view.contentEl as unknown as MockElement;
+    expect(content.allText()).toContain("新建");
+    expect(content.allText()).toContain("停止");
+    expect(content.allText()).toContain("read_file（执行中）");
+    expect(content.allText()).toContain("📎 添加图片");
+
+    // 模拟用户向上翻看历史（未在底部）：切语言不应提前摘空 DOM 导致跳回底部
+    const msgEl = content.findByClass("dsh-chat-messages")[0];
+    const nodesEl = content.findByClass("dsh-chat-nodes")[0];
+    msgEl.clientHeight = 200;
+    msgEl.scrollTop = 40;
+    Object.defineProperty(msgEl, "scrollHeight", {
+      configurable: true,
+      get() {
+        // 如果 DOM 在量取前被提前掏空，高度会塌缩回 0（模拟真实浏览器塌缩成 atBottom=true）
+        return nodesEl.children.length > 0 ? 800 : 0;
+      },
+    });
+
+    // 切换为英文并原地刷新
+    runtime.i18n = new I18n({}, "en");
+    view.refreshLanguage();
+
+    expect(msgEl.scrollTop).toBe(40);
+    const textAfter = content.allText();
+    expect(textAfter).toContain("New");
+    expect(textAfter).toContain("Stop");
+    expect(textAfter).toContain("read_file (running)");
+    expect(textAfter).toContain("DSH is working…");
+    expect(textAfter).toContain("📎 Add image");
+    expect(textAfter).not.toContain("新建");
+    expect(textAfter).not.toContain("执行中");
+    const textarea = content.findAll("textarea")[0] as unknown as { placeholder?: string };
+    expect(textarea.placeholder).toContain("Give DSH a task");
 
     await view.onClose();
   });

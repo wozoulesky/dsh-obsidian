@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { I18n } from "../../src/i18n";
-import { mockButtonOnClick, mockNotices, mockTextOnChange, resetMockSettingHandlers } from "../mocks/obsidian";
+import { DEFAULT_STRINGS, EN_STRINGS, I18n, type LanguageSetting } from "../../src/i18n";
+import { mockButtonOnClick, mockDropdownOnChange, mockModals, mockNotices, mockTextOnChange, resetMockSettingHandlers } from "../mocks/obsidian";
 import { DshSettingTab } from "../../src/ui/settingsTab";
 import type { DshPluginSettings } from "../../src/settings";
 
@@ -14,6 +14,7 @@ function fakePlugin() {
         historyPageSize: 50,
         inlineEditSessionId: "",
         dshCredentialsPath: "",
+        language: "auto" as LanguageSetting,
       } satisfies DshPluginSettings,
       save: async () => {},
     },
@@ -261,5 +262,132 @@ describe("设置写入路径（TASK-028 项 1）", () => {
     tab.hide();
     expect(calls.flush).toBe(1);
     expect((tab as unknown as { hidden: number }).hidden).toBe(1); // super.hide() 仍被执行
+  });
+});
+
+describe("语言切换下拉与按当前语言导出 i18n 模板", () => {
+  beforeEach(() => {
+    resetMockSettingHandlers();
+    mockModals.length = 0;
+    mockNotices.length = 0;
+  });
+
+  it("声明式与回退式设置页切换语言时立即落盘并触发 reloadLanguage", async () => {
+    const { plugin, calls } = countingPlugin();
+    const reloadSpy = vi.fn(async () => {
+      plugin.runtime.i18n = new I18n({}, plugin.settings.values.language === "en" ? "en" : "zh");
+    });
+    const extended = Object.assign(plugin, { reloadLanguage: reloadSpy });
+    const tab = new DshSettingTab(null as never, extended as never);
+    const callOrder: string[] = [];
+    const activeEl = { blur: vi.fn(() => callOrder.push("blur")) };
+    tab.containerEl = {
+      ownerDocument: { activeElement: activeEl },
+      contains: (node: unknown) => node === activeEl,
+      empty: () => {},
+    } as never;
+    const updateSpy = vi.fn(() => callOrder.push("update"));
+    (tab as unknown as { update: () => void }).update = updateSpy;
+
+    // 声明式 setControlValue("language", "en")：update 前先 blur 持焦点控件，避免 Obsidian 跳过当前行重绘
+    await tab.setControlValue("language", "en");
+    expect(plugin.settings.values.language).toBe("en");
+    expect(calls.save).toBe(1);
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(callOrder).toEqual(["blur", "update"]);
+
+    // 回退式 display() 下拉回调切回中文
+    delete (tab as unknown as { update?: () => void }).update;
+    tab.display();
+    expect(mockDropdownOnChange).toHaveLength(1);
+    await mockDropdownOnChange[0]("zh");
+    expect(plugin.settings.values.language).toBe("zh");
+    expect(calls.save).toBe(2);
+    expect(reloadSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("导出 i18n 模板按当前生效语言导出（英文模式导出 EN_STRINGS，中文模式导出 DEFAULT_STRINGS）", async () => {
+    const written: Array<{ path: string; content: string }> = [];
+    const plugin = {
+      ...fakePlugin(),
+      app: {
+        vault: {
+          adapter: {
+            write: vi.fn(async (path: string, content: string) => {
+              written.push({ path, content });
+            }),
+          },
+        },
+      },
+    };
+    const tab = new DshSettingTab(null as never, plugin as never);
+
+    // 英文模式导出
+    plugin.runtime.i18n = new I18n({}, "en");
+    tab.display();
+    await mockButtonOnClick[1](); // [0]=重置, [1]=导出, [2]=诊断
+    expect(written[0]?.path).toBe("dsh-bridge.i18n.json");
+    expect(JSON.parse(written[0]?.content ?? "{}")).toEqual(EN_STRINGS);
+
+    // 中文模式导出
+    resetMockSettingHandlers();
+    plugin.runtime.i18n = new I18n({}, "zh");
+    tab.display();
+    await mockButtonOnClick[1]();
+    expect(JSON.parse(written[1]?.content ?? "{}")).toEqual(DEFAULT_STRINGS);
+  });
+
+  it("vault 根目录已存在 dsh-bridge.i18n.json 时先弹确认弹窗：取消不覆写，确认后按当前语言覆盖", async () => {
+    const written: Array<{ path: string; content: string }> = [];
+    const plugin = {
+      ...fakePlugin(),
+      app: {
+        vault: {
+          adapter: {
+            exists: vi.fn(async (path: string) => path === "dsh-bridge.i18n.json"),
+            write: vi.fn(async (path: string, content: string) => {
+              written.push({ path, content });
+            }),
+          },
+        },
+      },
+    };
+    plugin.runtime.i18n = new I18n({}, "en");
+    const tab = new DshSettingTab(null as never, plugin as never);
+    tab.display();
+
+    // 点击「导出」：文件已存在 → 不直接写盘，而是弹出确认弹窗
+    await mockButtonOnClick[1]();
+    expect(written).toHaveLength(0);
+    expect(mockModals).toHaveLength(1);
+    const modal1 = mockModals[0];
+    expect((modal1.contentEl as unknown as { allText(): string }).allText()).toContain("dsh-bridge.i18n.json");
+
+    // 点击弹窗里的「取消」（倒数第 2 个按钮）→ 关闭且不写盘
+    await mockButtonOnClick.at(-2)?.();
+    expect(modal1.closed).toBe(1);
+    expect(written).toHaveLength(0);
+
+    // 再次点击「导出」并点击「覆盖」（最后一个按钮）→ 写入英文模板并弹完成提示
+    await mockButtonOnClick[1]();
+    expect(mockModals).toHaveLength(2);
+    await mockButtonOnClick.at(-1)?.();
+    expect(mockModals[1].closed).toBe(1);
+    expect(written).toHaveLength(1);
+    expect(written[0]?.path).toBe("dsh-bridge.i18n.json");
+    expect(JSON.parse(written[0]?.content ?? "{}")).toEqual(EN_STRINGS);
+    expect(mockNotices.at(-1)).toBe(EN_STRINGS["settings.exportI18nDone"]);
+  });
+
+  it("存在外部覆盖文件时，设置页语言与导出描述明确提示覆盖文件路径", () => {
+    const plugin = fakePlugin();
+    plugin.runtime.i18n = new I18n({ "chat.new": "Custom" }, "en", "dsh-bridge.i18n.json");
+    const tab = new DshSettingTab(null as never, plugin as never);
+    const defs = tab.getSettingDefinitions() as Array<{ name?: string; desc?: string }>;
+    const langDef = defs.find((d) => d.name === "Interface language");
+    const exportDef = defs.find((d) => d.name === "Export i18n translation template");
+    expect(langDef?.desc).toContain("dsh-bridge.i18n.json");
+    expect(exportDef?.desc).toContain("dsh-bridge.i18n.json");
   });
 });
