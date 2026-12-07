@@ -768,6 +768,36 @@ describe("0.2.2 零外部命令多级端口发现与人话错误格式化", () =
     }
   });
 
+  it("discoverDshUrls：真实扫描若因事件循环抖动超期耗尽 remainingBudget，仍兑现预留指纹预算不丢已命中端口", async () => {
+    const dshServer = http.createServer((_req, res) => {
+      res.writeHead(401, { "cache-control": "no-store" });
+      res.end();
+    });
+    await new Promise<void>((resolve) => dshServer.listen(0, "127.0.0.1", resolve));
+    const addr = dshServer.address();
+    const dshPort = typeof addr === "object" && addr ? addr.port : 0;
+    try {
+      // 模拟：启动时 clock=0，扫描阶段结束进入指纹阶段前 clock 已跃过 maxScanMs（剩余预算归零）
+      let calls = 0;
+      const now = () => {
+        calls += 1;
+        // 1=startedAt, 2=limit, 3=scanDeadline, 4=第一次 worker 检查（允许扫 dshPort），之后跃过 120ms
+        return calls <= 4 ? 0 : 200;
+      };
+      const urls = await discoverDshUrls({
+        platform: "darwin",
+        cookieFilePaths: [],
+        scan: true,
+        scanRange: { first: dshPort, last: dshPort },
+        maxScanMs: 120,
+        now,
+      });
+      expect(urls).toEqual([`http://127.0.0.1:${dshPort}`]);
+    } finally {
+      dshServer.close();
+    }
+  });
+
   it("formatDshActionError：传输/鉴权错误拼接诊断建议，服务端业务自由文本与未知错误不误套诊断提示", () => {
     const dict: Record<string, string> = {
       "chat.sendFailed": "发送失败：{message}",
