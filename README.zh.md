@@ -126,7 +126,3 @@ npm test       # 单元测试
 | 比 0.2.3 更新的 DSH（0.3+） | 最新插件 | ⚠️ **未验证**——DSH 迭代频繁，升级 DSH 后面板异常时请先检查插件是否有新版本 |
 
 **直接文件系统访问（依社区审核要求披露）：** DSH 的 browser-session 认证需要读取签名密钥 `~/.dsh/.credentials.yaml`（DSH 进程的凭据库，位于 vault 之外）。本插件对该文件**只读**——绝不写入、绝不记录其内容，仅用该密钥签发 DSH 的 browser-session API（0.1.2-rc.1 起）所需的每请求 cookie。vault API 无法访问该路径（在 vault 根目录之外），因此这一处必须使用 Node `fs`。
-
-## 关联项目
-
-- [obsidian-project-management](https://github.com/wozoulesky/obsidian-project-management)：本插件开发协作所遵循的 Obsidian 项目协作 Skill（项目记录以本机 Obsidian Vault 为唯一事实来源）

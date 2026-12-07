@@ -126,7 +126,3 @@ npm test       # unit tests
 | Newer than 0.2.3 (0.3+) | latest plugin | ⚠️ **Unverified** — DSH evolves endpoints across releases; if the panel breaks after a DSH upgrade, check for a plugin update first |
 
 **Direct filesystem access (disclosed for community review):** DSH's browser-session authentication requires reading the signing secret from `~/.dsh/.credentials.yaml` (the DSH process's credentials store, outside the vault). The plugin reads this file **read-only** — it never writes, never logs its contents, and only uses the secret to sign the per-request cookie required by DSH's browser-session API (0.1.2-rc.1 onwards). The vault API cannot reach this path (it is outside the vault root), so Node `fs` is required for this one purpose.
-
-## Related
-
-- [obsidian-project-management](https://github.com/wozoulesky/obsidian-project-management) — the Obsidian-based project management skill that governs this plugin's development workflow (project records are tracked in a local Obsidian vault).
