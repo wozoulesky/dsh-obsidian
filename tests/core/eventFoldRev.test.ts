@@ -270,6 +270,21 @@ describe("tool/result", () => {
     }));
     expect(node.rev).toBe(base);
   });
+
+  it("V4 tool/result 结算时 bump，重复同一结果不 bump", () => {
+    const view = createSessionView("s1");
+    const node = seedCard(view);
+    const base = node.rev;
+    const v4 = ev("tool/result", 2, {
+      turn: 1, step: 1,
+      message: { id: "tr1", role: "tool", toolCallId: "c1", isError: false, content: [{ type: "text", text: "V4 正文" }], source: { kind: "tool", callId: "c1" } },
+    });
+    foldEvent(view, v4);
+    expect(node.toolCards[0]).toMatchObject({ status: "done", resultText: "V4 正文" });
+    expect(node.rev).toBe(base + 1);
+    foldEvent(view, { ...v4, seq: 3 });
+    expect(node.rev).toBe(base + 1);
+  });
 });
 
 describe("turn/end", () => {

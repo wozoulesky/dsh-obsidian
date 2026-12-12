@@ -240,19 +240,69 @@ describe("DshCookieAuth（注入读取函数）", () => {
     expectSignedWith(header, SECRET_A);
   });
 
-  it("每次 cookieHeader 都重新签发（issuedAt 随当前时间变化）", async () => {
-    let now = 1000;
+  it("6h 复用窗内复用同一份 Cookie（防 DSH 0.3.0 设备账本刷盘），超窗或时钟回拨后重签", async () => {
+    const reuseWindow = COOKIE_LIFETIME_MS / 2;
+    let now = 100_000;
     const auth = new DshCookieAuth({
       baseUrl: "http://127.0.0.1:3080",
       readCredentialsFile: async () => credsYaml(encodeBase64Url(SECRET_A)),
       nowMs: () => now,
     });
     const h1 = await auth.cookieHeader();
-    now = 2000;
+    expect(parseCookie(h1).payload.issuedAt).toBe(100_000);
+
+    // 窗口内：时间推进但不超过 6h，返回完全相同的 Cookie 头
+    now = 100_000 + reuseWindow - 1;
     const h2 = await auth.cookieHeader();
-    expect(parseCookie(h1).payload.issuedAt).toBe(1000);
-    expect(parseCookie(h2).payload.issuedAt).toBe(2000);
-    expect(h1).not.toBe(h2);
+    expect(h2).toBe(h1);
+
+    // 到达/超过 6h 窗口：重签
+    now = 100_000 + reuseWindow;
+    const h3 = await auth.cookieHeader();
+    expect(parseCookie(h3).payload.issuedAt).toBe(now);
+    expect(h3).not.toBe(h1);
+
+    // 时钟回拨（now < cachedIssuedAt）：立即重签，避免服务端 issuedAt > now 拒收
+    now -= 5_000;
+    const h4 = await auth.cookieHeader();
+    expect(parseCookie(h4).payload.issuedAt).toBe(now);
+    expect(h4).not.toBe(h3);
+  });
+
+  it("https:// 同时附带 origin 与 host 两枚 Cookie（兼容 0.3.0 原生 TLS 与反代），http:// 仍发单枚", async () => {
+    const now = 1700000000000;
+    const httpsAuth = new DshCookieAuth({
+      baseUrl: "https://127.0.0.1:8443",
+      readCredentialsFile: async () => credsYaml(encodeBase64Url(SECRET_A)),
+      nowMs: () => now,
+    });
+    const parts = (await httpsAuth.cookieHeader()).split("; ");
+    expect(parts).toHaveLength(2);
+    const originCookie = parseCookie(parts[0]);
+    const hostCookie = parseCookie(parts[1]);
+    expect(originCookie.name).toBe(refCookieName("https://127.0.0.1:8443"));
+    expect(originCookie.payload.authority).toBe("https://127.0.0.1:8443");
+    expect(hostCookie.name).toBe(refCookieName("127.0.0.1:8443"));
+    expect(hostCookie.payload.authority).toBe("127.0.0.1:8443");
+    expectSignedWith(parts[0], SECRET_A);
+    expectSignedWith(parts[1], SECRET_A);
+
+    const defaultPortHttps = new DshCookieAuth({
+      baseUrl: "https://DSH.EXAMPLE.COM:443/sub",
+      readCredentialsFile: async () => credsYaml(encodeBase64Url(SECRET_A)),
+      nowMs: () => now,
+    });
+    const defaultParts = (await defaultPortHttps.cookieHeader()).split("; ");
+    expect(defaultParts).toHaveLength(2);
+    expect(parseCookie(defaultParts[0]).payload.authority).toBe("https://dsh.example.com");
+    expect(parseCookie(defaultParts[1]).payload.authority).toBe("dsh.example.com");
+
+    const httpAuth = new DshCookieAuth({
+      baseUrl: "http://127.0.0.1:3080",
+      readCredentialsFile: async () => credsYaml(encodeBase64Url(SECRET_A)),
+      nowMs: () => now,
+    });
+    expect((await httpAuth.cookieHeader()).split("; ")).toHaveLength(1);
   });
 
   it("读取失败 → 抛 DshAuthError（上层可提示「DSH 凭据不可读」）", async () => {
@@ -281,15 +331,20 @@ describe("DshCookieAuth（注入读取函数）", () => {
     expectSignedWith(header, SECRET_A);
   });
 
-  it("refresh() 强制重读：secret 内容变化后立即用新 secret 签名", async () => {
+  it("refresh() 强制重读：secret 未变保留缓存；secret 字节变化后立即用新 secret 签名", async () => {
     const secretB = randomBytes(32);
     let current = encodeBase64Url(SECRET_A);
+    let now = 1000;
     const auth = new DshCookieAuth({
       baseUrl: "http://127.0.0.1:3080",
       readCredentialsFile: async () => credsYaml(current),
+      nowMs: () => now,
     });
     const h1 = await auth.cookieHeader();
     expectSignedWith(h1, SECRET_A);
+    now = 2000;
+    await auth.refresh();
+    expect(await auth.cookieHeader()).toBe(h1);
     current = encodeBase64Url(secretB);
     await auth.refresh();
     const h2 = await auth.cookieHeader();
@@ -327,6 +382,30 @@ describe("DshCookieAuth（真实文件路径：<homedir>/.dsh/.credentials.yaml�
     const h2 = await auth.cookieHeader();
     expectSignedWith(h2, secretB);
     expect(h2).not.toBe(h1);
+  });
+
+  it("文件 mtime 变化但 secret 字节未变（如 DSH 0.3.0 写设备账本）时保留缓存 Cookie 不重签", async () => {
+    let now = 10_000;
+    writeFileSync(credsPath, credsYaml(encodeBase64Url(SECRET_A)));
+    const auth = new DshCookieAuth({ baseUrl: "http://127.0.0.1:3080", homedir: () => dir, nowMs: () => now });
+    const h1 = await auth.cookieHeader();
+
+    // 模拟 DSH 0.3.0 向同一文件追加 device-credentials 记录并改写 mtime，但 secret 字节不变
+    const withDeviceLedger = [
+      credsYaml(encodeBase64Url(SECRET_A)).trimEnd(),
+      "  host-authentication-token/device-credentials-abc:",
+      "    kind: grant",
+      "    payload:",
+      "      version: 1",
+      "",
+    ].join("\n");
+    writeFileSync(credsPath, withDeviceLedger);
+    const later = new Date(Date.now() + 5000);
+    utimesSync(credsPath, later, later);
+
+    now = 20_000;
+    const h2 = await auth.cookieHeader();
+    expect(h2).toBe(h1);
   });
 
   it("凭据文件缺失 → 抛含路径的明确错误；文件重建后自动恢复", async () => {

@@ -8,7 +8,7 @@ import {
   type SessionEvent,
   type StreamChunk,
 } from "../transport/types";
-import { isObject, numberField, readField, stringField } from "./narrow";
+import { isObject, nonEmptyStringField, numberField, readField, stringField } from "./narrow";
 
 /**
  * tokenUsage 投影（0.1.5 真机实测逐字样本）：
@@ -401,6 +401,52 @@ function dropReplacedNodes(view: SessionView, startSeq: number, endSeq: number):
   }
 }
 
+function formatQuestionReplyText(rawText: string): string {
+  if (rawText.trim().length === 0) return rawText;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return rawText;
+  }
+  if (!isObject(parsed) || readField(parsed, "kind") !== "answer_to_pending_question") return rawText;
+  const rawAnswers = readField(parsed, "answers");
+  if (!Array.isArray(rawAnswers)) return rawText;
+
+  const questionLabels = new Map<string, string>();
+  const rawQuestions = readField(parsed, "questions");
+  if (Array.isArray(rawQuestions)) {
+    for (const q of rawQuestions) {
+      if (!isObject(q)) continue;
+      const id = nonEmptyStringField(q, "id");
+      const question = nonEmptyStringField(q, "question");
+      if (!id || !question) continue;
+      const header = nonEmptyStringField(q, "header");
+      questionLabels.set(id, header && header !== question ? `${header} — ${question}` : question);
+    }
+  }
+
+  const lines: string[] = [];
+  for (const ans of rawAnswers) {
+    if (!isObject(ans)) continue;
+    const id = nonEmptyStringField(ans, "id");
+    const rawSelected = readField(ans, "selected");
+    const selected = Array.isArray(rawSelected)
+      ? rawSelected.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      : [];
+    const customRaw = readField(ans, "custom");
+    const custom = typeof customRaw === "string" ? customRaw.trim() : "";
+    const values = custom.length > 0 ? [...selected, custom] : selected;
+    const label = id ? questionLabels.get(id) : undefined;
+    if (label !== undefined) {
+      lines.push(`${label}: ${values.length > 0 ? values.join(", ") : "—"}`);
+    } else if (values.length > 0) {
+      lines.push(id ? `${id}: ${values.join(", ")}` : values.join(", "));
+    }
+  }
+  return lines.length > 0 ? lines.join("\n") : rawText;
+}
+
 /** 跨折叠页单调递增的坏记录占位节点序号，防止 prependHistory 拼接两页时 seq=-1 的同索引节点撞 id。 */
 let nextCorruptNodeSeq = 0;
 
@@ -474,10 +520,12 @@ export function foldEvent(view: SessionView, event: SessionEvent): void {
       const sourceKind = ((data.source as { kind?: string }) ?? {}).kind ?? "user";
       if (sourceKind === "tool") break; // 工具结果走 tool/result 事件
       const content = (data.content as ContentBlock[]) ?? [];
-      const text = blocksToText(content);
+      const rawText = blocksToText(content);
       // 图片块个数（TASK-030 项 3）：发图时 host 把内联 base64 提升为 durable 引用，
       // 历史事件里只剩引用本体——v1 只标记数量，不异步拉取图片回到 DOM。
       const imageCount = content.filter((b) => typeof b === "object" && b !== null && b.type === "image").length;
+      if (sourceKind === "retry" && rawText.trim().length === 0 && imageCount === 0) break;
+      const text = sourceKind === "user-question-reply" ? formatQuestionReplyText(rawText) : rawText;
       view.nodes.push({ kind: "user", id: stringField(data, "id") ?? `u-${event.seq}`, text, sourceKind, imageCount, seq: event.seq, rev: 0 });
       break;
     }
@@ -570,17 +618,27 @@ export function foldEvent(view: SessionView, event: SessionEvent): void {
       break;
     }
     case "tool/result": {
-      const message = data.message as { content?: ContentBlock[]; source?: { callId?: string } };
-      const callId = message?.source?.callId;
+      const message = data.message as {
+        content?: ContentBlock[];
+        toolCallId?: string;
+        isError?: boolean;
+        source?: { callId?: string };
+      };
+      const callId =
+        (typeof message?.toolCallId === "string" && message.toolCallId.length > 0 ? message.toolCallId : undefined) ??
+        (typeof message?.source?.callId === "string" && message.source.callId.length > 0 ? message.source.callId : undefined);
       if (!callId) break;
       const found = findCard(view, callId);
       if (found) {
-        const toolResult = (message?.content ?? []).find(
+        const content = Array.isArray(message?.content) ? message.content : [];
+        const toolResult = content.find(
           (b): b is Extract<ContentBlock, { type: "tool-result" }> => typeof b === "object" && b !== null && b.type === "tool-result",
         );
-        const hasError = (data.error ?? undefined) !== undefined || toolResult?.isError === true;
+        const hasError =
+          (data.error ?? undefined) !== undefined || toolResult?.isError === true || message?.isError === true;
         const status: ToolCard["status"] = hasError ? "error" : "done";
-        const resultText = blocksToText(toolResult?.content ?? []);
+        const resultBlocks = toolResult ? (Array.isArray(toolResult.content) ? toolResult.content : []) : content;
+        const resultText = blocksToText(resultBlocks);
         if (found.card.status !== status || found.card.resultText !== resultText) {
           found.card.status = status;
           found.card.resultText = resultText;
