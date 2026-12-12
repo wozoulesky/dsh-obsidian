@@ -1,4 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createServer } from "node:http";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { encodeBase64Url } from "../src/transport/auth";
 
 const state = vi.hoisted(() => ({
   notices: [] as string[],
@@ -790,5 +795,72 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     expect(state.notices.at(-1)).toContain("dsh-bridge.i18n.json");
 
     plugin.onunload();
+  });
+
+  it("按地址复用 DshCookieAuth：启动探测与换端口热切共享同一登录 Cookie，不额外登记幽灵设备", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsh-main-auth-"));
+    const credsPath = join(dir, ".credentials.yaml");
+    const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+    writeFileSync(
+      credsPath,
+      [
+        "records:",
+        "  client-connection/browser-session:",
+        "    kind: grant",
+        "    payload:",
+        "      version: 1",
+        `      secret: ${secretB64}`,
+        "",
+      ].join("\n")
+    );
+
+    const makeRpcServer = async () => {
+      const cookies: string[] = [];
+      const srv = createServer((req, res) => {
+        let body = "";
+        req.on("data", (c) => (body += String(c)));
+        req.on("end", () => {
+          cookies.push(String(req.headers.cookie ?? ""));
+          const parsed = JSON.parse(body) as { rpcId: string };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              type: "server-response",
+              rpcId: parsed.rpcId,
+              result: { ok: true, value: { items: [] } },
+            })
+          );
+        });
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+      const port = (srv.address() as { port: number }).port;
+      return { srv, url: `http://127.0.0.1:${port}`, cookies };
+    };
+
+    const serverA = await makeRpcServer();
+    const serverB = await makeRpcServer();
+    const plugin = new DshPlugin(null as never, null as never);
+    try {
+      state.initialSettings = { dshUrl: serverA.url, dshCredentialsPath: credsPath };
+      await plugin.onload();
+      // 等待后台 bootstrapConnection 的 probeDshUrl 完成，再经正式 runtime.client 发一次 RPC
+      await vi.waitFor(() => expect(serverA.cookies.length).toBeGreaterThanOrEqual(1), { timeout: 3000 });
+      expect((await plugin.runtime.client.list()).ok).toBe(true);
+      expect(serverA.cookies.length).toBeGreaterThanOrEqual(2);
+      // onload 的正式客户端与 bootstrapConnection 的 probeDshUrl 必须发送完全同一枚 Cookie
+      expect(new Set(serverA.cookies).size).toBe(1);
+
+      // 探测新地址 B 后再 applyBaseUrl 切过去：探测与正式客户端必须复用同一 DshCookieAuth（同一枚 Cookie）
+      expect(await plugin.probeDshUrl(serverB.url)).toBe(true);
+      await plugin.applyBaseUrl(serverB.url, plugin.runtime.i18n);
+      expect((await plugin.runtime.client.list()).ok).toBe(true);
+      expect(serverB.cookies.length).toBeGreaterThanOrEqual(2);
+      expect(new Set(serverB.cookies).size).toBe(1);
+    } finally {
+      plugin.onunload();
+      await new Promise<void>((r) => serverA.srv.close(() => r()));
+      await new Promise<void>((r) => serverB.srv.close(() => r()));
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

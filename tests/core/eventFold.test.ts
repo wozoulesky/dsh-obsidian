@@ -263,6 +263,148 @@ describe("foldEvent", () => {
     expect(view.firstSeq).toBe(-1);
     expect(view.lastSeq).toBe(-1);
   });
+
+  it("0.3.0 V4 tool/result（role=tool、无包装层、顶层 toolCallId/isError）正确落卡且保留文本与错误态", () => {
+    const view = createSessionView("s1");
+    foldEvent(view, ev("assistant/message", 1, {
+      turn: 1,
+      step: 1,
+      message: {
+        id: "am1",
+        role: "assistant",
+        content: [
+          { type: "tool-call", id: "c-ok", name: "read", arguments: "{}" },
+          { type: "tool-call", id: "c-err", name: "bash", arguments: "{}" },
+        ],
+        source: { kind: "model", provider: "p", model: "m" },
+      },
+    }));
+    foldEvent(view, ev("tool/result", 2, {
+      turn: 1,
+      step: 1,
+      message: {
+        id: "tr-ok",
+        role: "tool",
+        toolCallId: "c-ok",
+        content: [{ type: "text", text: "V4 文件正文" }],
+        source: { kind: "tool", callId: "c-ok" },
+      },
+    }));
+    foldEvent(view, ev("tool/result", 3, {
+      turn: 1,
+      step: 1,
+      message: {
+        id: "tr-err",
+        role: "tool",
+        toolCallId: "c-err",
+        isError: true,
+        content: [{ type: "text", text: "V4 命令退出码 1" }],
+        source: { kind: "tool", callId: "c-err" },
+      },
+    }));
+    const node = view.nodes[0];
+    expect(node.kind).toBe("assistant");
+    if (node.kind === "assistant") {
+      expect(node.toolCards[0]).toMatchObject({ id: "c-ok", status: "done", resultText: "V4 文件正文" });
+      expect(node.toolCards[1]).toMatchObject({ id: "c-err", status: "error", resultText: "V4 命令退出码 1" });
+    }
+  });
+
+  it("0.3.0 V4 tool/result 仅带 message.toolCallId（省略 source.callId）也可匹配卡片", () => {
+    const view = createSessionView("s1");
+    foldEvent(view, ev("tool/call", 1, { turn: 1, step: 1, callId: "c-top", name: "glob", arguments: "{}" }));
+    foldEvent(view, ev("tool/result", 2, {
+      turn: 1,
+      step: 1,
+      message: {
+        id: "tr-top",
+        role: "tool",
+        toolCallId: "c-top",
+        isError: false,
+        content: [{ type: "text", text: "a.md\nb.md" }],
+        source: { kind: "tool" },
+      },
+    }));
+    const node = view.nodes[0];
+    expect(node.kind).toBe("assistant");
+    if (node.kind === "assistant") {
+      expect(node.toolCards[0]).toMatchObject({ id: "c-top", status: "done", resultText: "a.md\nb.md" });
+    }
+  });
+
+  it("0.3.0 user/message source.kind=retry 且无文本无图片时跳过不生成空白气泡，有文本或图片时保留", () => {
+    const view = createSessionView("s1");
+    foldEvent(view, ev("user/message", 1, { id: "r1", role: "user", content: [], source: { kind: "retry" } }));
+    foldEvent(view, ev("user/message", 2, { id: "r2", role: "user", content: [{ type: "text", text: "   " }], source: { kind: "retry" } }));
+    expect(view.nodes).toHaveLength(0);
+
+    foldEvent(view, ev("user/message", 3, { id: "r3", role: "user", content: [{ type: "text", text: "重试说明" }], source: { kind: "retry" } }));
+    foldEvent(view, ev("user/message", 4, { id: "r4", role: "user", content: [{ type: "image", attachment: { attachmentId: "a1" } }], source: { kind: "retry" } }));
+    expect(view.nodes).toHaveLength(2);
+    expect(view.nodes[0]).toMatchObject({ kind: "user", text: "重试说明", sourceKind: "retry" });
+    expect(view.nodes[1]).toMatchObject({ kind: "user", imageCount: 1, sourceKind: "retry" });
+  });
+
+  it("0.3.0 user/message source.kind=user-question-reply 格式化 JSON 回答摘要，非 JSON 或非匹配载荷回落原文", () => {
+    const view = createSessionView("s1");
+    const fullPayload = JSON.stringify({
+      kind: "answer_to_pending_question",
+      tool: "ask_user_question",
+      callId: "q-call-1",
+      questions: [
+        { id: "q1", header: "框架", question: "选择测试框架" },
+        { id: "q2", question: "补充要求" },
+      ],
+      answers: [
+        { id: "q1", selected: ["Vitest"] },
+        { id: "q2", selected: [], custom: "保持纯函数" },
+      ],
+    });
+    foldEvent(view, ev("user/message", 1, {
+      id: "uq1",
+      role: "user",
+      content: [{ type: "text", text: fullPayload }],
+      source: { kind: "user-question-reply", callId: "q-call-1", outcome: "answered" },
+    }));
+    const minimalPayload = JSON.stringify({
+      kind: "answer_to_pending_question",
+      answers: [{ id: "q3", selected: ["A", "B"], custom: "备注" }],
+    });
+    foldEvent(view, ev("user/message", 2, {
+      id: "uq2",
+      role: "user",
+      content: [{ type: "text", text: minimalPayload }],
+      source: { kind: "user-question-reply" },
+    }));
+    foldEvent(view, ev("user/message", 3, {
+      id: "uq3",
+      role: "user",
+      content: [{ type: "text", text: "plain fallback text" }],
+      source: { kind: "user-question-reply" },
+    }));
+    foldEvent(view, ev("user/message", 4, {
+      id: "uq4",
+      role: "user",
+      content: [{ type: "text", text: '{"kind":"other"}' }],
+      source: { kind: "user-question-reply" },
+    }));
+
+    expect(view.nodes).toHaveLength(4);
+    expect(view.nodes[0]).toMatchObject({ kind: "user", sourceKind: "user-question-reply" });
+    const t0 = (view.nodes[0] as { text: string }).text;
+    expect(t0).toContain("框架 — 选择测试框架");
+    expect(t0).toContain("Vitest");
+    expect(t0).toContain("补充要求");
+    expect(t0).toContain("保持纯函数");
+    expect(t0).not.toContain("answer_to_pending_question");
+
+    const t1 = (view.nodes[1] as { text: string }).text;
+    expect(t1).toContain("A, B, 备注");
+    expect(t1).not.toContain("answer_to_pending_question");
+
+    expect((view.nodes[2] as { text: string }).text).toBe("plain fallback text");
+    expect((view.nodes[3] as { text: string }).text).toBe('{"kind":"other"}');
+  });
 });
 
 /**

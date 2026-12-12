@@ -61,8 +61,8 @@ describe("live DSH server", () => {
     skipIfDead(ctx);
     const list = await client.list();
     if (!list.ok || list.value.items.length === 0) return;
-    // 只对普通会话探测（subagent 会话的 page 需要 parent 地址形态）
-    const regular = list.value.items.find((s) => s.origin !== "subagent");
+    // 只对普通会话探测（subagent / side 会话的 page 形态或生命周期不同于普通对话）
+    const regular = list.value.items.find((s) => s.origin !== "subagent" && s.origin !== "side");
     if (!regular) return;
     const res = await client.page({ address: { kind: "session", sessionId: regular.sessionId }, throughSeq: -1, maxMessages: 3 });
     expect(res.ok).toBe(true);

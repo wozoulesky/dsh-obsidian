@@ -53,6 +53,8 @@ export function mintId(): string {
 
 /* ---- 会话域 ---- */
 
+export type SessionOrigin = "subagent" | "side" | "rewind";
+
 /** session/list 返回项（0.1.2-rc.1：agentPreset 字段已移除；projections 冷会话仅 sessionListMetadata 等键）。 */
 export interface SessionSummary {
   sessionId: string;
@@ -60,7 +62,7 @@ export interface SessionSummary {
   running: boolean;
   blank: boolean;
   parentSessionId?: string;
-  origin?: "subagent";
+  origin?: SessionOrigin;
   cwd?: string;
   projections?: ProjectionsBlock;
 }
@@ -213,7 +215,7 @@ export interface UserMessage {
   id: string;
   role: "user";
   content: ContentBlock[];
-  source: { kind: string };
+  source: { kind: string; [key: string]: unknown };
 }
 
 export interface AssistantMessage {
@@ -223,12 +225,25 @@ export interface AssistantMessage {
   source: { kind: "model"; provider: string; model: string };
 }
 
-export interface ToolResultMessage {
+/** 0.3.0 (Session Format V4) 原生 tool 角色结果消息。 */
+export interface ToolResultMessageV4 {
+  id: string;
+  role: "tool";
+  toolCallId: string;
+  content: ContentBlock[];
+  isError?: boolean;
+  source: { kind: "tool"; callId?: string };
+}
+
+/** ≤0.2.x (Session Format V3) user 角色 + tool-result 包装块消息。 */
+export interface ToolResultMessageV3 {
   id: string;
   role: "user";
   content: [{ type: "tool-result"; toolCallId: string; content: ContentBlock[]; isError?: boolean }];
   source: { kind: "tool"; callId: string };
 }
+
+export type ToolResultMessage = ToolResultMessageV4 | ToolResultMessageV3;
 
 export type StreamChunk =
   | { type: "block-start"; index: number; blockType: string }
@@ -275,6 +290,9 @@ export interface RemoteEventReadyFrame {
   clientId: string;
   host: { home: string };
 }
+
+/** 0.3.0 approval/request 本地化原因映射（如 `{ en: "...", zh: "..." }`）。 */
+export type ApprovalDisplayReason = Record<string, string>;
 
 /** waterfall 帧（approval/request、user-questions/request 等）：批 4 以 eventId 为键入队。 */
 export interface RemoteEventWaterfallFrame {
@@ -398,7 +416,7 @@ export type SessionFollowFrame =
         seedLength?: number;
         /** 0.1.5 字段：会话是否已播种（替代 seedLength）。 */
         isSeeded?: boolean;
-        origin?: "subagent";
+        origin?: SessionOrigin;
         delegationDepth?: number;
         agentPreset?: string;
       };
@@ -540,13 +558,15 @@ export interface ImageAttachmentLimits {
   mediaTypes: ImageMediaType[];
 }
 
-/** 0.2.2 `session/attachment` 图片引用参数。 */
+/** `session/attachment` 图片引用参数（对齐 `@deepseek-ai/dsh-attachment` `ImageAttachmentRef`）。 */
 export interface ImageAttachmentRef {
-  id: string;
+  attachmentId: string;
   mediaType: ImageMediaType;
-  byteLength: number;
+  bytes: number;
   width: number;
   height: number;
+  name?: string;
+  originalDimensions?: { width: number; height: number };
   [key: string]: unknown;
 }
 

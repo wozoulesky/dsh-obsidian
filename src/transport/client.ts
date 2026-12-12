@@ -153,8 +153,8 @@ export interface DshClientOptions {
 
 export class DshClient {
   private readonly stream: RemoteMuxTransport | undefined;
-  /** 记住已探测成功的模型目录端点（0.1.5–0.2.2 为 session/modelCatalog，0.2.3+ 为 models/catalog）；rebind 时清零。 */
-  private modelCatalogEndpoint: "session/modelCatalog" | "models/catalog" | null = null;
+  /** 记住已探测成功的模型目录端点（0.2.3+ 首选 models/catalog，0.1.5–0.2.2 回退 session/modelCatalog）；rebind 时清零。 */
+  private modelCatalogEndpoint: "models/catalog" | "session/modelCatalog" | null = null;
 
   constructor(private opts: DshClientOptions) {
     if (!opts.streamTransport) {
@@ -163,6 +163,9 @@ export class DshClient {
         cookieHeader: opts.cookieHeader,
         onState: opts.transportOptions?.onState,
         onRefused: opts.transportOptions?.onRefused,
+        onUnauthorized: (rejectedCookie) => {
+          this.opts.auth?.invalidateOnUnauthorized(rejectedCookie);
+        },
         backoffBaseMs: opts.transportOptions?.backoffBaseMs,
         backoffMaxMs: opts.transportOptions?.backoffMaxMs,
       });
@@ -218,16 +221,37 @@ export class DshClient {
     const rpcId = overrides?.forceRpcId ?? mintId();
     const request: ClientRequest = { type: "client-request", rpcId, method, payload: { args } };
     const timeoutMs = this.opts.timeoutMs ?? 30000;
-    let headers: PostJsonHeaders;
+    const resolveHeaders = async (): Promise<PostJsonHeaders> => {
+      try {
+        return await this.authHeader();
+      } catch (err) {
+        // 认证失败（DshAuthError）明确传播，不静默吞：上层据此提示「DSH 凭据不可读」
+        throw err instanceof DshAuthError
+          ? err
+          : new DshAuthError(AUTH_ERROR_CODES.unexpected, err instanceof Error ? err.message : String(err), err);
+      }
+    };
+    const url = `${this.opts.baseUrl}/api/${method}`;
+    const body = JSON.stringify(request);
+    let headers = await resolveHeaders();
+    let text: string;
     try {
-      headers = await this.authHeader();
+      text = await postJson(url, body, timeoutMs, headers);
     } catch (err) {
-      // 认证失败（DshAuthError）明确传播，不静默吞：上层据此提示「DSH 凭据不可读」
-      throw err instanceof DshAuthError
-        ? err
-        : new DshAuthError(AUTH_ERROR_CODES.unexpected, err instanceof Error ? err.message : String(err), err);
+      if (this.opts.auth && isUnauthorizedFailure(err)) {
+        const rejected = typeof headers.cookie === "string" ? headers.cookie : undefined;
+        const outcome = this.opts.auth.invalidateOnUnauthorized(rejected);
+        if (outcome === "rotated" || outcome === "already-rotated") {
+          if (outcome === "rotated") this.stream?.reconnectAfterAuthRotation();
+          headers = await resolveHeaders();
+          text = await postJson(url, body, timeoutMs, headers);
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
     }
-    const text = await postJson(`${this.opts.baseUrl}/api/${method}`, JSON.stringify(request), timeoutMs, headers);
     let full: unknown;
     try {
       full = JSON.parse(text);
@@ -306,16 +330,16 @@ export class DshClient {
   /* ---- TASK-030 新增端点 ---- */
 
   /**
-   * 模型目录（TASK-030 项 1，兼顾 DSH 0.2.2 与 0.2.3 端点迁移）。
-   * 0.1.5–0.2.2 使用 `session/modelCatalog`，0.2.3 起迁移至 `models/catalog`；
+   * 模型目录（TASK-030 项 1，兼顾 DSH 0.2.3+/0.3.0 与 ≤0.2.2 端点迁移）。
+   * 0.2.3+ 首选 `models/catalog`，0.1.5–0.2.2 不存在时回退至 `session/modelCatalog`；
    * 两者描述符均**没有参数**，args 必须是 `{}`。
    */
   async modelCatalog(): Promise<RpcResult<ModelCatalog>> {
     if (this.modelCatalogEndpoint !== null) {
       return this.call<ModelCatalog>(this.modelCatalogEndpoint, {});
     }
-    const primary = "session/modelCatalog" as const;
-    const fallback = "models/catalog" as const;
+    const primary = "models/catalog" as const;
+    const fallback = "session/modelCatalog" as const;
     try {
       const res = await this.call<ModelCatalog>(primary, {});
       if (res.ok) {
@@ -395,6 +419,14 @@ export class DshClient {
   goalClear(agentId: string, ref: GoalRef): Promise<RpcResult<GoalRef>> {
     return this.call<GoalRef>("goals/clear", { agentId, ref });
   }
+}
+
+function isUnauthorizedFailure(err: unknown): boolean {
+  return (
+    err instanceof TransportFailure &&
+    err.code === TRANSPORT_ERROR_CODES.httpStatus &&
+    /\bHTTP\s+401\b/.test(err.message)
+  );
 }
 
 function isMissingEndpointFailure(err: unknown): boolean {

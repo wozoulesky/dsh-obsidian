@@ -1229,7 +1229,7 @@ export class ApprovalModal extends Modal {
         text: this.i18n.t("approval.otherSession", { session: this.sessionLabel }),
       });
     }
-    this.contentEl.createEl("p").setText(this.p.reason ?? this.i18n.t("approval.noReason"));
+    this.contentEl.createEl("p").setText(resolveApprovalReason(this.p, this.i18n.lang, this.i18n.t("approval.noReason")));
     new Setting(this.contentEl)
       .addButton((b) => b.setButtonText(this.i18n.t("approval.reject")).onClick(() => void this.decide("rejected")))
       .addButton((b) => b.setButtonText(this.i18n.t("approval.allowOnce")).setCta().onClick(() => void this.decide("allowed-once")));
@@ -1337,4 +1337,31 @@ export class QuestionModal extends Modal {
   onClose(): void {
     this.onCloseCb(this.resolved);
   }
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+function resolveApprovalReason(p: PendingApproval, lang: string, fallback: string): string {
+  const display = p.displayReason;
+  if (display) {
+    if (Object.prototype.hasOwnProperty.call(display, lang)) {
+      const exact = nonEmptyString(display[lang]);
+      if (exact !== undefined) return exact;
+    }
+    if (lang === "zh") {
+      for (const [key, value] of Object.entries(display)) {
+        if (/^zh[-_]/i.test(key)) {
+          const matched = nonEmptyString(value);
+          if (matched !== undefined) return matched;
+        }
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(display, "en")) {
+      const english = nonEmptyString(display.en);
+      if (english !== undefined) return english;
+    }
+  }
+  return nonEmptyString(p.reason) ?? fallback;
 }

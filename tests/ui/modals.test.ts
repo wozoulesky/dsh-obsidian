@@ -142,6 +142,59 @@ describe("QuestionModal 与 ApprovalModal", () => {
     await mockButtonOnClick.at(-1)?.();
     expect(decideApproval).toHaveBeenCalledWith(expect.objectContaining({ eventId: "e3" }), "allowed-once");
   });
+
+  it("ApprovalModal 按当前生效语言解析 displayReason（lang → en → reason → approval.noReason）", () => {
+    resetMockSettingHandlers();
+    const renderReason = (approval: PendingApproval, lang: "zh" | "en") => {
+      const modal = new ApprovalModal({} as never, approval, { decideApproval: vi.fn(async () => true) }, () => {}, new I18n({}, lang));
+      modal.onOpen();
+      return (modal.contentEl as unknown as { allText(): string }).allText();
+    };
+
+    const multi: PendingApproval = {
+      eventId: "e-zh-en",
+      sessionId: "s1",
+      toolName: "bash",
+      reason: "raw reason",
+      displayReason: { en: "Allow shell command", zh: "允许执行命令" },
+    };
+    expect(renderReason(multi, "zh")).toContain("允许执行命令");
+    expect(renderReason(multi, "en")).toContain("Allow shell command");
+
+    // zh 缺失精确键时匹配 zh-* 区域键
+    const zhRegion: PendingApproval = {
+      eventId: "e-zh-cn",
+      sessionId: "s1",
+      toolName: "bash",
+      reason: "raw reason",
+      displayReason: { en: "Allow shell command", "zh-CN": "允许运行脚本" },
+    };
+    expect(renderReason(zhRegion, "zh")).toContain("允许运行脚本");
+
+    // 当前语言缺失时退回 en
+    const enFallback: PendingApproval = {
+      eventId: "e-en-only",
+      sessionId: "s1",
+      toolName: "bash",
+      reason: "raw reason",
+      displayReason: { en: "Fallback English" },
+    };
+    expect(renderReason(enFallback, "zh")).toContain("Fallback English");
+
+    // 连 en 都缺失时退回 reason
+    const reasonFallback: PendingApproval = {
+      eventId: "e-raw",
+      sessionId: "s1",
+      toolName: "bash",
+      reason: "raw reason",
+      displayReason: { fr: "Texte français" },
+    };
+    expect(renderReason(reasonFallback, "zh")).toContain("raw reason");
+
+    // 全部缺失时兜底 approval.noReason
+    const emptyFallback: PendingApproval = { eventId: "e-none", sessionId: "s1", toolName: "bash" };
+    expect(renderReason(emptyFallback, "en")).toContain("(no reason given)");
+  });
 });
 
 interface ChatViewHarnessOptions {

@@ -60,6 +60,8 @@ export default class DshPlugin extends Plugin {
   private disposers: Array<() => void> = [];
   private retryPromise: Promise<boolean> | null = null;
   private languageEpoch = 0;
+  /** 按「归一化地址 + 凭据路径」复用的认证实例，避免探测与正式客户端各自登记一台设备。 */
+  private authPool = new Map<string, DshCookieAuth>();
 
   async onload(): Promise<void> {
     try {
@@ -80,7 +82,7 @@ export default class DshPlugin extends Plugin {
 
       const client = new DshClient({
         baseUrl: configuredUrl,
-        auth: new DshCookieAuth(this.authOptions(configuredUrl)),
+        auth: this.authFor(configuredUrl),
         transportOptions: {
           // 每次连接被拒都计数（onState 对同值去重，只会在状态翻转时到一次），并通知 UI 感知 serviceDown 变化。
           onRefused: () => {
@@ -254,18 +256,55 @@ export default class DshPlugin extends Plugin {
     };
   }
 
+  private authPoolKey(baseUrl: string): string {
+    let origin = baseUrl;
+    try {
+      origin = new URL(baseUrl).origin;
+    } catch {
+      // 非法地址退化为原串（交由 DshCookieAuth 校验）
+    }
+    return `${origin}\0${this.settings.values.dshCredentialsPath || ""}\0${readDshHomeEnv() ?? ""}`;
+  }
+
+  private rememberAuth(key: string, auth: DshCookieAuth): void {
+    if (this.authPool.has(key)) {
+      this.authPool.delete(key);
+    } else if (this.authPool.size >= 8) {
+      const oldest = this.authPool.keys().next().value;
+      if (oldest !== undefined) this.authPool.delete(oldest);
+    }
+    this.authPool.set(key, auth);
+  }
+
+  private authFor(baseUrl: string): DshCookieAuth {
+    const key = this.authPoolKey(baseUrl);
+    const existing = this.authPool.get(key);
+    if (existing) return existing;
+    const auth = new DshCookieAuth(this.authOptions(baseUrl));
+    this.rememberAuth(key, auth);
+    return auth;
+  }
+
   /**
    * 用一次真实 `session.list` 探测某地址是不是可用的 DSH——同时穿过认证与 RPC 两层，
    * 通过即代表核心链路可用（判据与 `probeDshConnection` 一致，只是这里自带客户端）。
    *
    * 一次性客户端是安全的：`RemoteMuxTransport` 的构造函数无副作用（不 `start()` 就不建 socket / 定时器 / 焦点监听）。
+   * 探测命中后缓存其 `DshCookieAuth`，供随后的 `applyBaseUrl` 直接复用，避免额外登记设备。
    * 任何异常一律返回 false——探测是尽力而为，不能把插件加载或设置面板拖挂。
    */
   async probeDshUrl(url: string): Promise<boolean> {
     try {
-      const client = new DshClient({ baseUrl: url, auth: new DshCookieAuth(this.authOptions(url)), timeoutMs: PROBE_TIMEOUT_MS });
+      const key = this.authPoolKey(url);
+      const pooled = this.authPool.get(key);
+      const auth = pooled ?? new DshCookieAuth(this.authOptions(url));
+      const client = new DshClient({ baseUrl: url, auth, timeoutMs: PROBE_TIMEOUT_MS });
       const result = await client.list();
-      return result.ok === true;
+      if (result.ok === true) {
+        if (!pooled) this.rememberAuth(key, auth);
+        return true;
+      }
+      return false;
     } catch {
       return false;
     }
@@ -395,7 +434,7 @@ export default class DshPlugin extends Plugin {
     if (this.disposed || !this.runtime) return;
     const runtime = this.runtime;
     const previous = opts?.previous ?? runtime.client.baseUrlForTest;
-    runtime.client.rebindBaseUrl(newUrl, new DshCookieAuth(this.authOptions(newUrl)));
+    runtime.client.rebindBaseUrl(newUrl, this.authFor(newUrl));
     runtime.manager.resetCapabilities();
     this.settings.values.dshUrl = newUrl;
     await this.settings.save().catch(() => {
@@ -576,6 +615,7 @@ export default class DshPlugin extends Plugin {
     this.connectionListeners.clear();
     this.notifiedApprovalIds.clear();
     this.notifiedQuestionIds.clear();
+    this.authPool.clear();
     this.globalStreams?.stop();
     this.runtime?.mux?.stop();
     // 设置面板的逐键写入是防抖的（见 DshSettings.saveDebounced）：卸载时若仍有挂起写入，
