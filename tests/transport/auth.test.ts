@@ -10,6 +10,9 @@ import { join } from "node:path";
 import {
   authorityOf,
   COOKIE_LIFETIME_MS,
+  COOKIE_NONCE_BYTES,
+  COOKIE_REUSE_WINDOW_MS,
+  COOKIE_UNAUTHORIZED_COOLDOWN_MS,
   cookieName,
   decodeBase64Url,
   defaultCredentialsPath,
@@ -37,7 +40,13 @@ function refSign(payload: { version: number; authority: string; issuedAt: number
   return `v1.${body}.${refB64url(createHmac("sha256", secret).update(body).digest())}`;
 }
 
-function parseCookie(header: string): { name: string; version: string; body: string; sig: string; payload: { version: number; authority: string; issuedAt: number; expiresAt: number } } {
+function parseCookie(header: string): {
+  name: string;
+  version: string;
+  body: string;
+  sig: string;
+  payload: { version: number; authority: string; issuedAt: number; expiresAt: number; nonce?: string };
+} {
   const at = header.indexOf("=");
   expect(at).toBeGreaterThan(0);
   const name = header.slice(0, at);
@@ -267,6 +276,93 @@ describe("DshCookieAuth（注入读取函数）", () => {
     const h4 = await auth.cookieHeader();
     expect(parseCookie(h4).payload.issuedAt).toBe(now);
     expect(h4).not.toBe(h3);
+  });
+
+  it("跨 6h 重签与时钟回拨沿用固定 16 字节 base64url nonce，DSH 0.3.0 登录 fingerprint 保持同一 Peer", async () => {
+    const fingerprintOf = (authority: string, nonce: string, secret: Buffer) =>
+      refB64url(createHmac("sha256", secret).update(`dsh-host-authentication-token/browser-login\0${authority}\0${nonce}`).digest());
+
+    let now = 1_000_000;
+    const auth = new DshCookieAuth({
+      baseUrl: "http://127.0.0.1:3080",
+      readCredentialsFile: async () => credsYaml(encodeBase64Url(SECRET_A)),
+      nowMs: () => now,
+    });
+    const h1 = await auth.cookieHeader();
+    const p1 = parseCookie(h1).payload;
+    expect(typeof p1.nonce).toBe("string");
+    const rawNonce = decodeBase64Url(p1.nonce as string);
+    expect(rawNonce.byteLength).toBe(COOKIE_NONCE_BYTES);
+    expect(encodeBase64Url(rawNonce)).toBe(p1.nonce);
+
+    // 跨过 6h 复用窗重签：签名刷新，但 nonce 与 0.3.0 Peer fingerprint 完全不变
+    now += COOKIE_REUSE_WINDOW_MS;
+    const h2 = await auth.cookieHeader();
+    const p2 = parseCookie(h2).payload;
+    expect(h2).not.toBe(h1);
+    expect(p2.issuedAt).toBe(now);
+    expect(p2.nonce).toBe(p1.nonce);
+    expect(fingerprintOf(p2.authority, p2.nonce as string, SECRET_A)).toBe(
+      fingerprintOf(p1.authority, p1.nonce as string, SECRET_A)
+    );
+
+    // 时钟回拨重签同样沿用同一 nonce
+    now -= 10_000;
+    const h3 = await auth.cookieHeader();
+    expect(parseCookie(h3).payload.nonce).toBe(p1.nonce);
+
+    // 不同实例各自拥有独立随机 nonce
+    const other = new DshCookieAuth({
+      baseUrl: "http://127.0.0.1:3080",
+      readCredentialsFile: async () => credsYaml(encodeBase64Url(SECRET_A)),
+      nowMs: () => now,
+    });
+    expect(parseCookie(await other.cookieHeader()).payload.nonce).not.toBe(p1.nonce);
+  });
+
+  it("invalidateOnUnauthorized：401 清缓存并轮换 nonce（同旧 Cookie 并发不双轮换，冷却窗内限频不刷设备）", async () => {
+    let reads = 0;
+    let now = 500_000;
+    const auth = new DshCookieAuth({
+      baseUrl: "http://127.0.0.1:3080",
+      readCredentialsFile: async () => {
+        reads += 1;
+        return credsYaml(encodeBase64Url(SECRET_A));
+      },
+      nowMs: () => now,
+    });
+
+    const h1 = await auth.cookieHeader();
+    const nonce1 = parseCookie(h1).payload.nonce;
+    expect(reads).toBe(1);
+
+    // 首次 401：轮换 nonce 并清缓存
+    expect(auth.invalidateOnUnauthorized(h1)).toBe("rotated");
+    // 另一并发请求携带同一个被拒 h1 到达：不再重复轮换，仍允许它用新 Cookie 重试
+    expect(auth.invalidateOnUnauthorized(h1)).toBe("already-rotated");
+
+    const h2 = await auth.cookieHeader();
+    const nonce2 = parseCookie(h2).payload.nonce;
+    expect(h2).not.toBe(h1);
+    expect(nonce2).not.toBe(nonce1);
+    expect(decodeBase64Url(nonce2 as string).byteLength).toBe(COOKIE_NONCE_BYTES);
+    // 401 后应重读一次凭据（覆盖文件同毫秒写入 secret 变化但 mtime 未变的情形）
+    expect(reads).toBe(2);
+
+    // 迟到的旧请求携带 h1：发现缓存已换新，返回 already-rotated 且保留 h2
+    expect(auth.invalidateOnUnauthorized(h1)).toBe("already-rotated");
+    expect(await auth.cookieHeader()).toBe(h2);
+
+    // 冷却窗内新 Cookie h2 又收到 401：限频拒绝轮换，避免反复 401 刷爆设备账本
+    now += COOKIE_UNAUTHORIZED_COOLDOWN_MS - 1;
+    expect(auth.invalidateOnUnauthorized(h2)).toBe("throttled");
+    expect(await auth.cookieHeader()).toBe(h2);
+
+    // 冷却窗到期后再次 401：允许再次轮换
+    now += 1;
+    expect(auth.invalidateOnUnauthorized(h2)).toBe("rotated");
+    const h3 = await auth.cookieHeader();
+    expect(parseCookie(h3).payload.nonce).not.toBe(nonce2);
   });
 
   it("https:// 同时附带 origin 与 host 两枚 Cookie（兼容 0.3.0 原生 TLS 与反代），http:// 仍发单枚", async () => {

@@ -163,6 +163,9 @@ export class DshClient {
         cookieHeader: opts.cookieHeader,
         onState: opts.transportOptions?.onState,
         onRefused: opts.transportOptions?.onRefused,
+        onUnauthorized: (rejectedCookie) => {
+          this.opts.auth?.invalidateOnUnauthorized(rejectedCookie);
+        },
         backoffBaseMs: opts.transportOptions?.backoffBaseMs,
         backoffMaxMs: opts.transportOptions?.backoffMaxMs,
       });
@@ -218,16 +221,37 @@ export class DshClient {
     const rpcId = overrides?.forceRpcId ?? mintId();
     const request: ClientRequest = { type: "client-request", rpcId, method, payload: { args } };
     const timeoutMs = this.opts.timeoutMs ?? 30000;
-    let headers: PostJsonHeaders;
+    const resolveHeaders = async (): Promise<PostJsonHeaders> => {
+      try {
+        return await this.authHeader();
+      } catch (err) {
+        // 认证失败（DshAuthError）明确传播，不静默吞：上层据此提示「DSH 凭据不可读」
+        throw err instanceof DshAuthError
+          ? err
+          : new DshAuthError(AUTH_ERROR_CODES.unexpected, err instanceof Error ? err.message : String(err), err);
+      }
+    };
+    const url = `${this.opts.baseUrl}/api/${method}`;
+    const body = JSON.stringify(request);
+    let headers = await resolveHeaders();
+    let text: string;
     try {
-      headers = await this.authHeader();
+      text = await postJson(url, body, timeoutMs, headers);
     } catch (err) {
-      // 认证失败（DshAuthError）明确传播，不静默吞：上层据此提示「DSH 凭据不可读」
-      throw err instanceof DshAuthError
-        ? err
-        : new DshAuthError(AUTH_ERROR_CODES.unexpected, err instanceof Error ? err.message : String(err), err);
+      if (this.opts.auth && isUnauthorizedFailure(err)) {
+        const rejected = typeof headers.cookie === "string" ? headers.cookie : undefined;
+        const outcome = this.opts.auth.invalidateOnUnauthorized(rejected);
+        if (outcome === "rotated" || outcome === "already-rotated") {
+          if (outcome === "rotated") this.stream?.reconnectAfterAuthRotation();
+          headers = await resolveHeaders();
+          text = await postJson(url, body, timeoutMs, headers);
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
     }
-    const text = await postJson(`${this.opts.baseUrl}/api/${method}`, JSON.stringify(request), timeoutMs, headers);
     let full: unknown;
     try {
       full = JSON.parse(text);
@@ -395,6 +419,14 @@ export class DshClient {
   goalClear(agentId: string, ref: GoalRef): Promise<RpcResult<GoalRef>> {
     return this.call<GoalRef>("goals/clear", { agentId, ref });
   }
+}
+
+function isUnauthorizedFailure(err: unknown): boolean {
+  return (
+    err instanceof TransportFailure &&
+    err.code === TRANSPORT_ERROR_CODES.httpStatus &&
+    /\bHTTP\s+401\b/.test(err.message)
+  );
 }
 
 function isMissingEndpointFailure(err: unknown): boolean {

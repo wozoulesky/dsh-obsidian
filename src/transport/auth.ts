@@ -25,6 +25,7 @@ declare function require(module: string): unknown;
 interface CryptoLike {
   createHash(algorithm: string): HashLike;
   createHmac(algorithm: string, key: Buffer): HmacLike;
+  randomBytes(size: number): Buffer;
 }
 interface HashLike {
   update(data: string | Buffer): HashLike;
@@ -170,6 +171,15 @@ export interface CookiePayload {
   authority: string;
   issuedAt: number;
   expiresAt: number;
+  /** 16 字节随机 base64url 登录标识：跨 6h 重签沿用同一值，使 DSH 0.3.0 保持同一 Peer；旧版 DSH 忽略该字段。 */
+  nonce?: string;
+}
+
+/** 0.3.0 browser-auth 要求的 nonce 原始字节长度（16 字节 → 22 字符无填充 base64url）。 */
+export const COOKIE_NONCE_BYTES = 16;
+
+function mintCookieNonce(): string {
+  return encodeBase64Url(loadCrypto().randomBytes(COOKIE_NONCE_BYTES));
 }
 
 /**
@@ -200,6 +210,16 @@ export const COOKIE_LIFETIME_MS = 12 * 60 * 60 * 1000;
  * 追加一条设备记录；窗口内复用同一签名可避免刷出大量幽灵设备与 mtime 抖动循环。
  */
 export const COOKIE_REUSE_WINDOW_MS = COOKIE_LIFETIME_MS / 2;
+
+/**
+ * 收到 HTTP/WS 401 后允许主动轮换 nonce 重签的冷却窗口（60 秒）。
+ *
+ * 用户在 DSH 0.3.0 设备列表注销插件设备后，需要作废缓存与 nonce 以恢复连接；
+ * 加冷却窗可防止服务端因其他原因（如旧版 <0.1.2 或密钥不匹配）持续返回 401 时反复刷出幽灵设备。
+ */
+export const COOKIE_UNAUTHORIZED_COOLDOWN_MS = 60 * 1000;
+
+export type UnauthorizedInvalidationResult = "rotated" | "already-rotated" | "throttled";
 
 export interface DshCookieAuthOptions {
   /** DSH web 根地址（如 http://127.0.0.1:3080）。authority 取其 host:port。 */
@@ -343,8 +363,12 @@ export class DshCookieAuth {
   private readonly now: () => number;
 
   private secret: Buffer | undefined;
+  private nonce: string;
   private cachedHeader: string | undefined;
   private cachedIssuedAt: number | undefined;
+  private lastUnauthorizedRotationAt: number | undefined;
+  private lastInvalidatedHeader: string | undefined;
+  private forceRefreshOnNextRead = false;
   private fileMtimeMs: number | undefined;
   private lastReadFailed = false;
   private lastError: DshAuthError | undefined;
@@ -353,6 +377,7 @@ export class DshCookieAuth {
   constructor(opts: DshCookieAuthOptions) {
     this.audiences = audiencesOf(opts.baseUrl);
     this.now = opts.nowMs ?? (() => Date.now());
+    this.nonce = mintCookieNonce();
     const fs = loadFs();
     if (opts.readCredentialsFile) {
       // 注入读取函数：跳过真实文件（mtime 检查退化为「读取失败才重读」）
@@ -427,6 +452,8 @@ export class DshCookieAuth {
       if (secretChanged) {
         this.cachedHeader = undefined;
         this.cachedIssuedAt = undefined;
+        this.lastUnauthorizedRotationAt = undefined;
+        this.lastInvalidatedHeader = undefined;
       }
       this.fileMtimeMs = mtime;
       this.lastReadFailed = false;
@@ -452,7 +479,8 @@ export class DshCookieAuth {
 
   private async ensureSecret(): Promise<Buffer> {
     const firstLoad = this.secret === undefined;
-    if (firstLoad || this.lastReadFailed) {
+    if (firstLoad || this.lastReadFailed || this.forceRefreshOnNextRead) {
+      this.forceRefreshOnNextRead = false;
       await this.refresh();
       return this.secret as Buffer;
     }
@@ -497,11 +525,44 @@ export class DshCookieAuth {
     }
     const expiresAt = issuedAt + COOKIE_LIFETIME_MS;
     const header = this.audiences
-      .map((aud) => `${cookieName(aud)}=${signCookie({ version: 1, authority: aud, issuedAt, expiresAt }, secret)}`)
+      .map((aud) => `${cookieName(aud)}=${signCookie({ version: 1, authority: aud, issuedAt, expiresAt, nonce: this.nonce }, secret)}`)
       .join("; ");
     this.cachedHeader = header;
     this.cachedIssuedAt = issuedAt;
     return header;
+  }
+
+  /**
+   * 收到服务端 401（例如设备在 DSH 设备列表被注销）时作废缓存并轮换 nonce。
+   * - 若并发请求携带着已被上一次 401 作废的同一旧 Cookie，返回 `"already-rotated"`（不重复轮换，避免多刷设备）；
+   * - 若冷却窗内新 Cookie 再次 401，返回 `"throttled"`（不轮换，防止持续 401 刷爆设备账本）；
+   * - 否则清缓存、轮换 nonce 并强制下次重读凭据，返回 `"rotated"`。
+   */
+  invalidateOnUnauthorized(rejectedHeader?: string): UnauthorizedInvalidationResult {
+    if (rejectedHeader !== undefined) {
+      if (this.lastInvalidatedHeader !== undefined && rejectedHeader === this.lastInvalidatedHeader) {
+        return "already-rotated";
+      }
+      if (this.cachedHeader !== undefined && rejectedHeader !== this.cachedHeader) {
+        return "already-rotated";
+      }
+    }
+    const now = this.now();
+    if (
+      this.lastUnauthorizedRotationAt !== undefined &&
+      now >= this.lastUnauthorizedRotationAt &&
+      now - this.lastUnauthorizedRotationAt < COOKIE_UNAUTHORIZED_COOLDOWN_MS
+    ) {
+      return "throttled";
+    }
+    this.lastInvalidatedHeader = rejectedHeader ?? this.cachedHeader;
+    this.lastUnauthorizedRotationAt = now;
+    this.nonce = mintCookieNonce();
+    this.cachedHeader = undefined;
+    this.cachedIssuedAt = undefined;
+    this.fileMtimeMs = undefined;
+    this.forceRefreshOnNextRead = true;
+    return "rotated";
   }
 
   /** 上一次刷新失败的错误（未失败过为 undefined），供上层 UI 提示「DSH 凭据不可读」。 */

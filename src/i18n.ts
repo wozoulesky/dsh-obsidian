@@ -163,7 +163,7 @@ export const DEFAULT_STRINGS: Record<string, string> = {
 
   // 设置
   "settings.dshUrlName": "DSH 地址",
-  "settings.dshUrlDesc": "本地 DSH 服务地址。一般不用手填——插件会自动探测可用地址（桌面版每次启动会分配随机端口；dsh web 命令默认 http://127.0.0.1:3080）；高级用户可在此手动指定。兼容 DSH 0.1.2 线、0.1.5 线与 0.2 线（已在 0.2.2-rc.5 验证）；0.1.2 之前的版本会报 401/404，详见 README 的 DSH 版本兼容性矩阵",
+  "settings.dshUrlDesc": "本地 DSH 服务地址。一般不用手填——插件会自动探测可用地址（桌面版每次启动会分配随机端口；dsh web 命令默认 http://127.0.0.1:3080）；高级用户可在此手动指定。兼容 DSH 0.1.2 线、0.1.5 线、0.2 线与 0.3 线（已在 0.3.0-rc.1 验证）；0.1.2 之前的版本会报 401/404，详见 README 的 DSH 版本兼容性矩阵",
   "settings.dshUrlAutoSwitched": "DSH 地址已自动切换：检测到 DSH 在 {url}（设置里的 {previous} 连不上）",
   "settings.dshUrlDetected": "检测到 DSH 在 {url}，已自动切换并生效",
   "settings.mentionMaxCharsName": "@提及文件内容上限（字符）",
@@ -204,7 +204,7 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "diag.notRunning": "本机 DSH 似乎没有在运行（连接被拒绝）——确认 DSH 已启动；若刚启动请稍候，或点「诊断」重新探测",
   "diag.unreachable": "DSH 地址解析不了——确认 DSH 已启动；若刚启动请稍候，或点「诊断」重新探测（地址一般不用手填，插件会自动探测）",
   "diag.notResponding": "DSH 无响应（请求超时）——确认 DSH 进程是否卡住，或端口是否被别的程序占用",
-  "diag.versionMismatch": "本机 DSH 版本过旧（接口返回 404）——本插件支持 DSH 0.1.2 线、0.1.5 线与 0.2 线，请升级 DSH（见 README 的 DSH 版本兼容性矩阵）",
+  "diag.versionMismatch": "本机 DSH 版本过旧（接口返回 404）——本插件支持 DSH 0.1.2 线、0.1.5 线、0.2 线与 0.3 线，请升级 DSH（见 README 的 DSH 版本兼容性矩阵）",
   "diag.authFailed": "认证失败（401）——可能是 DSH 版本与插件不匹配，或凭据文件读不到；可在下方指定「DSH 凭据文件路径」，并参见 README 的兼容性矩阵",
 
   // 内置命令联想（离线兜底清单；在线时描述用服务端返回的）
@@ -364,7 +364,7 @@ export const EN_STRINGS: Record<string, string> = {
 
   // Settings
   "settings.dshUrlName": "DSH URL",
-  "settings.dshUrlDesc": "Local DSH service URL. You usually don't need to fill this in — the plugin auto-detects the address (the desktop app is assigned a random port on each launch; the dsh web command defaults to http://127.0.0.1:3080). Advanced users can specify it manually. Supports DSH 0.1.2, 0.1.5 and 0.2 lines (verified on 0.2.2-rc.5); versions before 0.1.2 return 401/404 — see the DSH version compatibility matrix in the README",
+  "settings.dshUrlDesc": "Local DSH service URL. You usually don't need to fill this in — the plugin auto-detects the address (the desktop app is assigned a random port on each launch; the dsh web command defaults to http://127.0.0.1:3080). Advanced users can specify it manually. Supports DSH 0.1.2, 0.1.5, 0.2 and 0.3 lines (verified on 0.3.0-rc.1); versions before 0.1.2 return 401/404 — see the DSH version compatibility matrix in the README",
   "settings.dshUrlAutoSwitched": "DSH URL switched automatically: DSH found at {url} (the configured {previous} is unreachable)",
   "settings.dshUrlDetected": "Detected DSH at {url} and switched immediately",
   "settings.mentionMaxCharsName": "Mentioned file content limit (characters)",
@@ -405,7 +405,7 @@ export const EN_STRINGS: Record<string, string> = {
   "diag.notRunning": "DSH doesn't seem to be running on this machine (connection refused) — confirm DSH is started; if it just started, wait a moment or click Diagnose to probe again",
   "diag.unreachable": "The DSH URL can't be resolved — confirm DSH is started; if it just started, wait a moment or click Diagnose to probe again (you usually don't need to set the URL by hand; the plugin auto-detects it)",
   "diag.notResponding": "DSH isn't responding (request timed out) — check whether the DSH process is stuck or the port is taken by another program",
-  "diag.versionMismatch": "Local DSH is too old (the API returned 404) — this plugin supports DSH 0.1.2, 0.1.5 and 0.2 lines; please upgrade DSH (see the DSH version compatibility matrix in the README)",
+  "diag.versionMismatch": "Local DSH is too old (the API returned 404) — this plugin supports DSH 0.1.2, 0.1.5, 0.2 and 0.3 lines; please upgrade DSH (see the DSH version compatibility matrix in the README)",
   "diag.authFailed": "Authentication failed (401) — likely a DSH/plugin version mismatch, or the credentials file can't be read; set the \"DSH credentials file path\" below and see the compatibility matrix in the README",
 
   // Built-in command suggestions (offline fallback list; descriptions come from the server when online)

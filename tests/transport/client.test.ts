@@ -11,11 +11,11 @@
  * - answerEvent 三态编码（next/result/rejected）
  * - openStream（批 3）：注入假物理层断言端点/args 透传与帧迭代
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import * as net from "net";
 import { createServer, type IncomingMessage, type Server } from "http";
 import { DshClient, postJson, TransportFailure } from "../../src/transport/client";
-import { AUTH_ERROR_CODES, DshAuthError, DshCookieAuth } from "../../src/transport/auth";
+import { AUTH_ERROR_CODES, COOKIE_UNAUTHORIZED_COOLDOWN_MS, DshAuthError, DshCookieAuth, encodeBase64Url } from "../../src/transport/auth";
 import { RemoteMuxTransport } from "../../src/transport/muxStream";
 
 let server: Server;
@@ -945,6 +945,85 @@ describe("DSH 0.2.2/0.2.3/0.3.0 传输契约", () => {
       const res = await client.attachment({ sessionId: "s1", attachment: ref });
       expect(res.ok).toBe(true);
       expect(capturedArgs).toEqual({ request: { sessionId: "s1", attachment: ref } });
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  it("HTTP 401（设备被注销）：自动轮换 nonce 重试一次并通知 WS；持续 401 冷却窗内限频不反复轮换", async () => {
+    const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+    const yaml = ["records:", "  client-connection/browser-session:", "    kind: grant", "    payload:", "      version: 1", `      secret: ${secretB64}`, ""].join("\n");
+    const seenCookies: string[] = [];
+    let mode: "reject-first" | "always-401" | "always-500" = "reject-first";
+    let revokedCookie: string | undefined;
+
+    const srv = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        const cookie = String(req.headers.cookie ?? "");
+        seenCookies.push(cookie);
+        const parsed = JSON.parse(body) as { rpcId: string };
+        if (mode === "always-500") {
+          res.writeHead(500);
+          res.end("boom");
+          return;
+        }
+        if (mode === "always-401") {
+          res.writeHead(401);
+          res.end("unauthorized");
+          return;
+        }
+        if (revokedCookie === undefined) {
+          revokedCookie = cookie;
+        }
+        if (cookie === revokedCookie) {
+          res.writeHead(401);
+          res.end("revoked");
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "server-response", rpcId: parsed.rpcId, result: { ok: true, value: { items: [] } } }));
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as { port: number }).port;
+    const url = `http://127.0.0.1:${port}`;
+    let now = 1_000_000;
+    const auth = new DshCookieAuth({ baseUrl: url, readCredentialsFile: async () => yaml, nowMs: () => now });
+    const fakeStream = {
+      rebindBaseUrl: vi.fn(),
+      reconnectAfterAuthRotation: vi.fn(),
+    } as unknown as RemoteMuxTransport;
+    const client = new DshClient({ baseUrl: url, auth, streamTransport: fakeStream });
+
+    try {
+      // 1) 首枚被注销的 Cookie 收到 401 → 轮换 nonce 重试一次即成功，并通知 WS 重连对齐 Peer
+      const res = await client.list();
+      expect(res.ok).toBe(true);
+      expect(seenCookies).toHaveLength(2);
+      expect(seenCookies[1]).not.toBe(seenCookies[0]);
+      expect(fakeStream.reconnectAfterAuthRotation).toHaveBeenCalledTimes(1);
+
+      // 2) 冷却窗内持续 401 → 限频不轮换也不重试（只发 1 次，不刷设备）
+      seenCookies.length = 0;
+      mode = "always-401";
+      await expect(client.list()).rejects.toBeInstanceOf(TransportFailure);
+      expect(seenCookies).toHaveLength(1);
+
+      // 3) 冷却窗过后持续 401 → 仅轮换并重试 1 次（总计 2 次），之后再次进入冷却
+      seenCookies.length = 0;
+      now += COOKIE_UNAUTHORIZED_COOLDOWN_MS;
+      await expect(client.list()).rejects.toBeInstanceOf(TransportFailure);
+      expect(seenCookies).toHaveLength(2);
+      expect(seenCookies[1]).not.toBe(seenCookies[0]);
+
+      // 4) 非 401（如 500）绝不触发轮换与重试
+      seenCookies.length = 0;
+      now += COOKIE_UNAUTHORIZED_COOLDOWN_MS;
+      mode = "always-500";
+      await expect(client.list()).rejects.toBeInstanceOf(TransportFailure);
+      expect(seenCookies).toHaveLength(1);
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
     }

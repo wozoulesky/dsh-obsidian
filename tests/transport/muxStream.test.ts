@@ -12,7 +12,9 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
+import { createServer } from "http";
 import * as net from "net";
+import { DshCookieAuth, encodeBase64Url } from "../../src/transport/auth";
 import {
   RemoteMuxTransport,
   RemoteStreamCarrierError,
@@ -713,5 +715,49 @@ describe("onRefused 不去重（失败次数必须可累计）", () => {
     const reconnectingNotices = states.filter((s) => s === "reconnecting").length;
     expect(reconnectingNotices).toBeLessThan(refusedCount);
     transport.stop();
+  });
+});
+
+describe("WS 握手 401 恢复（设备被注销）", () => {
+  it("握手收到 401 后通知 auth 轮换 nonce，下一次重连携带新 Cookie 建连成功", async () => {
+    const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+    const yaml = ["records:", "  client-connection/browser-session:", "    kind: grant", "    payload:", "      version: 1", `      secret: ${secretB64}`, ""].join("\n");
+    const upgradeCookies: string[] = [];
+    let revokedCookie: string | undefined;
+
+    const authWss = new WebSocketServer({ noServer: true });
+    const httpServer = createServer();
+    httpServer.on("upgrade", (req, socket, head) => {
+      const cookie = String(req.headers.cookie ?? "");
+      upgradeCookies.push(cookie);
+      if (revokedCookie === undefined) {
+        revokedCookie = cookie;
+      }
+      if (cookie === revokedCookie) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      authWss.handleUpgrade(req, socket, head, (ws) => {
+        authWss.emit("connection", ws, req);
+      });
+    });
+
+    await new Promise<void>((r) => httpServer.listen(0, "127.0.0.1", r));
+    const authPort = (httpServer.address() as { port: number }).port;
+    const url = `http://127.0.0.1:${authPort}`;
+    const auth = new DshCookieAuth({ baseUrl: url, readCredentialsFile: async () => yaml });
+    const transport = new RemoteMuxTransport(url, { auth, backoffBaseMs: 20, backoffMaxMs: 40 });
+
+    try {
+      transport.start();
+      await waitFor(() => transport.state === "connected", 3000, "connected after 401 nonce rotation");
+      expect(upgradeCookies.length).toBeGreaterThanOrEqual(2);
+      expect(upgradeCookies[1]).not.toBe(upgradeCookies[0]);
+    } finally {
+      transport.stop();
+      authWss.close();
+      await new Promise<void>((r) => httpServer.close(() => r()));
+    }
   });
 });

@@ -88,13 +88,14 @@ jobs:
             }
           '
 
-      - name: 校验发布资产与仓库提交产物（信息性）
-        continue-on-error: true
+      - name: 校验发布资产与仓库提交产物字节一致
         run: |
           if git diff --quiet -- main.js; then
             echo "✅ main.js 与仓库内提交版本一致"
           else
-            echo "::notice title=main.js 与仓库内提交版本不一致::Release 将上传本次 CI 刚构建并通过溯源证明的 main.js。"
+            echo "::error title=main.js 与仓库内提交版本不一致::发版提交必须包含最新构建产物（请执行 npm run build && git add -f main.js 并重新提交/打 tag）。"
+            git diff --stat -- main.js || true
+            exit 1
           fi
 
       - name: 生成构建溯源证明（Artifact Attestation）

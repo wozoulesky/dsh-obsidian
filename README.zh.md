@@ -116,7 +116,7 @@ npm test       # 单元测试
 
 | DSH 版本线 | 插件版本 | 状态 |
 | --- | --- | --- |
-| **0.3.0 线**（已在 `0.3.0-rc.1` 验证） | 0.3.1+ | ✅ **Obsidian 1.15.1 真机实测通过**（2026-12-12）：零外部命令随机端口探测与热切换、Session Format V4 `tool/result` 正文与失败状态展示、`subagent` 会话过滤（`session/list`）、`models/catalog` 主端点加载，以及 Cookie 复用期间 `~/.dsh/.credentials.yaml` `deviceId` 数量不再增长；`user/message`（`retry` / `user-question-reply`）、`approval/request` 本地化 `displayReason`、HTTPS 双 Cookie、`side` 过滤与对齐后的 `ImageAttachmentRef` 由单测覆盖 |
+| **0.3.0 线**（已在 `0.3.0-rc.1` 验证） | 0.3.1+ | ✅ **Obsidian 1.15.1 真机实测通过**（2026-12-12）：零外部命令随机端口探测与热切换、Session Format V4 `tool/result` 正文与失败状态展示、真实 `approval/request` 弹窗（本地化 `displayReason` 与 `$events/result` 应答）、`subagent` 会话过滤（`session/list`）、`models/catalog` 主端点加载，以及固定 `nonce` 缓存与按地址复用认证实例（启动仅登记 1 台设备、交互期间 `~/.dsh/.credentials.yaml` `deviceId` 零增长）；`user/message`（`retry` / `user-question-reply`）、401 注销恢复、HTTPS 双 Cookie、`side` 过滤与对齐后的 `ImageAttachmentRef` 由单测覆盖 |
 | **0.2.3 线**（对照 `0.2.3-alpha.4` 核查） | 0.3.0+ | ✅ **兼容**（默认优先请求 `models/catalog` 并自动回退 `session/modelCatalog`；尚未单独在 0.2.3 桌面端真机实测） |
 | **0.2.2 线**（已在 `0.2.2-rc.5` 验证） | 0.3.0+ | ✅ **Obsidian 1.15.1 真机实测通过**（2026-12-06）：无磁盘 Cookie 端口自动发现（~0.8s）+ DSH 重启自动热切、批量 `projection.changes`、`session/follow` `activate`、流式对话、滚动锚定翻页、审批弹窗、连接诊断、内联编辑 diff、实时切换语言全部实测通过；`ImageAttachmentRef` 与 `corrupt-record` 降级由单测覆盖 |
 | **0.2.0 / 0.2.1 线**（已在 `0.2.0-rc.2` 验证） | 0.1.8+ | ✅ **Obsidian 1.13.7 真机实测通过**（2026-10-01）：认证、18 个 RPC 端点、三条事件流、@提及、审批、内联编辑与随机端口探测（Cookie 库 + 回环扫描）。详细记录见 [docs/dsh-0.2-compat-audit-2026-10-01.md](docs/dsh-0.2-compat-audit-2026-10-01.md) |
@@ -126,6 +126,6 @@ npm test       # 单元测试
 | 0.1.2 之前（如 `0.1.0-rc.6`） | ≤ 0.1.4 | ❌ **不支持**——返回 401/404。请升级 DSH，或继续使用插件 0.1.4 |
 | 比 0.3.0 更新的 DSH（0.3.1+ / 0.4+） | 最新插件 | ⚠️ **未验证**——DSH 跨版本会调整端点与消息格式，升级 DSH 后面板异常时请先检查插件是否有新版本 |
 
-**直接文件系统访问（依社区审核要求披露）：** 插件仅在两类本地场景使用 Node `fs` 访问 vault 根目录之外的路径（vault API 无法越过根目录）；全部为**严格只读**、不写盘、不外传、零 `child_process` 外部命令调用：
-1. **本地鉴权（`~/.dsh/.credentials.yaml` / `$DSH_HOME/.credentials.yaml` 或设置中的自定义路径）：** 仅读取签名密钥用于为本机回环 RPC/WebSocket 请求签发 browser-session cookie，绝不写入、绝不记录或上传密钥内容。
+**直接文件系统访问（依社区审核要求披露）：** 插件仅在两类场景使用 Node `fs` 访问 vault 根目录之外的路径（vault API 无法越过根目录）；全部为**严格只读**、不写盘、不外传密钥本身、零 `child_process` 外部命令调用：
+1. **鉴权（`~/.dsh/.credentials.yaml` / `$DSH_HOME/.credentials.yaml` 或设置中的自定义路径）：** 仅读取签名密钥用于为你配置的 DSH 地址（默认本机）签发 browser-session cookie，绝不写入、绝不记录或外传密钥本身。
 2. **本地端口发现回退：** 仅在自动定位本机 DSH 端口时只读 Linux `/proc/net/tcp` 与 `/proc/net/tcp6`（无需派生 `lsof`/`ss`），以及兼容旧版 DSH `0.2.1` 桌面端时只读其 Chromium `Cookies` / `Network/Cookies` 文件（位于系统 Electron 用户目录 `@deepseek-ai/dsh-desktop` 下）。

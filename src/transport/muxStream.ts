@@ -56,6 +56,8 @@ export interface RemoteMuxTransportOptions {
    * 否则只会收到首次通知。典型用途：main.ts 的换端口自愈（连续失败 N 次后重新发现入口）。
    */
   onRefused?: () => void;
+  /** WS 握手收到 HTTP 401（例如设备被注销）时回调，供认证层作废缓存并限频轮换 nonce。 */
+  onUnauthorized?: (rejectedCookie?: string) => void;
 }
 
 /** 指数退避延迟（纯函数）：attempt 从 1 起算，cap 封顶。 */
@@ -181,6 +183,7 @@ export class RemoteMuxTransport {
   private cookie: (() => Promise<string>) | undefined;
   private readonly onState: ((state: MuxState) => void) | undefined;
   private readonly onRefused: (() => void) | undefined;
+  private readonly onUnauthorized: ((rejectedCookie?: string) => void) | undefined;
   private focusCleanup: (() => void) | null = null;
   /** 最近一次连接失败是否为 ECONNREFUSED（服务未启动）：决定退避策略。 */
   private lastRefused = false;
@@ -198,6 +201,7 @@ export class RemoteMuxTransport {
     this.onState = options.onState;
     this.onRefused = options.onRefused;
     const auth = options.auth;
+    this.onUnauthorized = options.onUnauthorized ?? (auth ? (rejected) => auth.invalidateOnUnauthorized(rejected) : undefined);
     if (options.cookieHeader) this.cookie = options.cookieHeader;
     else if (auth) this.cookie = () => auth.cookieHeader();
   }
@@ -264,6 +268,19 @@ export class RemoteMuxTransport {
   /** 物理 WS 地址：baseUrl http(s)→ws(s) + /api/remote.mux。 */
   muxUrl(): string {
     return this.baseUrl.replace(/\/+$/, "").replace(/^http/, "ws") + "/api/remote.mux";
+  }
+
+  /**
+   * 认证因 401 轮换 nonce 后，若当前仍有活跃连接则主动关闭重连，
+   * 确保 WS 与后续 RPC 使用同一新登录（同一 Peer），避免 `$events/result` 报 interactions-forbidden。
+   */
+  reconnectAfterAuthRotation(): void {
+    if (this.stopped || this.socket?.readyState !== WS_OPEN) return;
+    try {
+      this.socket.close(1000, "auth-rotated");
+    } catch {
+      // 尽力而为：旧 socket 异常关闭后由 close 路径重连
+    }
   }
 
   /** 开始物理连接保持（空闲也保持连接，与官方「keeps it connected while idle」一致）。 */
@@ -403,9 +420,11 @@ export class RemoteMuxTransport {
       };
       void (async () => {
         let headers: { cookie?: string } | undefined;
+        let sentCookie: string | undefined;
         if (this.cookie) {
           try {
-            headers = { cookie: await this.cookie() };
+            sentCookie = await this.cookie();
+            headers = { cookie: sentCookie };
           } catch (err) {
             failWithoutSocket(err instanceof Error ? err : new Error(String(err)));
             return;
@@ -446,6 +465,10 @@ export class RemoteMuxTransport {
           this.onLost(socket);
         });
         socket.on("error", (err) => {
+          /* WS 握手被服务端 401 拒绝（ws 报 Unexpected server response: 401）：作废缓存以便下次重连换签 */
+          if (err instanceof Error && /\b401\b/.test(err.message)) {
+            this.onUnauthorized?.(sentCookie);
+          }
           /* close 事件随后触发；记录 ECONNREFUSED 供 close 路径选择退避策略（服务未启动时固定短间隔轮询） */
           if (err && typeof err === "object" && (err as { code?: string }).code === "ECONNREFUSED") {
             this.lastRefused = true;

@@ -109,12 +109,12 @@ git show HEAD:main.js | grep -c "dsh-msg-command"
 # 坏的做法：查 describeNode / REFIND_COOLDOWN_FAILURES —— 压缩后不存在
 ```
 
-## 6. 打 tag 并推送
+## 6. 打 tag 并推送（自动触发发版 workflow）
 
 ```bash
-git tag -a 0.2.0 -m "0.2.0：<一句话摘要>"
+git tag -a 0.3.1 -m "0.3.1：<一句话摘要>"
 git push origin master
-git push origin 0.2.0        # tag 必须单独推，git push 默认不带
+git push origin 0.3.1        # tag 必须单独推，git push 默认不带
 ```
 
 推送前确认三者一致：
@@ -129,31 +129,40 @@ print('OK', m['version'])
 "
 ```
 
-## 7. 建 Release（用户真正拿到东西的一步）
+推送纯 SemVer tag（不带 `v` 前缀）后，`.github/workflows/release.yml` 会自动执行：
+1. 校验 tag 与 `manifest.json` / `package.json` / `versions.json` 一致；
+2. 跑 `npm ci`、`npm run lint`、`npm test`、`2× npm run build` 字节可复现校验，并**严格校验 `git diff --quiet -- main.js`**（不一致则失败阻断，防止漏提交 `main.js`）；
+3. 通过 `actions/attest-build-provenance` 为 `main.js`、`manifest.json`、`styles.css` 生成构建溯源证明；
+4. 自动执行 `gh release create` 创建 Release（标题不带 `v`，初始正文由 `--generate-notes` 生成）并上传 `main.js`、`manifest.json`、`styles.css`。
+
+## 7. 补写用户视角 Release 说明（不要手工重复 `gh release create`）
+
+等待第 6 步触发的 Release workflow 跑绿（可用 `gh run list --workflow=release.yml` / `gh run watch` 观察）。因为 workflow 已自动建好 Release 并挂好了资产与构建溯源证明，**不要再手工执行 `gh release create`**（会因 Release 已存在而报错）。
+
+workflow 成功后，用第 4 步整理好的用户视角说明覆盖自动生成的 Release 正文：
 
 ```bash
-gh release create 0.2.0 main.js manifest.json \
-  --title "0.2.0" --notes-file /tmp/relnotes.md
+gh release edit 0.3.1 --notes-file /tmp/relnotes.md
 ```
 
-必须用 `--title "0.2.0"`：**标题不带 `v` 前缀**，与 tag 一致（历史上如此，保持一致）。
-资产只需 `main.js` 和 `manifest.json`（有 `styles.css` 时一并带上）。
+标题必须保持不带 `v` 前缀（如 `0.3.1`），与 tag 一致。
 
 ## 8. 下载回验（不要跳过）
 
-发布完把资产下载回来，确认用户拿到的就是你以为的东西：
+发布完把资产下载回来，确认用户拿到的就是你以为的东西，并顺带校验构建溯源证明：
 
 ```bash
-gh release download 0.2.0 --pattern 'main.js' --pattern 'manifest.json' \
+gh release download 0.3.1 --pattern 'main.js' --pattern 'manifest.json' --pattern 'styles.css' \
   --repo wozoulesky/dsh-obsidian --dir /tmp/relverify
 cmp /tmp/relverify/main.js main.js && echo "字节一致"
 python3 -c "import json;print(json.load(open('/tmp/relverify/manifest.json'))['version'])"
+gh attestation verify /tmp/relverify/main.js --repo wozoulesky/dsh-obsidian
 ```
 
 `gh release view` 确认状态：
 
 ```bash
-gh release view 0.2.0 --json tagName,isDraft,isPrerelease,assets \
+gh release view 0.3.1 --json tagName,isDraft,isPrerelease,assets \
   -q '"draft=\(.isDraft) prerelease=\(.isPrerelease)", (.assets[] | .name)'
 ```
 
@@ -179,9 +188,8 @@ vault 的 `.obsidian/plugins/dsh-bridge/`，再在 Obsidian 里启用。
 判断产物是否含新代码，用 className（`dsh-msg-command`）、i18n key 等**字符串字面量**，
 不要用函数名/常量名。
 
-**CI 的「产物与仓库不一致」提示不阻断**
-`.github/workflows/ci.yml` 里那步 `continue-on-error: true`，日常分支产物领先属预期。
-所以**发版提交上这条提示必须是「一致」**；若仍提示不一致，说明第 5 步漏了。
+**日常 CI 的「产物与仓库不一致」提示不阻断，但发版 workflow 会硬阻断**
+`.github/workflows/ci.yml` 里那步 `continue-on-error: true`，日常分支产物领先属预期；而 `.github/workflows/release.yml` 会在 tag 触发时严格执行 `git diff --quiet -- main.js`，若第 5 步漏了提交最新 `main.js` 会直接失败阻断发版。
 
 **单测只覆盖到哪**
 `chatView` 自身的 DOM 组装、流式缓存复用没有自动化测试（当前环境无 DOM 库，
@@ -201,7 +209,8 @@ vault 的 `.obsidian/plugins/dsh-bridge/`，再在 Obsidian 里启用。
 [ ] 产物含新代码（用 className 等字面量验证）
 [ ] 三处版本号一致；tag 附注信息已写
 [ ] git push origin master 且 git push origin <tag>
-[ ] gh release create 带 main.js + manifest.json，title 不带 v
-[ ] gh release view 确认 draft=false prerelease=false
-[ ] 下载回验 cmp 字节一致
+[ ] 等待 .github/workflows/release.yml 跑绿（自动产出 main.js / manifest.json / styles.css 与构建溯源证明）
+[ ] 用 gh release edit <tag> --notes-file /tmp/relnotes.md 替换为用户视角发版说明
+[ ] gh release view 确认 draft=false prerelease=false 且资产齐全
+[ ] 下载回验 cmp 字节一致 + gh attestation verify 通过
 ```
