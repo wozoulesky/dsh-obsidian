@@ -1,0 +1,121 @@
+name: Release
+
+# 由纯 SemVer tag（如 0.3.1，不带 v 前缀）触发：
+# 校验版本号一致性、运行全套门禁与双次可复现构建、为发布资产生成构建溯源证明，并创建 GitHub Release。
+on:
+  push:
+    tags:
+      - "[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: 校验 tag 与 manifest.json / package.json / versions.json 版本一致
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.TAG_NAME || "";
+            if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(tag)) {
+              console.error("Invalid SemVer tag (must not carry v prefix):", tag);
+              process.exit(1);
+            }
+            const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const versions = JSON.parse(fs.readFileSync("versions.json", "utf8"));
+            if (manifest.version !== tag) {
+              console.error(`manifest.json version (${manifest.version}) !== tag (${tag})`);
+              process.exit(1);
+            }
+            if (pkg.version !== tag) {
+              console.error(`package.json version (${pkg.version}) !== tag (${tag})`);
+              process.exit(1);
+            }
+            if (!Object.prototype.hasOwnProperty.call(versions, tag)) {
+              console.error(`versions.json is missing entry for tag ${tag}`);
+              process.exit(1);
+            }
+            if (versions[tag] !== manifest.minAppVersion) {
+              console.error(`versions.json[${tag}] (${versions[tag]}) !== manifest.minAppVersion (${manifest.minAppVersion})`);
+              process.exit(1);
+            }
+            console.log(`Version verified: ${tag} (minAppVersion ${manifest.minAppVersion})`);
+          '
+
+      - name: 安装依赖（严格按 lockfile）
+        run: npm ci
+
+      - name: Lint（与社区审核同源规则）
+        run: npm run lint
+
+      - name: 单元测试
+        run: npm test
+
+      - name: 类型检查 + 构建（含双次构建字节可复现校验）
+        run: |
+          npm run build
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const h1 = crypto.createHash("sha256").update(fs.readFileSync("main.js")).digest("hex");
+            fs.writeFileSync("/tmp/release-build-1.sha", h1 + "\n");
+            console.log("build-1 sha256:", h1);
+          '
+          npm run build
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const h1 = fs.readFileSync("/tmp/release-build-1.sha", "utf8").trim();
+            const h2 = crypto.createHash("sha256").update(fs.readFileSync("main.js")).digest("hex");
+            console.log("build-2 sha256:", h2);
+            if (h1 !== h2) {
+              console.error("Reproducibility mismatch:", h1, "!==", h2);
+              process.exit(1);
+            }
+          '
+
+      - name: 校验发布资产与仓库提交产物（信息性）
+        continue-on-error: true
+        run: |
+          if git diff --quiet -- main.js; then
+            echo "✅ main.js 与仓库内提交版本一致"
+          else
+            echo "::notice title=main.js 与仓库内提交版本不一致::Release 将上传本次 CI 刚构建并通过溯源证明的 main.js。"
+          fi
+
+      - name: 生成构建溯源证明（Artifact Attestation）
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            main.js
+            manifest.json
+            styles.css
+
+      - name: 创建 GitHub Release 并上传资产
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          extra_args=()
+          if [[ "$TAG_NAME" == *-* ]]; then
+            extra_args+=(--prerelease)
+          fi
+          gh release create "$TAG_NAME" main.js manifest.json styles.css \
+            --title "$TAG_NAME" \
+            --generate-notes \
+            --verify-tag \
+            "${extra_args[@]}"
