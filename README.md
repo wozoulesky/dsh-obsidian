@@ -12,7 +12,7 @@ Most Obsidian ↔ agent bridges wrap a web UI or shell out to a CLI. This one is
 - **Inline edit with a word-level diff** — select text, give an instruction, review the diff, apply; `Cmd+Z` undoes it.
 - **Approvals land where you are** — DSH's write/exec confirmations and its questions appear inside the panel, no window switching, and they survive a reconnect.
 - **Connection diagnosis** — `401` / `404` / connection-refused are translated into an actionable conclusion (Settings → *Diagnose connection*).
-- **Engineered to last** — 790+ unit tests, strict TypeScript build, byte-reproducible artifacts, listed in the community directory.
+- **Engineered to last** — 800+ unit tests, strict TypeScript build, byte-reproducible artifacts, listed in the community directory.
 
 The plugin is a client, not a runtime: it needs a local DSH to talk to (see Prerequisites). If something looks wrong, the diagnose button will tell you which of the two it is.
 
@@ -116,13 +116,16 @@ npm test       # unit tests
 
 | DSH version line | Plugin version | Status |
 | --- | --- | --- |
-| **0.2.3 line** (audited on `0.2.3-alpha.4`) | 0.3.0+ | ✅ **Forward-compatible** (not yet live-tested on a 0.2.3 desktop app): automatic fallback between `models/catalog` and `session/modelCatalog`; auth and WS mux protocol remain compatible |
+| **0.3.0 line** (verified on `0.3.0-rc.1`) | 0.3.1+ | ✅ **Verified end-to-end in Obsidian 1.15.1** (2026-12-12): zero-command port discovery & hot-switch onto ephemeral DSH ports, Session Format V4 `tool/result` bodies & error states, `subagent` session filtering (`session/list`), `models/catalog` primary endpoint, and cookie reuse without `~/.dsh/.credentials.yaml` `deviceId` churn; `user/message` (`retry` / `user-question-reply`), localized `approval/request` `displayReason`, HTTPS dual cookies, `side` origin filtering, and aligned `ImageAttachmentRef` covered by unit tests |
+| **0.2.3 line** (audited on `0.2.3-alpha.4`) | 0.3.0+ | ✅ **Compatible** (via `models/catalog` primary with automatic `session/modelCatalog` fallback; not separately live-tested on a `0.2.3` desktop binary) |
 | **0.2.2 line** (verified on `0.2.2-rc.5`) | 0.3.0+ | ✅ **Verified end-to-end in Obsidian 1.15.1** (2026-12-06): zero-command port discovery without disk cookies (~0.8s) + live DSH restart auto-hot-switch, batched `projection.changes`, `session/follow` `activate`, streaming chat, scroll-anchored pagination, approvals, diagnosis, inline-edit diff, and live language switching; `ImageAttachmentRef` and `corrupt-record` fallback covered by unit tests |
 | **0.2.0 / 0.2.1 line** (verified on `0.2.0-rc.2`) | 0.1.8+ | ✅ **Verified end-to-end in Obsidian 1.13.7** (2026-10-01): auth, all 18 RPC endpoints, 3 mux streams, @-mentions, approvals, inline-edit diff, and random port auto-detection (Cookie DB + loopback scan). Detailed record: [docs/dsh-0.2-compat-audit-2026-10-01.md](docs/dsh-0.2-compat-audit-2026-10-01.md) |
 | **0.1.5 line** (verified on `0.1.5-rc.1`) | 0.1.6+ (incl. 0.1.7) | ✅ **Verified end-to-end** on a real vault (2026-09-13): streamed output, approvals, inline-edit diff, reconnect |
 | **`dsh web` launch mode** (default port `3080`) | 0.2.0+ | ⚠️ **Not separately end-to-end tested**: uses the same `~/.dsh/.credentials.yaml` auth and RPC/WS protocol as the desktop app, with `19387 / 3080` checked as built-in static candidates. Open an issue if you hit problems |
 | **0.1.2 line** (`0.1.2-rc.1`, `0.1.2`) | 0.1.5+ | ✅ **Supported** via capability probing (automatically drops unsupported 0.1.5 stream fields). Verified at 0.1.5 and kept covered by unit tests |
 | Before 0.1.2 (e.g. `0.1.0-rc.6`) | ≤ 0.1.4 | ❌ **Not supported** — returns 401/404. Upgrade DSH, or stay on plugin 0.1.4 |
-| Newer than 0.2.3 (0.3+) | latest plugin | ⚠️ **Unverified** — DSH evolves endpoints across releases; if the panel breaks after a DSH upgrade, check for a plugin update first |
+| Newer than 0.3.0 (0.3.1+ / 0.4+) | latest plugin | ⚠️ **Unverified** — DSH evolves endpoints and message formats across releases; if the panel breaks after upgrading DSH, check for a plugin update first |
 
-**Direct filesystem access (disclosed for community review):** DSH's browser-session authentication requires reading the signing secret from `~/.dsh/.credentials.yaml` (the DSH process's credentials store, outside the vault). The plugin reads this file **read-only** — it never writes, never logs its contents, and only uses the secret to sign the per-request cookie required by DSH's browser-session API (0.1.2-rc.1 onwards). The vault API cannot reach this path (it is outside the vault root), so Node `fs` is required for this one purpose.
+**Direct filesystem access (disclosed for community review):** The plugin uses Node `fs` strictly **read-only** outside the vault root (vault APIs cannot access these paths), with zero writes, zero telemetry/exfiltration, and zero `child_process` / external commands, for two local-only purposes:
+1. **Authentication (`~/.dsh/.credentials.yaml` / `$DSH_HOME/.credentials.yaml`, or user-configured path):** Reads the local DSH signing secret solely to sign browser-session cookies for localhost RPC/WebSocket requests; never logs or transmits the secret.
+2. **Local port discovery fallback:** Reads Linux `/proc/net/tcp` and `/proc/net/tcp6` (to inspect localhost listening ports without spawning `lsof`/`ss`) and legacy DSH `0.2.1` desktop Chromium `Cookies` / `Network/Cookies` files (under the OS Electron user data directory for `@deepseek-ai/dsh-desktop`) solely to locate the active local DSH port.

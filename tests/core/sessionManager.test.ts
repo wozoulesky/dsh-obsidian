@@ -180,6 +180,41 @@ describe("SessionManager 批4a-3（follow 驱动）", () => {
     expect(manager.sessions.map((s) => s.sessionId)).toEqual(["u2", "u1", "u4", "u3"]);
   });
 
+  it("0.3.0 refresh 过滤掉 subagent 与 side 会话，保留普通会话（undefined）与 rewind", async () => {
+    const { manager } = makeManager({
+      list: async () => ({
+        ok: true,
+        value: {
+          items: [
+            { sessionId: "ordinary-1", updatedAt: 10, running: false, blank: false, cwd: "C:\\vault" },
+            { sessionId: "sub-1", updatedAt: 99, running: true, blank: false, origin: "subagent", cwd: "C:\\vault" },
+            {
+              sessionId: "side-1",
+              updatedAt: 98,
+              running: false,
+              blank: false,
+              origin: "side",
+              cwd: "C:\\vault",
+            },
+            {
+              sessionId: "rewind-1",
+              updatedAt: 20,
+              running: false,
+              blank: false,
+              origin: "rewind",
+              cwd: "C:\\vault",
+              projections: { asOfSeq: 1, values: { title: "回溯会话" } },
+            },
+          ],
+        },
+      }),
+    });
+    await manager.refresh();
+    expect(manager.sessions.map((s) => s.sessionId)).toEqual(["rewind-1", "ordinary-1"]);
+    expect(manager.sessionTitle("rewind-1")).toBe("回溯会话");
+    expect(manager.sessionTitle("sub-1")).toBe("chat.sessionFallback");
+  });
+
   it("newSession 以 vault 为 cwd 创建并返回 id", async () => {
     const created: unknown[] = [];
     const { manager } = makeManager({ create: async (payload) => { created.push(payload); return { ok: true, value: { sessionId: "new-1" } }; } });

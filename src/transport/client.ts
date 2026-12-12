@@ -153,8 +153,8 @@ export interface DshClientOptions {
 
 export class DshClient {
   private readonly stream: RemoteMuxTransport | undefined;
-  /** 记住已探测成功的模型目录端点（0.1.5–0.2.2 为 session/modelCatalog，0.2.3+ 为 models/catalog）；rebind 时清零。 */
-  private modelCatalogEndpoint: "session/modelCatalog" | "models/catalog" | null = null;
+  /** 记住已探测成功的模型目录端点（0.2.3+ 首选 models/catalog，0.1.5–0.2.2 回退 session/modelCatalog）；rebind 时清零。 */
+  private modelCatalogEndpoint: "models/catalog" | "session/modelCatalog" | null = null;
 
   constructor(private opts: DshClientOptions) {
     if (!opts.streamTransport) {
@@ -306,16 +306,16 @@ export class DshClient {
   /* ---- TASK-030 新增端点 ---- */
 
   /**
-   * 模型目录（TASK-030 项 1，兼顾 DSH 0.2.2 与 0.2.3 端点迁移）。
-   * 0.1.5–0.2.2 使用 `session/modelCatalog`，0.2.3 起迁移至 `models/catalog`；
+   * 模型目录（TASK-030 项 1，兼顾 DSH 0.2.3+/0.3.0 与 ≤0.2.2 端点迁移）。
+   * 0.2.3+ 首选 `models/catalog`，0.1.5–0.2.2 不存在时回退至 `session/modelCatalog`；
    * 两者描述符均**没有参数**，args 必须是 `{}`。
    */
   async modelCatalog(): Promise<RpcResult<ModelCatalog>> {
     if (this.modelCatalogEndpoint !== null) {
       return this.call<ModelCatalog>(this.modelCatalogEndpoint, {});
     }
-    const primary = "session/modelCatalog" as const;
-    const fallback = "models/catalog" as const;
+    const primary = "models/catalog" as const;
+    const fallback = "session/modelCatalog" as const;
     try {
       const res = await this.call<ModelCatalog>(primary, {});
       if (res.ok) {

@@ -134,11 +134,11 @@ export class SessionManager {
     return this.deps.t("chat.sessionFallback", { id: s.sessionId.slice(0, 8) });
   }
 
-  /** 拉取会话列表；vault 绑定置顶，其余按 updatedAt 降序。 */
+  /** 拉取会话列表；过滤 subagent / side 内部会话，vault 绑定置顶，其余按 updatedAt 降序。 */
   async refresh(): Promise<void> {
     const res = await this.client.list();
     if (!res.ok) throw new Error(res.error.message);
-    const items = [...res.value.items];
+    const items = res.value.items.filter((s) => s.origin !== "subagent" && s.origin !== "side");
     items.sort((a, b) => {
       const va = this.isVaultBound(a) ? 0 : 1;
       const vb = this.isVaultBound(b) ? 0 : 1;

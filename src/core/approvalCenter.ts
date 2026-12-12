@@ -1,15 +1,18 @@
 import type { DshClient } from "../transport/client";
 import type {
+  ApprovalDisplayReason,
   AskUserQuestionAnswerItem,
   AskUserQuestionItem,
   RemoteEventDownlinkFrame,
 } from "../transport/types";
+import { isObject } from "./narrow";
 
-/** 审批请求的 waterfall request 载荷（线上形状，批 4a-2 核实）。 */
+/** 审批请求的 waterfall request 载荷（线上形状，批 4a-2 核实；0.3.0 新增可选 displayReason）。 */
 interface ApprovalRequestShape {
   toolName: string;
   callId?: string;
   reason?: string;
+  displayReason?: unknown;
 }
 
 /** 提问请求的 waterfall request 载荷（线上形状）。 */
@@ -24,6 +27,19 @@ export interface PendingApproval {
   toolName: string;
   callId?: string;
   reason?: string;
+  displayReason?: ApprovalDisplayReason;
+}
+
+function narrowDisplayReason(value: unknown): ApprovalDisplayReason | undefined {
+  if (!isObject(value)) return undefined;
+  const out: ApprovalDisplayReason = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    if (typeof entry === "string" && entry.trim().length > 0) {
+      out[key] = entry;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 /** 待答提问项：以 eventId 为键。 */
@@ -107,12 +123,14 @@ export class ApprovalCenter {
   private handleWaterfall(frame: Extract<RemoteEventDownlinkFrame, { type: "waterfall" }>): void {
     if (frame.event === "approval/request") {
       const request = frame.request as unknown as ApprovalRequestShape;
+      const displayReason = narrowDisplayReason(request.displayReason);
       this.approvals.set(frame.eventId, {
         eventId: frame.eventId,
         sessionId: frame.agentId,
         toolName: request.toolName,
         callId: request.callId,
         reason: request.reason,
+        ...(displayReason === undefined ? {} : { displayReason }),
       });
       this.notify();
       return;

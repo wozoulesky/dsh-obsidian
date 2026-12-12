@@ -12,7 +12,7 @@
 - **内联编辑带词级 diff**——选中文本、给一句指令、看 diff、应用；`Cmd+Z` 即可撤销。
 - **审批就落在你眼前**——DSH 的写文件/执行确认与追问都在面板内弹出，不用切窗口，断线重连后也不会丢。
 - **连接诊断**——`401` / `404` / 连接被拒会被翻译成一句可执行的结论（设置 →「诊断连接」）。
-- **经得起长期使用**——790+ 个单元测试、TypeScript 严格构建、产物字节可复现、已上架社区插件库。
+- **经得起长期使用**——800+ 个单元测试、TypeScript 严格构建、产物字节可复现、已上架社区插件库。
 
 插件是客户端而非运行时：它需要一个本地 DSH 来对话（见「前置条件」）。出问题时，诊断按钮会告诉你到底是哪一边的问题。
 
@@ -116,13 +116,16 @@ npm test       # 单元测试
 
 | DSH 版本线 | 插件版本 | 状态 |
 | --- | --- | --- |
-| **0.2.3 线**（对照 `0.2.3-alpha.4` 核查） | 0.3.0+ | ✅ **前瞻兼容**（尚未在 0.2.3 桌面端真机实测）：支持 `models/catalog` ↔ `session/modelCatalog` 双路自动回退；认证与 WS 帧协议保持兼容 |
+| **0.3.0 线**（已在 `0.3.0-rc.1` 验证） | 0.3.1+ | ✅ **Obsidian 1.15.1 真机实测通过**（2026-12-12）：零外部命令随机端口探测与热切换、Session Format V4 `tool/result` 正文与失败状态展示、`subagent` 会话过滤（`session/list`）、`models/catalog` 主端点加载，以及 Cookie 复用期间 `~/.dsh/.credentials.yaml` `deviceId` 数量不再增长；`user/message`（`retry` / `user-question-reply`）、`approval/request` 本地化 `displayReason`、HTTPS 双 Cookie、`side` 过滤与对齐后的 `ImageAttachmentRef` 由单测覆盖 |
+| **0.2.3 线**（对照 `0.2.3-alpha.4` 核查） | 0.3.0+ | ✅ **兼容**（默认优先请求 `models/catalog` 并自动回退 `session/modelCatalog`；尚未单独在 0.2.3 桌面端真机实测） |
 | **0.2.2 线**（已在 `0.2.2-rc.5` 验证） | 0.3.0+ | ✅ **Obsidian 1.15.1 真机实测通过**（2026-12-06）：无磁盘 Cookie 端口自动发现（~0.8s）+ DSH 重启自动热切、批量 `projection.changes`、`session/follow` `activate`、流式对话、滚动锚定翻页、审批弹窗、连接诊断、内联编辑 diff、实时切换语言全部实测通过；`ImageAttachmentRef` 与 `corrupt-record` 降级由单测覆盖 |
 | **0.2.0 / 0.2.1 线**（已在 `0.2.0-rc.2` 验证） | 0.1.8+ | ✅ **Obsidian 1.13.7 真机实测通过**（2026-10-01）：认证、18 个 RPC 端点、三条事件流、@提及、审批、内联编辑与随机端口探测（Cookie 库 + 回环扫描）。详细记录见 [docs/dsh-0.2-compat-audit-2026-10-01.md](docs/dsh-0.2-compat-audit-2026-10-01.md) |
 | **0.1.5 线**（已在 `0.1.5-rc.1` 验证） | 0.1.6+（含 0.1.7） | ✅ **真机验收通过**（2026-09-13）：流式输出、审批弹窗、内联编辑 diff、断线重连 |
 | **`dsh web` 启动方式**（默认端口 `3080`） | 0.2.0+ | ⚠️ **未单独端到端实测**：与桌面 App 共用 `~/.dsh/.credentials.yaml` 认证与 RPC/WS 协议，`19387 / 3080` 已作为内置静态候选。遇到问题请提 issue |
 | **0.1.2 线**（`0.1.2-rc.1`、`0.1.2`） | 0.1.5+ | ✅ **支持**：通过能力探测自动忽略服务端不支持的 0.1.5 字段；0.1.5 已真机验收，此后由单测保持 |
 | 0.1.2 之前（如 `0.1.0-rc.6`） | ≤ 0.1.4 | ❌ **不支持**——返回 401/404。请升级 DSH，或继续使用插件 0.1.4 |
-| 比 0.2.3 更新的 DSH（0.3+） | 最新插件 | ⚠️ **未验证**——DSH 迭代频繁，升级 DSH 后面板异常时请先检查插件是否有新版本 |
+| 比 0.3.0 更新的 DSH（0.3.1+ / 0.4+） | 最新插件 | ⚠️ **未验证**——DSH 跨版本会调整端点与消息格式，升级 DSH 后面板异常时请先检查插件是否有新版本 |
 
-**直接文件系统访问（依社区审核要求披露）：** DSH 的 browser-session 认证需要读取签名密钥 `~/.dsh/.credentials.yaml`（DSH 进程的凭据库，位于 vault 之外）。本插件对该文件**只读**——绝不写入、绝不记录其内容，仅用该密钥签发 DSH 的 browser-session API（0.1.2-rc.1 起）所需的每请求 cookie。vault API 无法访问该路径（在 vault 根目录之外），因此这一处必须使用 Node `fs`。
+**直接文件系统访问（依社区审核要求披露）：** 插件仅在两类本地场景使用 Node `fs` 访问 vault 根目录之外的路径（vault API 无法越过根目录）；全部为**严格只读**、不写盘、不外传、零 `child_process` 外部命令调用：
+1. **本地鉴权（`~/.dsh/.credentials.yaml` / `$DSH_HOME/.credentials.yaml` 或设置中的自定义路径）：** 仅读取签名密钥用于为本机回环 RPC/WebSocket 请求签发 browser-session cookie，绝不写入、绝不记录或上传密钥内容。
+2. **本地端口发现回退：** 仅在自动定位本机 DSH 端口时只读 Linux `/proc/net/tcp` 与 `/proc/net/tcp6`（无需派生 `lsof`/`ss`），以及兼容旧版 DSH `0.2.1` 桌面端时只读其 Chromium `Cookies` / `Network/Cookies` 文件（位于系统 Electron 用户目录 `@deepseek-ai/dsh-desktop` 下）。

@@ -14,8 +14,8 @@
  * 注意：渲染进程没有 `process` 全局，本文件不得出现裸 `process` 引用（主目录走 os.homedir()，
  * 它在 Windows 上走 GetHomeDirectoryW，不依赖 process.env）。YAML 为简易逐行解析，无第三方依赖。
  *
- * cookie 不落盘、不持久化（每进程内存签名）；credentials 文件变化（mtime）或此前读取失败时自动重读，
- * 覆盖「DSH 重启换 secret」场景。
+ * cookie 不落盘、不持久化（每进程内存缓存，复用窗口内不重签）；credentials 文件 mtime 变化时重读，
+ * 若解析出的 secret 字节未变则保留缓存不重签（防止 DSH 0.3.0 设备账本写盘引发重签循环）。
  */
 
 import { describeUnknown } from "../utils/describe";
@@ -129,8 +129,7 @@ export function decodeBase64Url(text: string): Buffer {
   return decoded;
 }
 
-/** authority = `new URL("http://" + baseUrl).host` 归一（hostname 小写；显式端口保留，默认端口剥离）。 */
-export function authorityOf(baseUrl: string): string {
+function parseHttpUrl(baseUrl: string): URL {
   let url: URL;
   try {
     url = new URL(baseUrl);
@@ -143,7 +142,22 @@ export function authorityOf(baseUrl: string): string {
       `baseUrl must be an http/https address: ${JSON.stringify(baseUrl)}`
     );
   }
-  return url.host;
+  return url;
+}
+
+/** authority = `url.host` 归一（hostname 小写；显式端口保留，默认端口剥离）。 */
+export function authorityOf(baseUrl: string): string {
+  return parseHttpUrl(baseUrl).host;
+}
+
+/**
+ * 签名所使用的 audience 列表：
+ * - `http://`：单枚 `url.host`；
+ * - `https://`：同时签发 `url.origin`（DSH 0.3.0 原生 TLS 口径）与 `url.host`（反向代理 / 旧版口径）。
+ */
+export function audiencesOf(baseUrl: string): string[] {
+  const url = parseHttpUrl(baseUrl);
+  return url.protocol === "https:" ? [url.origin, url.host] : [url.host];
 }
 
 /** cookie 名：`dsh-auth-` + base64url(sha256(authority))。 */
@@ -176,9 +190,16 @@ export function signCookie(payload: CookiePayload, secretKey: Buffer): string {
  * 而 `cookieMaxAgeDays` 是部署方可配置的（官方 schema `z.natural().min(1).default(30)`），
  * 插件无法感知该配置。取严格小于任何合法配置最小值（1 天）的 12 小时，保证任何合法
  * 部署下签名都不会被 maxAge 校验拒绝（结构性 401）。
- * cookie 每次请求重签、不落盘，短寿命无代价。
  */
 export const COOKIE_LIFETIME_MS = 12 * 60 * 60 * 1000;
+
+/**
+ * 内存缓存 Cookie 的复用窗口：6 小时（Cookie 生命期的一半）。
+ *
+ * 0.3.0 起服务端每次看到新签名的无 nonce v1 Cookie 都会往 `~/.dsh/.credentials.yaml`
+ * 追加一条设备记录；窗口内复用同一签名可避免刷出大量幽灵设备与 mtime 抖动循环。
+ */
+export const COOKIE_REUSE_WINDOW_MS = COOKIE_LIFETIME_MS / 2;
 
 export interface DshCookieAuthOptions {
   /** DSH web 根地址（如 http://127.0.0.1:3080）。authority 取其 host:port。 */
@@ -311,24 +332,26 @@ export function defaultCredentialsPath(homedir?: () => string, dshHome?: string)
 /**
  * DSH browser-session cookie 认证器。
  *
- * 惰性读取 + 失败自动重读：首次取 cookie 时读 credentials 文件并缓存 secret；
- * 之后每次签名前检查文件 mtime，若变化（DSH 重启换 secret）或此前读取失败则重读。
- * cookieHeader() 返回完整 `Cookie` 请求头值：`dsh-auth-...=v1.<body>.<sig>`。
+ * 惰性读取 + 失败自动重读 + 复用缓存：首次取 cookie 时读 credentials 文件并缓存 secret 与签名；
+ * mtime 变化时重读，仅当 secret 字节真正变化（或缓存超窗 / 时钟回拨）时重新签发。
+ * cookieHeader() 返回完整 `Cookie` 请求头值（`http://` 单枚；`https://` 含 origin 与 host 两枚）。
  */
 export class DshCookieAuth {
-  private readonly authority: string;
+  private readonly audiences: string[];
   private readonly readFile: () => Promise<string>;
   private readonly readMtime: () => Promise<number>;
   private readonly now: () => number;
 
   private secret: Buffer | undefined;
+  private cachedHeader: string | undefined;
+  private cachedIssuedAt: number | undefined;
   private fileMtimeMs: number | undefined;
   private lastReadFailed = false;
   private lastError: DshAuthError | undefined;
   private refreshInFlight: Promise<void> | undefined;
 
   constructor(opts: DshCookieAuthOptions) {
-    this.authority = authorityOf(opts.baseUrl);
+    this.audiences = audiencesOf(opts.baseUrl);
     this.now = opts.nowMs ?? (() => Date.now());
     const fs = loadFs();
     if (opts.readCredentialsFile) {
@@ -398,12 +421,20 @@ export class DshCookieAuth {
         mtime = 0; // mtime 不可读时仍尝试读内容（内容读取的错误信息更具体）
       }
       const text = await this.readFile();
-      this.secret = extractSecretFromYaml(text);
+      const nextSecret = extractSecretFromYaml(text);
+      const secretChanged = this.secret === undefined || !nextSecret.equals(this.secret);
+      this.secret = nextSecret;
+      if (secretChanged) {
+        this.cachedHeader = undefined;
+        this.cachedIssuedAt = undefined;
+      }
       this.fileMtimeMs = mtime;
       this.lastReadFailed = false;
       this.lastError = undefined;
     } catch (err) {
       this.secret = undefined;
+      this.cachedHeader = undefined;
+      this.cachedIssuedAt = undefined;
       this.lastReadFailed = true;
       this.lastError =
         err instanceof DshAuthError
@@ -456,9 +487,21 @@ export class DshCookieAuth {
   async cookieHeader(): Promise<string> {
     const secret = await this.ensureSecret();
     const issuedAt = this.now();
+    if (
+      this.cachedHeader !== undefined &&
+      this.cachedIssuedAt !== undefined &&
+      issuedAt >= this.cachedIssuedAt &&
+      issuedAt - this.cachedIssuedAt < COOKIE_REUSE_WINDOW_MS
+    ) {
+      return this.cachedHeader;
+    }
     const expiresAt = issuedAt + COOKIE_LIFETIME_MS;
-    const value = signCookie({ version: 1, authority: this.authority, issuedAt, expiresAt }, secret);
-    return `${cookieName(this.authority)}=${value}`;
+    const header = this.audiences
+      .map((aud) => `${cookieName(aud)}=${signCookie({ version: 1, authority: aud, issuedAt, expiresAt }, secret)}`)
+      .join("; ");
+    this.cachedHeader = header;
+    this.cachedIssuedAt = issuedAt;
+    return header;
   }
 
   /** 上一次刷新失败的错误（未失败过为 undefined），供上层 UI 提示「DSH 凭据不可读」。 */

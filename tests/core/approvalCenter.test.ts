@@ -60,6 +60,35 @@ describe("ApprovalCenter（0.1.2-rc.1 waterfall 契约）", () => {
     expect(center.pendingApprovals[0].toolName).toBe("read");
   });
 
+  it("0.3.0 approval/request 收窄 displayReason（仅保留有效非空字符串键值，畸形值忽略）", () => {
+    const { client } = makeClient();
+    const center = new ApprovalCenter(client);
+    center.ingest(
+      waterfall("approval/request", "e-disp", "s1", {
+        toolName: "bash",
+        reason: "raw",
+        displayReason: { en: "Run command", zh: "执行命令", num: 123, empty: "", blank: "   ", arr: ["x"] },
+      })
+    );
+    expect(center.pendingApprovals[0].displayReason).toEqual({ en: "Run command", zh: "执行命令" });
+
+    center.ingest(
+      waterfall("approval/request", "e-bad1", "s1", {
+        toolName: "bash",
+        displayReason: ["not-an-object"],
+      })
+    );
+    expect(center.pendingApprovals[1].displayReason).toBeUndefined();
+
+    center.ingest(
+      waterfall("approval/request", "e-bad2", "s1", {
+        toolName: "bash",
+        displayReason: { num: 42, empty: "" },
+      })
+    );
+    expect(center.pendingApprovals[2].displayReason).toBeUndefined();
+  });
+
   it("question waterfall 入队：questions 原样透传、eventId 为键", () => {
     const { client } = makeClient();
     const center = new ApprovalCenter(client);
