@@ -7,7 +7,7 @@
  * 图片经 vault 选择后按 imageLimits 准入、发送成功清空 / 失败保留。
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DshInputBox, SUGGEST_DEBOUNCE_MS } from "../../src/ui/inputBox";
+import { DshInputBox, SUGGEST_DEBOUNCE_MS, UnsentDraftStore } from "../../src/ui/inputBox";
 import type { SessionView } from "../../src/core/eventFold";
 import type { DshRuntime } from "../../src/main";
 import type { CommandDescriptor } from "../../src/transport/types";
@@ -145,6 +145,7 @@ function fakeRuntime() {
   const runtime = {
     plugin: { app: { vault } },
     i18n: { t: (key: string) => key },
+    unsentDrafts: new UnsentDraftStore(),
   } as unknown as DshRuntime;
   return { runtime, vault };
 }
@@ -161,6 +162,7 @@ function setup(opts: SetupOptions = {}) {
   const runtime = {
     plugin: { app: { vault } },
     i18n: { t: (key: string) => key },
+    unsentDrafts: new UnsentDraftStore(),
   } as unknown as DshRuntime;
   const commands = opts.commands === undefined ? null : opts.commands;
 
@@ -398,6 +400,7 @@ describe("图片附件（TASK-030）", () => {
     return {
       box,
       container,
+      runtime,
       view,
       textarea: container.children[0].children[0],
       chips: container.children[1].children[0],
@@ -738,14 +741,20 @@ describe("图片附件（TASK-030）", () => {
       expect(box.unsentImages).toHaveLength(0);
     }
 
-    // 2. 空闲输入框遇到在途会话降级（maxImagesPerMessage 从 2 降为 1）：不得直接回填超限图片，整批进暂存条；切回 2 图限制后可整批恢复
+    // 2. 空闲输入框遇到在途会话降级（maxImagesPerMessage 从 2 降为 1）：
+    //    不得直接静默回填超限图片，先整批暂存（展示完整正文与可逐张移除的图片 chip）；
+    //    当当前附件栏为空时，允许整批取回编辑区删图调整（同时继续在发送前强校验，未删图前拦截发送）
     {
       let resolveSend!: (ok: boolean) => void;
+      const sentInSubcase2: Array<{ text: string; images: unknown[] }> = [];
       const twoLimit: NonNullable<SessionView["imageLimits"]> = { ...strictOneLimit, maxImagesPerMessage: 2 };
-      const { box, container, view, textarea, chips, attachBtn } = attachSetup(
-        twoLimit,
-        () => new Promise<boolean>((resolve) => (resolveSend = resolve))
-      );
+      const { box, container, view, textarea, chips, attachBtn } = attachSetup(twoLimit, (text, images) => {
+        sentInSubcase2.push({ text, images });
+        if (sentInSubcase2.length === 1) {
+          return new Promise<boolean>((resolve) => (resolveSend = resolve));
+        }
+        return Promise.resolve(true);
+      });
 
       pickMock
         .mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 10 } })
@@ -769,20 +778,63 @@ describe("图片附件（TASK-030）", () => {
       expect(box.unsentDraft).toBe("双图消息");
       expect(box.unsentImages).toHaveLength(2);
       expect(container.children).toHaveLength(3);
+      // 暂存条直接展示完整正文与可移除的图片 chip
+      const draftItem = container.children[2].children[3].children[0];
+      expect(draftItem.children[0].text).toBe("双图消息");
+      expect(draftItem.children[1].children).toHaveLength(2);
 
-      // 仍为 1 张上限时点恢复，整批继续被保护不拆包
-      container.children[2].children[1].dispatch("click");
-      expect(textarea.value).toBe("");
-      expect(chips.children).toHaveLength(0);
-      expect(box.unsentImages).toHaveLength(2);
-
-      // 切回 2 张上限后再点恢复 → 完整恢复双图与正文
-      view.imageLimits = twoLimit;
+      // 仍为 1 张上限且当前附件栏为空时点恢复：完整取回编辑区（不锁死），但直接按 Enter 发送仍被限制拦截
       container.children[2].children[1].dispatch("click");
       expect(textarea.value).toBe("双图消息");
       expect(chips.children).toHaveLength(2);
       expect(box.unsentDraft).toBeNull();
       expect(container.children).toHaveLength(2);
+
+      textarea.pressEnter();
+      await flush();
+      expect(sentInSubcase2).toHaveLength(1); // 超限拦截：未再次调用 onSend
+
+      // 在编辑区删掉一张图后即可正常发送剩余照片与正文
+      chips.children[1].children[1].dispatch("click");
+      expect(chips.children).toHaveLength(1);
+      textarea.pressEnter();
+      await flush();
+      expect(sentInSubcase2).toHaveLength(2);
+      expect(sentInSubcase2[1]).toEqual({ text: "双图消息", images: [expect.objectContaining({ path: "a.png" })] });
+    }
+
+    // 2b. 当前待发区已被新附件 [b.png] 占用时，也可直接在暂存条内删掉超限附件，再点击恢复取回剩余正文
+    {
+      let resolveSend!: (ok: boolean) => void;
+      const { box, container, textarea, chips, attachBtn } = attachSetup(
+        strictOneLimit,
+        () => new Promise<boolean>((resolve) => (resolveSend = resolve))
+      );
+
+      pickMock.mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 10 } });
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("待调整旧图");
+      textarea.pressEnter();
+
+      pickMock.mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "B", byteLength: 10 } });
+      attachBtn.dispatch("click");
+      await flush();
+      resolveSend(false);
+      await flush();
+
+      // 直接在暂存条内移除 a.png 后再恢复 → 只合入正文“待调整旧图”并保留当前选中的 b.png
+      const stashedItem = container.children[2].children[3].children[0];
+      const removeStashedImageBtn = stashedItem.children[1].children[0].children[1];
+      removeStashedImageBtn.dispatch("click");
+      expect(box.unsentImages).toHaveLength(0);
+      expect(box.unsentDraft).toBe("待调整旧图");
+
+      container.children[2].children[1].dispatch("click");
+      expect(textarea.value).toBe("待调整旧图");
+      expect(chips.children).toHaveLength(1);
+      expect(chips.children[0].children[0].text).toContain("b.png");
+      expect(box.unsentDraft).toBeNull();
     }
 
     // 3. 发送前会话限制变严：按 Enter 提交时也应先校验当前 imageLimits 并阻止发给服务端
@@ -810,6 +862,71 @@ describe("图片附件（TASK-030）", () => {
       expect(sent).toHaveLength(0);
       expect(textarea.value).toBe("提交前降级");
       expect(chips.children).toHaveLength(2);
+    }
+  });
+
+  it("关闭输入框/视图后重开：已暂存批次与关闭后才失败的在途提交均不丢失", async () => {
+    // A. 已暂存的草稿经过 dispose() 后，在同一 runtime 重建新 DshInputBox 时自动出现并可恢复
+    {
+      let resolveSend!: (ok: boolean) => void;
+      const { box, container, runtime, textarea, attachBtn } = attachSetup(
+        undefined,
+        () => new Promise<boolean>((resolve) => (resolveSend = resolve))
+      );
+      const longText = "跨关闭保留完整正文—".repeat(8);
+      pickMock.mockResolvedValueOnce({ ok: true, image: { path: "persist.png", mediaType: "image/png", data: "P", byteLength: 5 } });
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type(longText);
+      textarea.pressEnter();
+
+      textarea.type("新草稿");
+      resolveSend(false);
+      await flush();
+      expect(box.unsentDraft).toBe(longText);
+
+      box.dispose();
+      expect(container.children).toHaveLength(2); // 旧 DOM 已摘掉暂存条
+
+      const container2 = new FakeEl();
+      const box2 = new DshInputBox(container2 as unknown as HTMLElement, runtime, () => undefined, async () => true, () => undefined);
+      expect(container2.children).toHaveLength(3);
+      expect(container2.children[2].children[3].children[0].children[0].text).toBe(longText);
+      container2.children[2].children[1].dispatch("click");
+      expect(container2.children[0].children[0].value).toBe(longText);
+      expect(container2.children[1].children[0].children).toHaveLength(1);
+      expect(container2.children[1].children[0].children[0].children[0].text).toContain("persist.png");
+      expect(box2.unsentDraft).toBeNull();
+    }
+
+    // B. 提交尚在途时调用 dispose()，随后重开并最终失败 → 失败正文与图片直接进外部 store 并同步体现在新实例上
+    {
+      let resolveSend!: (ok: boolean) => void;
+      const { box, runtime, textarea, attachBtn } = attachSetup(
+        undefined,
+        () => new Promise<boolean>((resolve) => (resolveSend = resolve))
+      );
+      pickMock.mockResolvedValueOnce({ ok: true, image: { path: "inflight.png", mediaType: "image/png", data: "I", byteLength: 5 } });
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("关窗后失败消息");
+      textarea.pressEnter();
+
+      box.dispose();
+
+      const container2 = new FakeEl();
+      const box2 = new DshInputBox(container2 as unknown as HTMLElement, runtime, () => undefined, async () => true, () => undefined);
+      expect(container2.children).toHaveLength(2);
+
+      resolveSend(false);
+      await flush();
+
+      expect(box2.unsentDraft).toBe("关窗后失败消息");
+      expect(box2.unsentImages).toEqual([expect.objectContaining({ path: "inflight.png" })]);
+      expect(container2.children).toHaveLength(3);
+      container2.children[2].children[1].dispatch("click");
+      expect(container2.children[0].children[0].value).toBe("关窗后失败消息");
+      expect(container2.children[1].children[0].children[0].children[0].text).toContain("inflight.png");
     }
   });
 

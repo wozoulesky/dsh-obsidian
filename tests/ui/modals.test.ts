@@ -9,6 +9,7 @@ import { DshClient } from "../../src/transport/client";
 import { DshCookieAuth, encodeBase64Url } from "../../src/transport/auth";
 import type { RemoteMuxTransport } from "../../src/transport/muxStream";
 import { FALLBACK_IMAGE_LIMITS, type ReadyImage } from "../../src/ui/imageAttach";
+import { UnsentDraftStore } from "../../src/ui/inputBox";
 import type { DshRuntime } from "../../src/main";
 import type { MuxState } from "../../src/transport/muxStream";
 import type { PendingApproval, PendingQuestion } from "../../src/core/approvalCenter";
@@ -1813,6 +1814,118 @@ describe("DshChatView + SessionManager + DshClient 发包前 imageLimits 同步�
         expect(inputInternal.unsentDraft).toBe("/goal 看图");
         expect(inputInternal.unsentImages).toEqual([imgA, imgB]);
         await view.onClose();
+      }
+
+      // 3) 关闭 ChatView 时正在等待凭据，随后放行凭据但因视图已关闭被同步阻断 → 重新打开 ChatView 可立即恢复在途失败草稿与图片
+      {
+        store.applyControlFrame({
+          type: "projection",
+          sessionId: "s1",
+          seq: 5,
+          key: "imageLimits",
+          value: { ...FALLBACK_IMAGE_LIMITS, maxImagesPerMessage: 2 },
+        });
+        const requestsBefore = requests.length;
+        let cookieStarted!: () => void;
+        const cookieStartedPromise = new Promise<void>((r) => (cookieStarted = r));
+        let releaseCookie!: () => void;
+        const client = new DshClient({
+          baseUrl: url,
+          cookieHeader: async () => {
+            cookieStarted();
+            await new Promise<void>((r) => (releaseCookie = r));
+            return "cookie-closed";
+          },
+          streamTransport: fakeStream,
+        });
+        const manager = new SessionManager({
+          client,
+          store,
+          vaultPath: "/vault",
+          settings,
+          t: (k, p) => i18n.t(k, p),
+        });
+        manager.currentId = "s1";
+        vi.spyOn(manager, "refresh").mockResolvedValue(undefined);
+        vi.spyOn(manager, "modelCatalog").mockResolvedValue({
+          ok: true,
+          value: { default: { provider: "p", model: "m" }, routableProviders: [], groups: [], failures: [] },
+        });
+        vi.spyOn(manager, "loadCommands").mockResolvedValue([]);
+
+        const pluginApp = {
+          vault: {
+            on: vi.fn(() => ({})),
+            offref: vi.fn(),
+            getFiles: vi.fn(() => []),
+            getAllFolders: vi.fn(() => []),
+            getAbstractFileByPath: vi.fn(() => null),
+            cachedRead: vi.fn(async () => ""),
+            adapter: { list: vi.fn(async () => ({ files: [], folders: [] })) },
+          },
+          workspace: { on: vi.fn(() => ({})), offref: vi.fn() },
+        };
+        const runtime = {
+          plugin: { app: pluginApp },
+          settings,
+          i18n,
+          muxState: "connected" as const,
+          mux: { serviceDown: false },
+          store,
+          manager,
+          client,
+          unsentDrafts: new UnsentDraftStore(),
+          approvals: { pendingApprovals: [], pendingQuestions: [], onChange: () => () => {} },
+          onConnectionChange: () => () => {},
+          retryConnection: vi.fn(async () => false),
+        } as unknown as DshRuntime;
+
+        const leaf1 = new WorkspaceLeaf() as unknown as { app?: unknown };
+        leaf1.app = pluginApp;
+        const view1 = new DshChatView(leaf1 as never, runtime);
+        await view1.onOpen();
+
+        const textarea1 = (view1.contentEl as unknown as MockElement).findAll("textarea")[0];
+        const inputInternal1 = (
+          view1 as unknown as {
+            input: { pendingImages: ReadyImage[]; renderChips(): void };
+          }
+        ).input;
+        const imgA: ReadyImage = { path: "close-a.png", mediaType: "image/png", data: "CC", byteLength: 10 };
+        inputInternal1.pendingImages = [imgA];
+        inputInternal1.renderChips();
+        textarea1.value = "关窗在途草稿";
+        textarea1.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+
+        await cookieStartedPromise;
+        await view1.onClose();
+        releaseCookie();
+        await vi.waitFor(() => {
+          expect(runtime.unsentDrafts?.batches).toHaveLength(1);
+        });
+        expect(requests).toHaveLength(requestsBefore);
+
+        // 重开全新 ChatView：立即展示暂存草稿与图片，点击恢复即可回到输入框继续编辑发送
+        const leaf2 = new WorkspaceLeaf() as unknown as { app?: unknown };
+        leaf2.app = pluginApp;
+        const view2 = new DshChatView(leaf2 as never, runtime);
+        await view2.onOpen();
+
+        const content2 = view2.contentEl as unknown as MockElement;
+        const restoreBtn = content2.findByClass("dsh-unsent-draft-restore");
+        expect(restoreBtn).toHaveLength(1);
+        restoreBtn[0].dispatch("click");
+
+        const textarea2 = content2.findAll("textarea")[0];
+        const inputInternal2 = (
+          view2 as unknown as {
+            input: { pendingImages: ReadyImage[] };
+          }
+        ).input;
+        expect(textarea2.value).toBe("关窗在途草稿");
+        expect(inputInternal2.pendingImages).toEqual([imgA]);
+        expect(content2.findByClass("dsh-unsent-draft-bar")).toHaveLength(0);
+        await view2.onClose();
       }
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));

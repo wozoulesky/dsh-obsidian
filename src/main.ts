@@ -11,6 +11,7 @@ import { ApprovalCenter, collectBackgroundNotices } from "./core/approvalCenter"
 import { GlobalStreams } from "./core/globalStreams";
 import { InlineEditService } from "./core/inlineEdit";
 import { DshChatView, VIEW_TYPE_DSH_CHAT } from "./ui/chatView";
+import { UnsentDraftStore } from "./ui/inputBox";
 import { InlineEditModal } from "./ui/inlineEditModal";
 import { DshSettingTab } from "./ui/settingsTab";
 import { I18n, loadI18n, resolveEffectiveLanguage } from "./i18n";
@@ -35,6 +36,7 @@ export interface DshRuntime {
   manager: SessionManager;
   approvals: ApprovalCenter;
   inlineEdit: InlineEditService;
+  unsentDrafts?: UnsentDraftStore;
   muxState: MuxState | null;
   /** 启动期后台端口引导是否仍在进行（供聊天视图在冷启动换端口前抑制误报提示）。 */
   bootstrapping?: boolean;
@@ -244,6 +246,7 @@ export default class DshPlugin extends Plugin {
         manager,
         approvals,
         inlineEdit: undefined as unknown as InlineEditService,
+        unsentDrafts: new UnsentDraftStore(),
         muxState: null,
         bootstrapping: true,
         onConnectionChange: (listener) => {
@@ -948,6 +951,7 @@ export default class DshPlugin extends Plugin {
     this.retiredTlsProviders.clear();
     this.globalStreams?.stop();
     this.runtime?.mux?.stop();
+    this.runtime?.unsentDrafts?.clear();
     // 设置面板的逐键写入是防抖的（见 DshSettings.saveDebounced）：卸载时若仍有挂起写入，
     // 必须立刻发起落盘，否则用户最后改的那次设置会随插件一起丢掉。
     // 注意：saveData 是异步的，Obsidian 不会等它完成——这里只能把写请求尽早发出（<300ms 的窗口）。

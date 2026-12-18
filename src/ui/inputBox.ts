@@ -20,9 +20,83 @@ import type { SessionView } from "../core/eventFold";
 /** 联想防抖窗口：窗口内连续输入只保留最后一次查询，避免每次按键都触发 `@` 全库扫描。 */
 export const SUGGEST_DEBOUNCE_MS = 120;
 
-interface StashedDraftBatch {
+export interface StashedDraftBatch {
   text: string;
   images: ReadyImage[];
+}
+
+/**
+ * 托管在视图生命周期之外（挂于 `DshRuntime`）的未发送/失败草稿暂存区：
+ * 关闭聊天面板再重开、或在途提交在面板关闭后才被阻断/失败，正文与图片均保留，直到用户恢复/忽略或插件卸载。
+ */
+export class UnsentDraftStore {
+  private items: StashedDraftBatch[] = [];
+  private listeners = new Set<() => void>();
+
+  get batches(): readonly StashedDraftBatch[] {
+    return this.items;
+  }
+
+  get isEmpty(): boolean {
+    return this.items.length === 0;
+  }
+
+  push(batch: StashedDraftBatch): void {
+    this.items.push({ text: batch.text, images: [...batch.images] });
+    this.notify();
+  }
+
+  replaceAll(next: readonly StashedDraftBatch[]): void {
+    this.items = next.map((b) => ({ text: b.text, images: [...b.images] }));
+    this.notify();
+  }
+
+  removeImage(batchIndex: number, imageIndex: number): void {
+    const batch = this.items[batchIndex];
+    if (!batch) return;
+    if (imageIndex < 0 || imageIndex >= batch.images.length) return;
+    batch.images.splice(imageIndex, 1);
+    if (batch.text.length === 0 && batch.images.length === 0) {
+      this.items.splice(batchIndex, 1);
+    }
+    this.notify();
+  }
+
+  clear(): void {
+    if (this.items.length === 0) return;
+    this.items = [];
+    this.notify();
+  }
+
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notify(): void {
+    for (const listener of Array.from(this.listeners)) {
+      listener();
+    }
+  }
+}
+
+const FALLBACK_DRAFT_STORES = new WeakMap<object, UnsentDraftStore>();
+
+export function resolveUnsentDraftStore(runtime: DshRuntime | undefined): UnsentDraftStore {
+  if (runtime?.unsentDrafts instanceof UnsentDraftStore) {
+    return runtime.unsentDrafts;
+  }
+  if (runtime && typeof runtime === "object") {
+    let store = FALLBACK_DRAFT_STORES.get(runtime);
+    if (!store) {
+      store = new UnsentDraftStore();
+      FALLBACK_DRAFT_STORES.set(runtime, store);
+    }
+    return store;
+  }
+  return new UnsentDraftStore();
 }
 
 /**
@@ -51,8 +125,8 @@ export class DshInputBox {
   private addBtn?: HTMLButtonElement;
   /** 已渲染的 chip 数量：为 0 且无待清理项时完全不碰 DOM（也避免无谓的 empty()）。 */
   private renderedChips = 0;
-  /** 发送失败且无法直接回填（输入框已占用或超出当前会话 imageLimits）时，按提交批次原子暂存 {文本, 图片}。 */
-  private stashedBatches: StashedDraftBatch[] = [];
+  private draftStoreRef: UnsentDraftStore | null = null;
+  private draftStoreUnsub: (() => void) | null = null;
   private draftBarEl: HTMLElement | null = null;
   private disposed = false;
   /** IME 组合输入中（compositionstart → true，compositionend → false）：此期间 Enter 归输入法。 */
@@ -96,9 +170,15 @@ export class DshInputBox {
       vault.on("rename", invalidate),
       vault.on("modify", invalidate),
     ];
+    this.draftStoreUnsub = this.draftStore.onChange(() => {
+      if (!this.disposed) this.renderStashedDraft();
+    });
+    if (this.hasStashedDraft()) {
+      this.renderStashedDraft();
+    }
   }
 
-  /** view 关闭时调用：取消挂起的联想查询、注销 vault 订阅并释放提及缓存与弹层。 */
+  /** view 关闭时调用：取消挂起的联想查询、注销 vault 与草稿监听并清理当前 DOM；跨视图暂存草稿保留在 UnsentDraftStore 中。 */
   dispose(): void {
     this.disposed = true;
     if (this.suggestTimer !== null) {
@@ -109,10 +189,12 @@ export class DshInputBox {
     for (const ref of this.mentionEventRefs) vault.offref(ref);
     this.mentionEventRefs = [];
     this.mentionIndex.invalidate();
+    this.draftStoreUnsub?.();
+    this.draftStoreUnsub = null;
     this.pendingImages = [];
-    this.renderChips(); // 同步清掉 chip（视图销毁前不留悬空 UI）
-    this.stashedBatches = [];
-    this.renderStashedDraft();
+    this.renderChips(); // 同步清掉 DOM 中的已选 chip，同时保留外部 draftStore 里的未发草稿以供重开恢复
+    this.draftBarEl?.remove();
+    this.draftBarEl = null;
     this.closeSuggest();
   }
 
@@ -120,44 +202,54 @@ export class DshInputBox {
     this.textarea.focus();
   }
 
+  private get draftStore(): UnsentDraftStore {
+    if (!this.draftStoreRef) {
+      this.draftStoreRef = resolveUnsentDraftStore(this.runtime);
+    }
+    return this.draftStoreRef;
+  }
+
   private currentImageLimits(): ImageAttachmentLimits {
     return this.getView()?.imageLimits ?? FALLBACK_IMAGE_LIMITS;
   }
 
   private hasStashedDraft(): boolean {
-    return this.stashedBatches.length > 0;
+    return !this.draftStore.isEmpty;
   }
 
   /** 当前暂存的未发送草稿文本（仅暂存图片时为空串，无任何暂存项时为 null）。 */
   get unsentDraft(): string | null {
-    if (this.stashedBatches.length === 0) return null;
-    const texts = this.stashedBatches.map((b) => b.text).filter((t) => t.length > 0);
+    const batches = this.draftStore.batches;
+    if (batches.length === 0) return null;
+    const texts = batches.map((b) => b.text).filter((t) => t.length > 0);
     return texts.length > 0 ? texts.join("\n") : "";
   }
 
   /** 当前暂存的未发送草稿图片批次。 */
   get unsentImages(): readonly ReadyImage[] {
-    return this.stashedBatches.flatMap((b) => b.images);
+    return this.draftStore.batches.flatMap((b) => b.images);
   }
 
   /**
-   * 按提交批次原子恢复暂存的未发送草稿：
-   * - 单批内的 {文本, 图片} 作为不可拆分的整体校验当前会话 imageLimits；
-   * - 若某批图片无法完整放入当前待发区（例如已有其它新附件占满名额，或新会话限制更严），
-   *   则该批及后续批次整体保留在暂存区并弹出限制提示，绝不出现“旧文字配错新图片”的拆包状态。
+   * 按提交批次恢复暂存的未发送草稿：
+   * - 若当前待发区已有其它图片且与暂存批次合计超限，整批保留在暂存区并提示，绝不把旧文字混配到新图片上；
+   * - 若当前待发区没有任何图片（无混配风险），即使暂存批次本身因会话限制收紧而超限，也整批取回编辑区（附超限提示）
+   *   供用户直接编辑正文或逐张移除图片，杜绝草稿被锁死；实际发送前仍严格校验当前会话 imageLimits。
    */
   restoreUnsentDraft(): void {
-    if (!this.hasStashedDraft()) return;
+    const currentBatches = this.draftStore.batches;
+    if (currentBatches.length === 0) return;
     const limits = this.currentImageLimits();
     let workingImages = [...this.pendingImages];
     const restoredTexts: string[] = [];
     const prependedImages: ReadyImage[] = [];
     const remainingBatches: StashedDraftBatch[] = [];
     let blockedRejection: ImageRejection | null = null;
+    let overLimitRestoredWarning: ImageRejection | null = null;
 
-    for (const batch of this.stashedBatches) {
+    for (const batch of currentBatches) {
       if (blockedRejection !== null) {
-        remainingBatches.push(batch);
+        remainingBatches.push({ text: batch.text, images: [...batch.images] });
         continue;
       }
       const rejection =
@@ -165,8 +257,18 @@ export class DshInputBox {
           ? validateImageBatch(workingImages, batch.images, limits)
           : null;
       if (rejection !== null) {
+        if (workingImages.length > 0) {
+          blockedRejection = rejection;
+          remainingBatches.push({ text: batch.text, images: [...batch.images] });
+          continue;
+        }
+        overLimitRestoredWarning = rejection;
+        if (batch.text.length > 0) {
+          restoredTexts.push(batch.text);
+        }
+        prependedImages.push(...batch.images);
+        workingImages = [...prependedImages];
         blockedRejection = rejection;
-        remainingBatches.push(batch);
         continue;
       }
       if (batch.text.length > 0) {
@@ -191,10 +293,10 @@ export class DshInputBox {
       this.renderChips();
     }
 
-    this.stashedBatches = remainingBatches;
-    this.renderStashedDraft();
-    if (blockedRejection !== null) {
-      new Notice(formatImageRejection(blockedRejection, limits, (k, p) => this.runtime.i18n.t(k, p)));
+    this.draftStore.replaceAll(remainingBatches);
+    const noticeRejection = overLimitRestoredWarning ?? blockedRejection;
+    if (noticeRejection !== null) {
+      new Notice(formatImageRejection(noticeRejection, limits, (k, p) => this.runtime.i18n.t(k, p)));
     }
     this.textarea.focus();
   }
@@ -322,7 +424,7 @@ export class DshInputBox {
         console.error("[dsh-bridge] 发送回调异常:", err);
         ok = false;
       }
-      if (!this.disposed && !ok) {
+      if (!ok) {
         this.recoverFailedSubmission(rawText, sentImages);
       }
       return;
@@ -413,6 +515,16 @@ export class DshInputBox {
   }
 
   private recoverFailedSubmission(rawText: string, sentImages: ReadyImage[]): void {
+    const normalizedText = rawText.trim().length > 0 ? rawText : "";
+    if (this.disposed) {
+      if (normalizedText.length > 0 || sentImages.length > 0) {
+        this.draftStore.push({
+          text: normalizedText,
+          images: [...sentImages],
+        });
+      }
+      return;
+    }
     const inputOccupied = this.textarea.value.length > 0 || this.pendingImages.length > 0;
     const limits = this.currentImageLimits();
     const directRejection =
@@ -433,27 +545,26 @@ export class DshInputBox {
       return;
     }
 
-    const normalizedText = rawText.trim().length > 0 ? rawText : "";
     if (normalizedText.length > 0 || sentImages.length > 0) {
-      this.stashedBatches.push({
+      this.draftStore.push({
         text: normalizedText,
         images: [...sentImages],
       });
-      this.renderStashedDraft();
     }
   }
 
   private renderStashedDraft(): void {
     this.draftBarEl?.remove();
     this.draftBarEl = null;
-    if (!this.hasStashedDraft()) return;
-    const rawCombined = this.stashedBatches
+    if (this.disposed || !this.hasStashedDraft()) return;
+    const batches = this.draftStore.batches;
+    const rawCombined = batches
       .map((b) => b.text)
       .filter((t) => t.length > 0)
       .join(" ");
     const compact = rawCombined.replace(/\s+/gu, " ").trim();
     const textPart = compact.length > 48 ? `${compact.slice(0, 48)}…` : compact;
-    const imageCount = this.stashedBatches.reduce((sum, b) => sum + b.images.length, 0);
+    const imageCount = batches.reduce((sum, b) => sum + b.images.length, 0);
     const imgPart =
       imageCount > 0 ? this.runtime.i18n.t("chat.imageCount", { count: imageCount }) : "";
     const preview = textPart && imgPart ? `${textPart} (${imgPart})` : textPart || imgPart;
@@ -476,8 +587,29 @@ export class DshInputBox {
       attr: { type: "button" },
     });
     dismissBtn.addEventListener("click", () => {
-      this.stashedBatches = [];
-      this.renderStashedDraft();
+      this.draftStore.clear();
+    });
+    const detailsEl = bar.createDiv({ cls: "dsh-unsent-draft-details" });
+    batches.forEach((batch, batchIndex) => {
+      const itemEl = detailsEl.createDiv({ cls: "dsh-unsent-draft-item" });
+      if (batch.text.length > 0) {
+        itemEl.createDiv({ cls: "dsh-unsent-draft-fulltext", text: batch.text });
+      }
+      if (batch.images.length > 0) {
+        const chipsWrap = itemEl.createDiv({ cls: "dsh-unsent-draft-chips" });
+        batch.images.forEach((image, imageIndex) => {
+          const chip = chipsWrap.createSpan({ cls: "dsh-attach-chip dsh-unsent-draft-chip" });
+          chip.createSpan({ text: `${image.path} (${formatBytes(image.byteLength)})` });
+          const removeBtn = chip.createEl("button", {
+            cls: "dsh-attach-remove dsh-unsent-draft-image-remove",
+            text: "✕",
+            attr: { type: "button" },
+          });
+          removeBtn.addEventListener("click", () => {
+            this.draftStore.removeImage(batchIndex, imageIndex);
+          });
+        });
+      }
     });
     this.draftBarEl = bar;
   }
