@@ -398,6 +398,7 @@ describe("图片附件（TASK-030）", () => {
     return {
       box,
       container,
+      view,
       textarea: container.children[0].children[0],
       chips: container.children[1].children[0],
       attachBtn: container.children[1].children[1],
@@ -677,6 +678,138 @@ describe("图片附件（TASK-030）", () => {
       expect(textarea.value).toBe("新文字");
       expect(chips.children).toHaveLength(1);
       expect(chips.children[0].children[0].text).toContain("only.png");
+    }
+  });
+
+  it("恢复草稿原子性与 imageLimits 校验：不拆包混配文字图片，也不在空闲回填或重发时绕过限制", async () => {
+    const strictOneLimit: NonNullable<SessionView["imageLimits"]> = {
+      maxImageBytes: 1024,
+      maxImagesPerMessage: 1,
+      maxMessageImageBytes: 4096,
+      maxImagePixels: 1000,
+      maxImageDimension: 1000,
+      mediaTypes: ["image/png"],
+    };
+
+    // 1. maxImagesPerMessage=1：带 a.png 的“描述 A”失败时用户已选 b.png -> 点击恢复不得拆出文字“描述 A”配 b.png；删掉 b.png 后才整批还原
+    {
+      let resolveSend!: (ok: boolean) => void;
+      const { box, container, textarea, chips, attachBtn } = attachSetup(
+        strictOneLimit,
+        () => new Promise<boolean>((resolve) => (resolveSend = resolve))
+      );
+
+      pickMock.mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 10 } });
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("描述 A");
+      textarea.pressEnter();
+
+      pickMock.mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "B", byteLength: 10 } });
+      attachBtn.dispatch("click");
+      await flush();
+      expect(chips.children).toHaveLength(1);
+
+      resolveSend(false);
+      await flush();
+
+      expect(textarea.value).toBe("");
+      expect(chips.children).toHaveLength(1);
+      expect(chips.children[0].children[0].text).toContain("b.png");
+      expect(box.unsentDraft).toBe("描述 A");
+      expect(box.unsentImages).toEqual([expect.objectContaining({ path: "a.png" })]);
+
+      // 点击恢复：b.png 占用唯一名额 → 整批保留，绝不能把“描述 A”塞进 textarea 却把 a.png 留在暂存区
+      container.children[2].children[1].dispatch("click");
+      expect(textarea.value).toBe("");
+      expect(chips.children).toHaveLength(1);
+      expect(chips.children[0].children[0].text).toContain("b.png");
+      expect(box.unsentDraft).toBe("描述 A");
+      expect(box.unsentImages).toEqual([expect.objectContaining({ path: "a.png" })]);
+
+      // 用户主动移除 b.png 后再点恢复 → “描述 A” 与 a.png 作为整体恢复
+      chips.children[0].children[1].dispatch("click");
+      expect(chips.children).toHaveLength(0);
+      container.children[2].children[1].dispatch("click");
+      expect(textarea.value).toBe("描述 A");
+      expect(chips.children).toHaveLength(1);
+      expect(chips.children[0].children[0].text).toContain("a.png");
+      expect(box.unsentDraft).toBeNull();
+      expect(box.unsentImages).toHaveLength(0);
+    }
+
+    // 2. 空闲输入框遇到在途会话降级（maxImagesPerMessage 从 2 降为 1）：不得直接回填超限图片，整批进暂存条；切回 2 图限制后可整批恢复
+    {
+      let resolveSend!: (ok: boolean) => void;
+      const twoLimit: NonNullable<SessionView["imageLimits"]> = { ...strictOneLimit, maxImagesPerMessage: 2 };
+      const { box, container, view, textarea, chips, attachBtn } = attachSetup(
+        twoLimit,
+        () => new Promise<boolean>((resolve) => (resolveSend = resolve))
+      );
+
+      pickMock
+        .mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 10 } })
+        .mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "B", byteLength: 10 } });
+      attachBtn.dispatch("click");
+      await flush();
+      attachBtn.dispatch("click");
+      await flush();
+      expect(chips.children).toHaveLength(2);
+
+      textarea.type("双图消息");
+      textarea.pressEnter();
+
+      // 发送在途切到只有 1 张上限的会话
+      view.imageLimits = strictOneLimit;
+      resolveSend(false);
+      await flush();
+
+      expect(textarea.value).toBe("");
+      expect(chips.children).toHaveLength(0);
+      expect(box.unsentDraft).toBe("双图消息");
+      expect(box.unsentImages).toHaveLength(2);
+      expect(container.children).toHaveLength(3);
+
+      // 仍为 1 张上限时点恢复，整批继续被保护不拆包
+      container.children[2].children[1].dispatch("click");
+      expect(textarea.value).toBe("");
+      expect(chips.children).toHaveLength(0);
+      expect(box.unsentImages).toHaveLength(2);
+
+      // 切回 2 张上限后再点恢复 → 完整恢复双图与正文
+      view.imageLimits = twoLimit;
+      container.children[2].children[1].dispatch("click");
+      expect(textarea.value).toBe("双图消息");
+      expect(chips.children).toHaveLength(2);
+      expect(box.unsentDraft).toBeNull();
+      expect(container.children).toHaveLength(2);
+    }
+
+    // 3. 发送前会话限制变严：按 Enter 提交时也应先校验当前 imageLimits 并阻止发给服务端
+    {
+      const twoLimit: NonNullable<SessionView["imageLimits"]> = { ...strictOneLimit, maxImagesPerMessage: 2 };
+      const sent: unknown[] = [];
+      const { view, textarea, chips, attachBtn } = attachSetup(twoLimit, async (text, images) => {
+        sent.push({ text, images });
+        return true;
+      });
+
+      pickMock
+        .mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 10 } })
+        .mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "B", byteLength: 10 } });
+      attachBtn.dispatch("click");
+      await flush();
+      attachBtn.dispatch("click");
+      await flush();
+
+      view.imageLimits = strictOneLimit;
+      textarea.type("提交前降级");
+      textarea.pressEnter();
+      await flush();
+
+      expect(sent).toHaveLength(0);
+      expect(textarea.value).toBe("提交前降级");
+      expect(chips.children).toHaveLength(2);
     }
   });
 

@@ -12,6 +12,11 @@ import type { SessionView } from "../core/eventFold";
 /** 联想防抖窗口：窗口内连续输入只保留最后一次查询，避免每次按键都触发 `@` 全库扫描。 */
 export const SUGGEST_DEBOUNCE_MS = 120;
 
+interface StashedDraftBatch {
+  text: string;
+  images: ReadyImage[];
+}
+
 /**
  * 多行输入框 + `/` 与 `@` 联想弹层 + 图片附件 + Shift+Tab 计划模式切换。
  *
@@ -38,9 +43,8 @@ export class DshInputBox {
   private addBtn?: HTMLButtonElement;
   /** 已渲染的 chip 数量：为 0 且无待清理项时完全不碰 DOM（也避免无谓的 empty()）。 */
   private renderedChips = 0;
-  /** 发送失败时输入框或附件栏已被新草稿占用：原子暂存未发送文本与图片批次，既不覆盖/污染新草稿也不丢旧内容与附件。 */
-  private stashedText: string | null = null;
-  private stashedImages: ReadyImage[] = [];
+  /** 发送失败且无法直接回填（输入框已占用或超出当前会话 imageLimits）时，按提交批次原子暂存 {文本, 图片}。 */
+  private stashedBatches: StashedDraftBatch[] = [];
   private draftBarEl: HTMLElement | null = null;
   private disposed = false;
   /** IME 组合输入中（compositionstart → true，compositionend → false）：此期间 Enter 归输入法。 */
@@ -99,8 +103,7 @@ export class DshInputBox {
     this.mentionIndex.invalidate();
     this.pendingImages = [];
     this.renderChips(); // 同步清掉 chip（视图销毁前不留悬空 UI）
-    this.stashedText = null;
-    this.stashedImages = [];
+    this.stashedBatches = [];
     this.renderStashedDraft();
     this.closeSuggest();
   }
@@ -109,65 +112,97 @@ export class DshInputBox {
     this.textarea.focus();
   }
 
+  private currentImageLimits(): ImageAttachmentLimits {
+    return this.getView()?.imageLimits ?? FALLBACK_IMAGE_LIMITS;
+  }
+
+  /** 按顺序模拟将整批图片加入 existing，全部通过返回 null，任一超限返回首个拒绝原因。 */
+  private validateImageBatch(
+    existing: readonly ReadyImage[],
+    batch: readonly ReadyImage[],
+    limits: ImageAttachmentLimits
+  ): ImageRejection | null {
+    const simulated = [...existing];
+    for (const img of batch) {
+      const rejection = validateImage(simulated, img, limits);
+      if (rejection !== null) return rejection;
+      simulated.push(img);
+    }
+    return null;
+  }
+
   private hasStashedDraft(): boolean {
-    return (this.stashedText !== null && this.stashedText.length > 0) || this.stashedImages.length > 0;
+    return this.stashedBatches.length > 0;
   }
 
   /** 当前暂存的未发送草稿文本（仅暂存图片时为空串，无任何暂存项时为 null）。 */
   get unsentDraft(): string | null {
-    if (this.stashedText !== null && this.stashedText.length > 0) return this.stashedText;
-    return this.stashedImages.length > 0 ? "" : null;
+    if (this.stashedBatches.length === 0) return null;
+    const texts = this.stashedBatches.map((b) => b.text).filter((t) => t.length > 0);
+    return texts.length > 0 ? texts.join("\n") : "";
   }
 
   /** 当前暂存的未发送草稿图片批次。 */
   get unsentImages(): readonly ReadyImage[] {
-    return this.stashedImages;
+    return this.stashedBatches.flatMap((b) => b.images);
   }
 
-  /** 将暂存的未发送文本与图片合并回输入框（图片按当前 imageLimits 准入，溢出项继续保留在暂存区并提示）。 */
+  /**
+   * 按提交批次原子恢复暂存的未发送草稿：
+   * - 单批内的 {文本, 图片} 作为不可拆分的整体校验当前会话 imageLimits；
+   * - 若某批图片无法完整放入当前待发区（例如已有其它新附件占满名额，或新会话限制更严），
+   *   则该批及后续批次整体保留在暂存区并弹出限制提示，绝不出现“旧文字配错新图片”的拆包状态。
+   */
   restoreUnsentDraft(): void {
     if (!this.hasStashedDraft()) return;
-    const draftText = this.stashedText ?? "";
-    const draftImages = this.stashedImages;
-    this.stashedText = null;
-    this.stashedImages = [];
+    const limits = this.currentImageLimits();
+    let workingImages = [...this.pendingImages];
+    const restoredTexts: string[] = [];
+    const prependedImages: ReadyImage[] = [];
+    const remainingBatches: StashedDraftBatch[] = [];
+    let blockedRejection: ImageRejection | null = null;
 
-    if (draftText.length > 0) {
+    for (const batch of this.stashedBatches) {
+      if (blockedRejection !== null) {
+        remainingBatches.push(batch);
+        continue;
+      }
+      const rejection =
+        batch.images.length > 0
+          ? this.validateImageBatch(workingImages, batch.images, limits)
+          : null;
+      if (rejection !== null) {
+        blockedRejection = rejection;
+        remainingBatches.push(batch);
+        continue;
+      }
+      if (batch.text.length > 0) {
+        restoredTexts.push(batch.text);
+      }
+      if (batch.images.length > 0) {
+        prependedImages.push(...batch.images);
+        workingImages = [...prependedImages, ...this.pendingImages];
+      }
+    }
+
+    if (restoredTexts.length > 0) {
+      const prefix = restoredTexts.join("\n");
       const current = this.textarea.value;
-      const merged = current.length > 0 ? `${draftText}\n${current}` : draftText;
+      const merged = current.length > 0 ? `${prefix}\n${current}` : prefix;
       this.textarea.value = merged;
       this.textarea.selectionStart = merged.length;
       this.textarea.setSelectionRange?.(merged.length, merged.length);
     }
-
-    if (draftImages.length > 0) {
-      const limits = this.getView()?.imageLimits ?? FALLBACK_IMAGE_LIMITS;
-      const existing = [...this.pendingImages];
-      const acceptedDraft: ReadyImage[] = [];
-      const overflow: ReadyImage[] = [];
-      let firstRejection: ImageRejection | null = null;
-      for (const img of draftImages) {
-        const rejection = validateImage([...existing, ...acceptedDraft], img, limits);
-        if (rejection === null) {
-          acceptedDraft.push(img);
-        } else {
-          if (firstRejection === null) firstRejection = rejection;
-          overflow.push(img);
-        }
-      }
-      if (acceptedDraft.length > 0) {
-        this.pendingImages = [...acceptedDraft, ...existing];
-        this.renderChips();
-      }
-      if (overflow.length > 0) {
-        this.stashedImages = overflow;
-        if (firstRejection !== null) {
-          new Notice(this.rejectionText(firstRejection, limits));
-        }
-      }
+    if (prependedImages.length > 0) {
+      this.pendingImages = [...prependedImages, ...this.pendingImages];
+      this.renderChips();
     }
 
+    this.stashedBatches = remainingBatches;
     this.renderStashedDraft();
+    if (blockedRejection !== null) {
+      new Notice(this.rejectionText(blockedRejection, limits));
+    }
     this.textarea.focus();
   }
 
@@ -204,7 +239,7 @@ export class DshInputBox {
       return; // 取消：静默
     }
     // 上限以会话投影为准；投影尚未到达时用保守默认值（见 imageAttach.FALLBACK_IMAGE_LIMITS）
-    const limits = this.getView()?.imageLimits ?? FALLBACK_IMAGE_LIMITS;
+    const limits = this.currentImageLimits();
     const rejection = validateImage(this.pendingImages, result.image, limits);
     if (rejection !== null) {
       new Notice(this.rejectionText(rejection, limits));
@@ -285,6 +320,14 @@ export class DshInputBox {
       const text = rawText.trim();
       const sentImages = [...this.pendingImages];
       if (text.length === 0 && sentImages.length === 0) return;
+      if (sentImages.length > 0) {
+        const limits = this.currentImageLimits();
+        const rejection = this.validateImageBatch([], sentImages, limits);
+        if (rejection !== null) {
+          new Notice(this.rejectionText(rejection, limits));
+          return;
+        }
+      }
       // 提交瞬间独立认领本批文本与图片，避免重叠发送重复带图或彼此误清附件
       this.textarea.value = "";
       if (sentImages.length > 0) {
@@ -387,7 +430,13 @@ export class DshInputBox {
 
   private recoverFailedSubmission(rawText: string, sentImages: ReadyImage[]): void {
     const inputOccupied = this.textarea.value.length > 0 || this.pendingImages.length > 0;
-    if (!inputOccupied) {
+    const limits = this.currentImageLimits();
+    const directRejection =
+      !inputOccupied && sentImages.length > 0
+        ? this.validateImageBatch([], sentImages, limits)
+        : null;
+
+    if (!inputOccupied && directRejection === null) {
       if (rawText.length > 0) {
         this.textarea.value = rawText;
         this.textarea.selectionStart = rawText.length;
@@ -399,32 +448,33 @@ export class DshInputBox {
       }
       return;
     }
-    if (rawText.trim().length > 0) {
-      this.stashedText =
-        this.stashedText !== null && this.stashedText.length > 0
-          ? `${this.stashedText}\n${rawText}`
-          : rawText;
+
+    const normalizedText = rawText.trim().length > 0 ? rawText : "";
+    if (normalizedText.length > 0 || sentImages.length > 0) {
+      this.stashedBatches.push({
+        text: normalizedText,
+        images: [...sentImages],
+      });
+      this.renderStashedDraft();
     }
-    if (sentImages.length > 0) {
-      for (const img of sentImages) {
-        if (!this.stashedImages.includes(img)) {
-          this.stashedImages.push(img);
-        }
-      }
+    if (directRejection !== null) {
+      new Notice(this.rejectionText(directRejection, limits));
     }
-    this.renderStashedDraft();
   }
 
   private renderStashedDraft(): void {
     this.draftBarEl?.remove();
     this.draftBarEl = null;
     if (!this.hasStashedDraft()) return;
-    const compact = (this.stashedText ?? "").replace(/\s+/gu, " ").trim();
+    const rawCombined = this.stashedBatches
+      .map((b) => b.text)
+      .filter((t) => t.length > 0)
+      .join(" ");
+    const compact = rawCombined.replace(/\s+/gu, " ").trim();
     const textPart = compact.length > 48 ? `${compact.slice(0, 48)}…` : compact;
+    const imageCount = this.stashedBatches.reduce((sum, b) => sum + b.images.length, 0);
     const imgPart =
-      this.stashedImages.length > 0
-        ? this.runtime.i18n.t("chat.imageCount", { count: this.stashedImages.length })
-        : "";
+      imageCount > 0 ? this.runtime.i18n.t("chat.imageCount", { count: imageCount }) : "";
     const preview = textPart && imgPart ? `${textPart} (${imgPart})` : textPart || imgPart;
     const bar = this.container.createDiv({ cls: "dsh-unsent-draft-bar" });
     bar.createSpan({
@@ -445,8 +495,7 @@ export class DshInputBox {
       attr: { type: "button" },
     });
     dismissBtn.addEventListener("click", () => {
-      this.stashedText = null;
-      this.stashedImages = [];
+      this.stashedBatches = [];
       this.renderStashedDraft();
     });
     this.draftBarEl = bar;
