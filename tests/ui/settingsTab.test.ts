@@ -235,8 +235,33 @@ describe("诊断连接按钮", () => {
     mockNotices.length = 0;
     plugin.settings.values.dshUrl = "100.64.0.10:3080";
     await mockButtonOnClick[DIAGNOSE_BUTTON_INDEX]();
+    expect(plugin.syncConnectionConfig).toHaveBeenCalledWith({ notifyInvalid: false });
     expect(plugin.runtime.client.list).toHaveBeenCalledTimes(1);
     expect(mockNotices.at(-1)).toContain("DSH 地址解析不了");
+  });
+
+  it("手动配置 https:// 回环且 TLS 失败时，诊断不调用本地发现降级到 http://", async () => {
+    resetMockSettingHandlers();
+    mockNotices.length = 0;
+    const plugin = pluginWithList(
+      async () => {
+        throw Object.assign(new Error("unable to verify the first certificate"), {
+          code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+        });
+      },
+      "http://127.0.0.1:3080"
+    );
+    const findSpy = vi.fn(async () => "http://127.0.0.1:3080");
+    plugin.findWorkingDshUrl = findSpy;
+    plugin.settings.values.dshUrl = "https://127.0.0.1:59999";
+
+    const tab = new DshSettingTab(null as never, plugin as never);
+    tab.display();
+    await mockButtonOnClick[DIAGNOSE_BUTTON_INDEX]();
+
+    expect(findSpy).not.toHaveBeenCalled();
+    expect(plugin.settings.values.dshUrl).toBe("https://127.0.0.1:59999");
+    expect(mockNotices.at(-1)).toContain("HTTPS 证书校验失败");
   });
 });
 
@@ -306,11 +331,12 @@ describe("设置写入路径（TASK-028 项 1）", () => {
     expect(calls.flush).toBe(1);
     expect((tab as unknown as { hidden: number }).hidden).toBe(1); // super.hide() 仍被执行
 
-    const syncSpy = vi.fn(async () => {});
+    const syncSpy = vi.fn(async () => true);
     const syncingPlugin = Object.assign(countingPlugin().plugin, { syncConnectionConfig: syncSpy });
     const tab2 = new DshSettingTab(null as never, syncingPlugin as never);
     tab2.hide();
     expect(syncSpy).toHaveBeenCalledTimes(1);
+    expect(syncSpy).toHaveBeenCalledWith({ notifyInvalid: true });
   });
 });
 

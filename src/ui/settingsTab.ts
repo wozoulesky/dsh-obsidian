@@ -1,5 +1,5 @@
 import { App, Modal, Notice, PluginSettingTab, Setting, type SettingDefinitionItem } from "obsidian";
-import { isValidHttpUrl, probeDshConnection } from "../core/diagnose";
+import { canDiscoverLocalHttpUrl, isValidHttpUrl, probeDshConnection } from "../core/diagnose";
 import { AUTH_ERROR_CODES, DshAuthError } from "../transport/auth";
 import { builtinStrings, resolveLanguageSetting, type I18nParams } from "../i18n";
 import type DshPlugin from "../main";
@@ -51,9 +51,12 @@ export class DshSettingTab extends PluginSettingTab {
    */
   private async runDiagnosis(): Promise<void> {
     const t = (key: string, params?: I18nParams) => this.plugin.runtime.i18n.t(key, params);
-    const hasSync = typeof (this.plugin as { syncConnectionConfig?: () => Promise<void> }).syncConnectionConfig === "function";
+    const syncFn = (
+      this.plugin as { syncConnectionConfig?: (opts?: { notifyInvalid?: boolean }) => Promise<unknown> }
+    ).syncConnectionConfig;
+    const hasSync = typeof syncFn === "function";
     if (hasSync) {
-      await this.plugin.syncConnectionConfig();
+      await syncFn.call(this.plugin, { notifyInvalid: false });
     }
     const configuredUrl = (this.plugin.settings.values.dshUrl ?? "").trim();
     const outcome = await probeDshConnection(() => {
@@ -72,9 +75,11 @@ export class DshSettingTab extends PluginSettingTab {
       return;
     }
     // 诊断失败先别急着下结论：更常见的是「地址填错了入口」或桌面端重启换了随机端口。
-    // 探测命中后立即调用 applyBaseUrl 原地热切换并落盘，无需重启 Obsidian。
-    // 覆盖 onload 探测的盲区：Obsidian 先启动、DSH 后启动时，onload 那一次什么也探不到。
-    const detected = await this.plugin.findWorkingDshUrl(configuredUrl.replace(/\/+$/, ""), true);
+    // 探测命中后立即调用 applyBaseUrl 原地热切换并落盘，无需重启 Obsidian（仅限明文 http:// 回环）。
+    const normalizedUrl = configuredUrl.replace(/\/+$/, "");
+    const detected = canDiscoverLocalHttpUrl(normalizedUrl)
+      ? await this.plugin.findWorkingDshUrl(normalizedUrl, true)
+      : null;
     if (detected !== null) {
       await this.plugin.applyBaseUrl(detected, this.plugin.runtime.i18n, { notify: false });
       new Notice(t("settings.dshUrlDetected", { url: detected }));
@@ -272,8 +277,13 @@ export class DshSettingTab extends PluginSettingTab {
    */
   hide(): void {
     super.hide();
-    if (typeof (this.plugin as { syncConnectionConfig?: () => Promise<void> }).syncConnectionConfig === "function") {
-      void this.plugin.syncConnectionConfig().catch((err) => console.error("[dsh-bridge] 应用连接设置失败:", err));
+    const syncFn = (
+      this.plugin as { syncConnectionConfig?: (opts?: { notifyInvalid?: boolean }) => Promise<unknown> }
+    ).syncConnectionConfig;
+    if (typeof syncFn === "function") {
+      void Promise.resolve(syncFn.call(this.plugin, { notifyInvalid: true })).catch((err) =>
+        console.error("[dsh-bridge] 应用连接设置失败:", err)
+      );
     } else {
       void this.plugin.settings.flush().catch((err) => console.error("[dsh-bridge] 设置落盘失败:", err));
     }

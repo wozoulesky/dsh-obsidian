@@ -709,8 +709,14 @@ export function sameUrl(a: string, b: string): boolean {
 
 export function isValidHttpUrl(url: string): boolean {
   try {
-    const protocol = new URL(url).protocol;
-    return protocol === "http:" || protocol === "https:";
+    const parsed = new URL(url);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.username === "" &&
+      parsed.password === "" &&
+      parsed.search === "" &&
+      parsed.hash === ""
+    );
   } catch {
     return false;
   }
@@ -732,9 +738,27 @@ export function isLoopbackUrl(url: string): boolean {
   return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]";
 }
 
+/**
+ * 是否允许对当前配置地址执行本机 HTTP 端口自动发现（19387 / 3080 / 临时端口段）。
+ *
+ * 必须同时满足：
+ * 1. 地址本身是合法 URL（无 query/hash）；
+ * 2. 主机为本机回环（127.0.0.1 / localhost / [::1]）；
+ * 3. 协议明确为明文 `http:` —— 用户手动配置 `https://127.0.0.1:<port>` 时，
+ *    绝不能因证书校验失败或服务暂未就绪而静默降级/改写到另一个本机 `http://` 实例。
+ */
+export function canDiscoverLocalHttpUrl(url: string): boolean {
+  if (!isValidHttpUrl(url) || !isLoopbackUrl(url)) return false;
+  try {
+    return new URL(url).protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
 export function candidateDshUrls(configuredUrl: string): string[] {
-  // 复用 isLoopbackUrl：同一规则只留一处实现，避免改一边漏一边
-  if (!isLoopbackUrl(configuredUrl)) return [];
+  // 复用 canDiscoverLocalHttpUrl：仅对合法明文 http 回环入口提供本地候选，HTTPS 回环不降级
+  if (!canDiscoverLocalHttpUrl(configuredUrl)) return [];
   const configured = hrefOf(configuredUrl);
   return [DSH_DESKTOP_URL, DSH_CLI_URL].filter((url) => hrefOf(url) !== configured);
 }

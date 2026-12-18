@@ -20,6 +20,7 @@ import type {
   RpcResult,
   SessionFollowFrame,
   SessionFollowRequest,
+  SessionListResult,
   SessionSelectModelValue,
   SessionSummary,
 } from "../transport/types";
@@ -103,11 +104,14 @@ export class SessionManager {
    * - `false` 服务端拒绝该字段（≤ 0.2.1 对 args 严格校验）→ 之后不带 `activate`。
    */
   private activateSupported: boolean | null = null;
+  /** 列表刷新代次：换绑入口或并发刷新时递增，防止旧入口慢响应倒序覆盖新列表。 */
+  private refreshEpoch = 0;
 
-  /** 重置服务端能力记忆位（换绑 DSH 地址或升级服务端后调用，使下次 follow 重新协商）。 */
+  /** 重置服务端能力记忆位（换绑 DSH 地址或升级服务端后调用，使下次 follow 重新协商）；同时使在途列表刷新失效。 */
   resetCapabilities(): void {
     this.assistantStreamSupported = null;
     this.activateSupported = null;
+    this.refreshEpoch += 1;
   }
 
   constructor(private deps: SessionManagerDeps) {}
@@ -136,7 +140,15 @@ export class SessionManager {
 
   /** 拉取会话列表；过滤 subagent / side 内部会话，vault 绑定置顶，其余按 updatedAt 降序。 */
   async refresh(): Promise<void> {
-    const res = await this.client.list();
+    const epoch = ++this.refreshEpoch;
+    let res: RpcResult<SessionListResult>;
+    try {
+      res = await this.client.list();
+    } catch (err) {
+      if (epoch !== this.refreshEpoch) return;
+      throw err;
+    }
+    if (epoch !== this.refreshEpoch) return;
     if (!res.ok) throw new Error(res.error.message);
     const items = res.value.items.filter((s) => s.origin !== "subagent" && s.origin !== "side");
     items.sort((a, b) => {

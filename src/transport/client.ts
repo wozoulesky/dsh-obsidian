@@ -280,6 +280,34 @@ export class DshClient {
     return {};
   }
 
+  private buildRpcUrl(method: string): string {
+    let u: URL;
+    try {
+      u = new URL(this.opts.baseUrl);
+    } catch (err) {
+      throw new DshAuthError(
+        AUTH_ERROR_CODES.baseUrlInvalid,
+        `baseUrl is not a parseable URL: ${JSON.stringify(this.opts.baseUrl)}`,
+        err
+      );
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") {
+      throw new DshAuthError(
+        AUTH_ERROR_CODES.baseUrlSchemeInvalid,
+        `baseUrl must be an http/https address: ${JSON.stringify(this.opts.baseUrl)}`
+      );
+    }
+    if (u.username !== "" || u.password !== "" || u.search !== "" || u.hash !== "") {
+      throw new DshAuthError(
+        AUTH_ERROR_CODES.baseUrlInvalid,
+        `baseUrl must not include credentials, query string, or hash fragment: ${JSON.stringify(this.opts.baseUrl)}`
+      );
+    }
+    const basePath = u.pathname.replace(/\/+$/u, "");
+    u.pathname = `${basePath}/api/${method}`;
+    return u.toString();
+  }
+
   /** 通用一元调用：铸造 rpcId → POST /api/<method>（payload 已包 {args:{...}}）→ 校验回显 → 返回 result。 */
   async call<T>(method: string, args: Record<string, unknown>, overrides?: { forceRpcId?: string }): Promise<RpcResult<T>> {
     const rpcId = overrides?.forceRpcId ?? mintId();
@@ -295,9 +323,9 @@ export class DshClient {
           : new DshAuthError(AUTH_ERROR_CODES.unexpected, err instanceof Error ? err.message : String(err), err);
       }
     };
-    const url = `${this.opts.baseUrl.replace(/\/+$/, "")}/api/${method}`;
-    const body = JSON.stringify(request);
     let headers = await resolveHeaders();
+    const url = this.buildRpcUrl(method);
+    const body = JSON.stringify(request);
     const tlsOptions = await this.resolveTls(url);
     let text: string;
     try {

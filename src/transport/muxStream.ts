@@ -26,10 +26,29 @@ export type MuxState = "connected" | "reconnecting";
 
 /** 物理载体故障（连接断开/坏帧/停用）：可重试的流终止原因，与官方 RemoteStreamCarrierError 对应。 */
 export class RemoteStreamCarrierError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly code?: string,
+    readonly cause?: unknown
+  ) {
     super(message);
     this.name = "RemoteStreamCarrierError";
   }
+}
+
+function formatCarrierError(fallbackMessage: string, err?: unknown): RemoteStreamCarrierError {
+  if (err instanceof RemoteStreamCarrierError) return err;
+  if (err instanceof Error) {
+    const rawCode = (err as { code?: unknown }).code;
+    const code = typeof rawCode === "string" ? rawCode : undefined;
+    const baseMsg = err.message || fallbackMessage;
+    const msg = code && code.length > 0 && !baseMsg.includes(code) ? `${code}: ${baseMsg}` : baseMsg;
+    return new RemoteStreamCarrierError(msg, code, err);
+  }
+  if (err !== undefined) {
+    return new RemoteStreamCarrierError(describeUnknown(err), undefined, err);
+  }
+  return new RemoteStreamCarrierError(fallbackMessage);
 }
 
 /** 服务端 error 帧还原的逻辑流错误：按 code 判别（session/not-found 等），details 原样携带。 */
@@ -276,7 +295,32 @@ export class RemoteMuxTransport {
 
   /** 物理 WS 地址：baseUrl http(s)→ws(s) + /api/remote.mux。 */
   muxUrl(): string {
-    return this.baseUrl.replace(/\/+$/, "").replace(/^http/, "ws") + "/api/remote.mux";
+    let u: URL;
+    try {
+      u = new URL(this.baseUrl);
+    } catch (err) {
+      throw new RemoteStreamCarrierError(
+        `auth/base-url-invalid: baseUrl is not a parseable URL: ${JSON.stringify(this.baseUrl)}`,
+        "auth/base-url-invalid",
+        err
+      );
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") {
+      throw new RemoteStreamCarrierError(
+        `auth/base-url-scheme-invalid: baseUrl must be an http/https address: ${JSON.stringify(this.baseUrl)}`,
+        "auth/base-url-scheme-invalid"
+      );
+    }
+    if (u.username !== "" || u.password !== "" || u.search !== "" || u.hash !== "") {
+      throw new RemoteStreamCarrierError(
+        `auth/base-url-invalid: baseUrl must not include credentials, query string, or hash fragment: ${JSON.stringify(this.baseUrl)}`,
+        "auth/base-url-invalid"
+      );
+    }
+    u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+    const basePath = u.pathname.replace(/\/+$/u, "");
+    u.pathname = `${basePath}/api/remote.mux`;
+    return u.toString();
   }
 
   /**
@@ -443,13 +487,19 @@ export class RemoteMuxTransport {
           finish(() => reject(new RemoteStreamCarrierError("api gateway: Remote stream connection attempt superseded")));
           return;
         }
-        const url = this.muxUrl();
+        let url: string;
+        try {
+          url = this.muxUrl();
+        } catch (err) {
+          failWithoutSocket(formatCarrierError("WebSocket URL invalid", err));
+          return;
+        }
         let tlsOpts: { ca?: Array<string | Buffer> } | undefined;
         if (this.tls) {
           try {
             tlsOpts = await this.tls(url);
           } catch (err) {
-            failWithoutSocket(err instanceof Error ? err : new Error(String(err)));
+            failWithoutSocket(formatCarrierError("api gateway: Remote stream TLS setup failed", err));
             return;
           }
           if (gen !== this.generation || this.stopped) {
@@ -458,6 +508,7 @@ export class RemoteMuxTransport {
           }
         }
         let socket: WebSocket;
+        let socketError: unknown;
         try {
           socket = new WebSocket(url, {
             handshakeTimeout: 5000,
@@ -466,7 +517,7 @@ export class RemoteMuxTransport {
           });
         } catch (err) {
           failWithoutSocket(
-            new RemoteStreamCarrierError(`WebSocket construction failed: ${err instanceof Error ? err.message : String(err)}`)
+            formatCarrierError(`WebSocket construction failed: ${err instanceof Error ? err.message : String(err)}`, err)
           );
           return;
         }
@@ -488,10 +539,15 @@ export class RemoteMuxTransport {
         socket.on("message", (data, isBinary) => this.receive(socket, data, isBinary));
         socket.on("close", () => {
           if (gen !== this.generation) return;
-          finish(() => reject(new RemoteStreamCarrierError("api gateway: Remote stream WebSocket closed before opening")));
-          this.onLost(socket);
+          const closeErr = formatCarrierError(
+            "api gateway: Remote stream WebSocket closed before opening",
+            socketError
+          );
+          finish(() => reject(closeErr));
+          this.onLost(socket, socketError);
         });
         socket.on("error", (err) => {
+          socketError = err;
           /* WS 握手被服务端 401 拒绝（ws 报 Unexpected server response: 401）：作废缓存以便下次重连换签 */
           if (err instanceof Error && /\b401\b/.test(err.message)) {
             this.onUnauthorized?.(sentCookie);
@@ -540,9 +596,9 @@ export class RemoteMuxTransport {
   }
 
   /** 物理连接丢失：fail 所有活跃流 + 状态切 reconnecting + 退避重连。 */
-  private onLost(socket: WebSocket): void {
+  private onLost(socket: WebSocket, cause?: unknown): void {
     if (this.socket === socket) this.socket = null;
-    this.failAll(new RemoteStreamCarrierError("api gateway: Remote stream WebSocket closed"));
+    this.failAll(formatCarrierError("api gateway: Remote stream WebSocket closed", cause));
     this.emitState("reconnecting");
     this.scheduleReconnect();
   }

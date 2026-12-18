@@ -761,3 +761,22 @@ describe("WS 握手 401 恢复（设备被注销）", () => {
     }
   });
 });
+
+describe("RemoteMuxTransport muxUrl() 构造与非法 URL 校验", () => {
+  it("支持 http/https + 可选前缀路径，拒绝 query/hash/非 http(s) 协议", async () => {
+    expect(new RemoteMuxTransport("https://100.64.0.10:3080/prefix/").muxUrl()).toBe(
+      "wss://100.64.0.10:3080/prefix/api/remote.mux"
+    );
+
+    for (const bad of ["https://127.0.0.1:3080?x=1", "https://127.0.0.1:3080/#frag", "ftp://127.0.0.1:3080"]) {
+      const transport = new RemoteMuxTransport(bad, { backoffBaseMs: 20, backoffMaxMs: 50 });
+      expect(() => transport.muxUrl()).toThrowError(RemoteStreamCarrierError);
+      const iter = transport.open("session/control", {})[Symbol.asyncIterator]();
+      await expect(iter.next()).rejects.toMatchObject({
+        name: "RemoteStreamCarrierError",
+        code: bad.startsWith("ftp:") ? "auth/base-url-scheme-invalid" : "auth/base-url-invalid",
+      });
+      transport.stop();
+    }
+  });
+});

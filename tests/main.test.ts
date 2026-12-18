@@ -972,4 +972,148 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("手动配置 https:// 回环地址失败时绝不降级切换到本机 http:// 服务", async () => {
+    const baseNow = Date.now();
+    let nowMs = baseNow;
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+
+    const httpSrv = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { rpcId: string };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "server-response", rpcId: parsed.rpcId, result: { ok: true, value: { items: [] } } }));
+      });
+    });
+    await new Promise<void>((r) => httpSrv.listen(0, "127.0.0.1", r));
+    const httpPort = (httpSrv.address() as { port: number }).port;
+    const localHttpUrl = `http://127.0.0.1:${httpPort}`;
+
+    const dir = mkdtempSync(join(tmpdir(), "dsh-main-no-http-downgrade-"));
+    const credsPath = join(dir, ".credentials.yaml");
+    const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+    writeFileSync(
+      credsPath,
+      [
+        "records:",
+        "  client-connection/browser-session:",
+        "    kind: grant",
+        "    payload:",
+        "      version: 1",
+        `      secret: ${secretB64}`,
+        "",
+      ].join("\n")
+    );
+
+    const plugin = new DshPlugin(null as never, null as never);
+    try {
+      state.discoverOverride = async () => [localHttpUrl];
+      state.initialSettings = { dshUrl: "https://127.0.0.1:49443", dshCredentialsPath: credsPath };
+
+      await plugin.onload();
+      await flush();
+      await flush();
+
+      const mux = state.muxInstances[0];
+      expect(plugin.settings.values.dshUrl).toBe("https://127.0.0.1:49443");
+      expect(mux.rebindCalls).toEqual([]);
+
+      for (let i = 0; i < REFIND_FAILURES; i++) mux.onRefused?.();
+      await flush();
+      expect(plugin.settings.values.dshUrl).toBe("https://127.0.0.1:49443");
+      expect(mux.rebindCalls).toEqual([]);
+
+      const focusListener = state.domListeners.find((d) => d.type === "focus");
+      nowMs = baseNow + 35_000;
+      focusListener?.handler();
+      await flush();
+      expect(plugin.settings.values.dshUrl).toBe("https://127.0.0.1:49443");
+
+      await expect(plugin.runtime.retryConnection()).resolves.toBe(false);
+      expect(plugin.settings.values.dshUrl).toBe("https://127.0.0.1:49443");
+      expect(mux.rebindCalls).toEqual([]);
+    } finally {
+      plugin.onunload();
+      await new Promise<void>((r) => httpSrv.close(() => r()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("地址改为非法格式（缺协议或带 query）时立即停用旧连接并阻止重连旧服务；改回合法地址后恢复", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsh-main-invalid-url-"));
+    const credsPath = join(dir, ".credentials.yaml");
+    const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+    writeFileSync(
+      credsPath,
+      [
+        "records:",
+        "  client-connection/browser-session:",
+        "    kind: grant",
+        "    payload:",
+        "      version: 1",
+        `      secret: ${secretB64}`,
+        "",
+      ].join("\n")
+    );
+
+    const makeRpcServer = async () => {
+      let count = 0;
+      const srv = createServer((req, res) => {
+        let body = "";
+        req.on("data", (c) => (body += String(c)));
+        req.on("end", () => {
+          count += 1;
+          const parsed = JSON.parse(body) as { rpcId: string };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ type: "server-response", rpcId: parsed.rpcId, result: { ok: true, value: { items: [] } } }));
+        });
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+      return { srv, url: `http://127.0.0.1:${(srv.address() as { port: number }).port}`, getCount: () => count };
+    };
+
+    const serverA = await makeRpcServer();
+    const serverB = await makeRpcServer();
+    const plugin = new DshPlugin(null as never, null as never);
+    try {
+      state.initialSettings = { dshUrl: serverA.url, dshCredentialsPath: credsPath };
+      await plugin.onload();
+      await vi.waitFor(() => expect(serverA.getCount()).toBeGreaterThanOrEqual(1), { timeout: 3000 });
+      const mux = state.muxInstances[0];
+      expect(mux.stopped).toBe(false);
+
+      // 改为非法 URL（缺协议或带 query）并触发 retryConnection
+      const countBeforeInvalid = serverA.getCount();
+      plugin.settings.values.dshUrl = "100.64.0.10:3080";
+      await expect(plugin.runtime.retryConnection()).resolves.toBe(false);
+      expect(mux.stopped).toBe(true);
+      expect(serverA.getCount()).toBe(countBeforeInvalid);
+      expect(state.notices.at(-1)).toContain("DSH 地址解析不了");
+      await expect(plugin.runtime.client.list()).rejects.toMatchObject({
+        name: "DshAuthError",
+        code: "auth/base-url-invalid",
+      });
+      expect(serverA.getCount()).toBe(countBeforeInvalid);
+
+      // query 同样判定非法且不打回旧服务
+      plugin.settings.values.dshUrl = `${serverA.url}?x=1`;
+      await expect(plugin.runtime.retryConnection()).resolves.toBe(false);
+      expect(mux.stopped).toBe(true);
+      expect(serverA.getCount()).toBe(countBeforeInvalid);
+
+      // 改回合法的新服务 B：重启 mux 并连接到新服务
+      plugin.settings.values.dshUrl = serverB.url;
+      await expect(plugin.runtime.retryConnection()).resolves.toBe(true);
+      expect(mux.stopped).toBe(false);
+      expect(serverB.getCount()).toBeGreaterThanOrEqual(1);
+      expect(serverA.getCount()).toBe(countBeforeInvalid);
+    } finally {
+      plugin.onunload();
+      await new Promise<void>((r) => serverA.srv.close(() => r()));
+      await new Promise<void>((r) => serverB.srv.close(() => r()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

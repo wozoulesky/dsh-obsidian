@@ -759,6 +759,22 @@ describe("DshClient.rebindBaseUrl（换端口需同时换 auth）", () => {
     expect(client.mux.muxUrl()).toContain(String(portB));
     server.close();
   });
+
+  it("拒绝带 query / hash / 内嵌凭据的 baseUrl，避免字符串拼接打到 / 而非 /api/...", async () => {
+    for (const bad of [
+      `${baseUrl}?token=1`,
+      `${baseUrl}/#frag`,
+      "http://user:pass@127.0.0.1:3080",
+      "ftp://127.0.0.1:3080",
+    ]) {
+      const client = new DshClient({ baseUrl: bad, cookieHeader: async () => "c" });
+      await expect(client.list()).rejects.toMatchObject({
+        name: "DshAuthError",
+        code: bad.startsWith("ftp:") ? AUTH_ERROR_CODES.baseUrlSchemeInvalid : AUTH_ERROR_CODES.baseUrlInvalid,
+      });
+      client.mux.stop();
+    }
+  });
 });
 
 describe("DSH 0.2.2/0.2.3/0.3.0 传输契约", () => {

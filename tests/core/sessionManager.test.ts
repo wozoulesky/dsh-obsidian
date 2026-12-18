@@ -1016,3 +1016,76 @@ describe("本地错误码 + 英文兜底（P1-3）", () => {
     }
   });
 });
+
+describe("SessionManager.refresh 代次竞态防护", () => {
+  it("resetCapabilities 后旧服务的慢 refresh 响应晚到时被丢弃，不覆盖新服务列表", async () => {
+    let resolveSlowOld!: (value: { ok: true; value: { items: SessionSummary[] } }) => void;
+    let callCount = 0;
+    const { manager } = makeManager({
+      list: () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise((resolve) => {
+            resolveSlowOld = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true as const,
+          value: {
+            items: [
+              {
+                sessionId: "new-server-s2",
+                updatedAt: 20,
+                running: false,
+                blank: false,
+                cwd: "C:\\vault",
+                projections: { asOfSeq: 1, values: { title: "新服务会话" } },
+              },
+            ],
+          },
+        });
+      },
+    });
+
+    const slowOldPromise = manager.refresh();
+    manager.resetCapabilities();
+    await manager.refresh();
+    expect(manager.sessions.map((s) => s.sessionId)).toEqual(["new-server-s2"]);
+
+    resolveSlowOld({
+      ok: true,
+      value: {
+        items: [
+          {
+            sessionId: "old-server-s1",
+            updatedAt: 99,
+            running: false,
+            blank: false,
+            cwd: "C:\\vault",
+            projections: { asOfSeq: 1, values: { title: "旧服务会话" } },
+          },
+        ],
+      },
+    });
+    await slowOldPromise;
+
+    expect(manager.sessions.map((s) => s.sessionId)).toEqual(["new-server-s2"]);
+    expect(manager.sessionTitle("old-server-s1")).toBe("chat.sessionFallback");
+    expect(manager.sessionTitle("new-server-s2")).toBe("新服务会话");
+  });
+
+  it("resetCapabilities 后旧服务的滞后失败静默丢弃，不抛陈旧异常", async () => {
+    let rejectSlowOld!: (err: Error) => void;
+    const { manager } = makeManager({
+      list: () =>
+        new Promise((_, reject) => {
+          rejectSlowOld = reject;
+        }),
+    });
+
+    const slowOldPromise = manager.refresh();
+    manager.resetCapabilities();
+    rejectSlowOld(new Error("old server timed out"));
+    await expect(slowOldPromise).resolves.toBeUndefined();
+  });
+});

@@ -170,9 +170,17 @@ describe("candidateDshUrls", () => {
     expect(candidateDshUrls("https://dsh.example.com")).toEqual([]);
   });
 
-  it("非法地址返回空数组（不猜）", () => {
+  it("非法地址或携带 query/hash 返回空数组（不猜）", () => {
     expect(candidateDshUrls("not a url")).toEqual([]);
     expect(candidateDshUrls("")).toEqual([]);
+    expect(candidateDshUrls("http://127.0.0.1:3080?x=1")).toEqual([]);
+    expect(candidateDshUrls("http://127.0.0.1:3080/#frag")).toEqual([]);
+  });
+
+  it("手动配置 https:// 回环地址不返回本机 HTTP 候选（防止 HTTPS 失败时降级到 HTTP）", () => {
+    expect(candidateDshUrls("https://127.0.0.1:3080")).toEqual([]);
+    expect(candidateDshUrls("https://localhost:3080")).toEqual([]);
+    expect(candidateDshUrls("https://[::1]:3080")).toEqual([]);
   });
 });
 

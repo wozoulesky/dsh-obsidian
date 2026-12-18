@@ -1,13 +1,14 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import * as tls from "node:tls";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
-import { classifyDshFailure } from "../../src/core/diagnose";
+import { classifyDshFailure, probeDshConnection } from "../../src/core/diagnose";
 import { DshCookieAuth, cookieName, encodeBase64Url } from "../../src/transport/auth";
 import { DshClient, TRANSPORT_ERROR_CODES, TransportFailure } from "../../src/transport/client";
-import { RemoteMuxTransport } from "../../src/transport/muxStream";
+import { RemoteMuxTransport, RemoteStreamCarrierError } from "../../src/transport/muxStream";
 import { DshTlsCaProvider } from "../../src/transport/tls";
 import {
   OTHER_ROOT_CA_PEM,
@@ -135,8 +136,23 @@ describe("HTTPS + WSS 自定义 CA 端到端链路", () => {
       backoffMaxMs: 500,
     });
     const iter = mux.open("$events", {})[Symbol.asyncIterator]();
-    await expect(iter.next()).rejects.toThrow();
-    mux.stop();
+    let wsErr: unknown;
+    try {
+      await iter.next();
+      throw new Error("expected WSS TLS failure");
+    } catch (err) {
+      wsErr = err;
+    } finally {
+      mux.stop();
+    }
+    expect(wsErr).toBeInstanceOf(RemoteStreamCarrierError);
+    const carrierErr = wsErr as RemoteStreamCarrierError;
+    expect(carrierErr.code).toBe("UNABLE_TO_VERIFY_LEAF_SIGNATURE");
+    expect(classifyDshFailure(carrierErr.message)).toBe("tlsFailed");
+    const outcome = await probeDshConnection(async () => {
+      throw wsErr;
+    });
+    expect(outcome).toMatchObject({ ok: false, kind: "tlsFailed", hintKey: "diag.tlsFailed" });
   });
 
   it("传错 CA 时同样校验失败并归类为 tlsFailed", async () => {
@@ -208,8 +224,28 @@ describe("HTTPS + WSS 自定义 CA 端到端链路", () => {
       expect(classifyDshFailure(msg)).toBe("tlsFailed");
     } finally {
       client.mux.stop();
+    }
+
+    const mux = new RemoteMuxTransport(baseUrl, {
+      auth: new DshCookieAuth({ baseUrl, readCredentialsFile: async () => CREDS_YAML }),
+      tls: (wsUrl) => tlsProvider.resolveForUrl(wsUrl),
+      backoffBaseMs: 500,
+      backoffMaxMs: 500,
+    });
+    const iter = mux.open("$events", {})[Symbol.asyncIterator]();
+    let wsErr: unknown;
+    try {
+      await iter.next();
+      throw new Error("expected WSS SAN mismatch");
+    } catch (err) {
+      wsErr = err;
+    } finally {
+      mux.stop();
       tlsProvider.dispose();
     }
+    expect(wsErr).toBeInstanceOf(RemoteStreamCarrierError);
+    expect((wsErr as RemoteStreamCarrierError).code).toBe("ERR_TLS_CERT_ALTNAME_INVALID");
+    expect(classifyDshFailure((wsErr as RemoteStreamCarrierError).message)).toBe("tlsFailed");
   });
 
   it("原地 rebindBaseUrl 切换 TLS 提供器后，HTTP RPC 与 WSS 立即恢复连通", async () => {
@@ -264,6 +300,135 @@ describe("HTTPS + WSS 自定义 CA 端到端链路", () => {
       client.mux.stop();
       tlsProvider.dispose();
       await closeServer(ssSrv.server, ssSrv.wss);
+    }
+  });
+
+  it("同时配置 NODE_EXTRA_CA_CERTS 与显式 CA 路径并保留默认信任库时，可同时连接不同 CA 签发的服务", async () => {
+    const ssSrv = createTestServer(TEST_SELF_SIGNED_CERT_PEM, TEST_SELF_SIGNED_KEY_PEM);
+    const ssPort = await listen(ssSrv.server);
+    const provider = new DshTlsCaProvider({
+      caCertPath: selfSignedPath,
+      extraCaCertsEnv: rootCaPath,
+    });
+    const urlCa1 = `https://127.0.0.1:${port}`;
+    const urlCa2 = `https://127.0.0.1:${ssPort}`;
+    const client1 = new DshClient({
+      baseUrl: urlCa1,
+      auth: new DshCookieAuth({ baseUrl: urlCa1, readCredentialsFile: async () => CREDS_YAML }),
+      tls: provider,
+      timeoutMs: 2000,
+    });
+    const client2 = new DshClient({
+      baseUrl: urlCa2,
+      auth: new DshCookieAuth({ baseUrl: urlCa2, readCredentialsFile: async () => CREDS_YAML }),
+      tls: provider,
+      timeoutMs: 2000,
+    });
+    try {
+      const resolved = await provider.resolveForUrl(urlCa1);
+      const tlsExt = tls as typeof tls & { getCACertificates?: (type?: string) => readonly string[] };
+      const expectedRoots =
+        typeof tlsExt.getCACertificates === "function" ? tlsExt.getCACertificates("default") : tls.rootCertificates;
+      expect(resolved.ca).toBeDefined();
+      expect(resolved.ca!.length).toBeGreaterThanOrEqual(expectedRoots.length + 2);
+      expect((await client1.list()).ok).toBe(true);
+      expect((await client2.list()).ok).toBe(true);
+    } finally {
+      client1.mux.stop();
+      client2.mux.stop();
+      provider.dispose();
+      await closeServer(ssSrv.server, ssSrv.wss);
+    }
+  });
+
+  it("证书重载（mtime 变更）或 retire() 不中断正在进行的慢 HTTPS RPC，等待活跃 socket 关闭后再销毁旧 Agent", async () => {
+    let releaseFirstRequest!: () => void;
+    let firstRequestArrived!: () => void;
+    const arrivedPromise = new Promise<void>((r) => {
+      firstRequestArrived = r;
+    });
+    let reqIndex = 0;
+    const slowSrv = createHttpsServer({ cert: TEST_LEAF_CERT_PEM, key: TEST_LEAF_KEY_PEM }, (req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        reqIndex += 1;
+        const parsed = JSON.parse(body) as { rpcId: string };
+        const respond = () => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              type: "server-response",
+              rpcId: parsed.rpcId,
+              result: { ok: true, value: { items: [] } },
+            })
+          );
+        };
+        if (reqIndex === 1) {
+          firstRequestArrived();
+          releaseFirstRequest = respond;
+        } else {
+          respond();
+        }
+      });
+    });
+    const slowPort = await listen(slowSrv);
+    const localDir = mkdtempSync(join(tmpdir(), "dsh-https-retire-"));
+    const localCaPath = join(localDir, "rootCA.pem");
+    writeFileSync(localCaPath, TEST_ROOT_CA_PEM, "utf8");
+    const baseUrl = `https://127.0.0.1:${slowPort}`;
+    const provider = new DshTlsCaProvider({ caCertPath: localCaPath });
+    const client = new DshClient({
+      baseUrl,
+      auth: new DshCookieAuth({ baseUrl, readCredentialsFile: async () => CREDS_YAML }),
+      tls: provider,
+      timeoutMs: 3000,
+    });
+    try {
+      const firstResolved = await provider.resolveForUrl(`${baseUrl}/api/session/list`);
+      const agent1 = firstResolved.agent!;
+      const destroySpy1 = vi.spyOn(agent1, "destroy");
+
+      const slowCall = client.list();
+      await arrivedPromise;
+
+      const nextDate = new Date(Date.now() + 20_000);
+      utimesSync(localCaPath, nextDate, nextDate);
+      const fastRes = await client.list();
+      expect(fastRes.ok).toBe(true);
+      const agent2 = (await provider.resolveForUrl(`${baseUrl}/api/session/list`)).agent!;
+      expect(agent2).not.toBe(agent1);
+
+      expect(destroySpy1).not.toHaveBeenCalled();
+      expect(provider.pendingRetiredAgentCount).toBe(1);
+
+      releaseFirstRequest();
+      expect((await slowCall).ok).toBe(true);
+      await vi.waitFor(() => expect(destroySpy1).toHaveBeenCalledTimes(1), { timeout: 2000 });
+      await vi.waitFor(() => expect(provider.pendingRetiredAgentCount).toBe(0), { timeout: 2000 });
+
+      // 再验证 retire() 本身（如设置切换重建 provider）同样不打断在途请求
+      const arrivedPromise2 = new Promise<void>((r) => {
+        firstRequestArrived = r;
+      });
+      reqIndex = 0;
+      const destroySpy2 = vi.spyOn(agent2, "destroy");
+      const slowCall2 = client.list();
+      await arrivedPromise2;
+
+      provider.retire();
+      expect(destroySpy2).not.toHaveBeenCalled();
+      expect(provider.pendingRetiredAgentCount).toBe(1);
+
+      releaseFirstRequest();
+      expect((await slowCall2).ok).toBe(true);
+      await vi.waitFor(() => expect(destroySpy2).toHaveBeenCalledTimes(1), { timeout: 2000 });
+      await vi.waitFor(() => expect(provider.pendingRetiredAgentCount).toBe(0), { timeout: 2000 });
+    } finally {
+      client.mux.stop();
+      provider.dispose();
+      await new Promise<void>((r) => slowSrv.close(() => r()));
+      rmSync(localDir, { recursive: true, force: true });
     }
   });
 });

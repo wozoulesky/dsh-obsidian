@@ -132,9 +132,12 @@ describe("DshTlsCaProvider", () => {
     const first = await provider.resolveForUrl("https://100.64.0.10:3080/api/session/list");
     const second = await provider.resolveForUrl("wss://100.64.0.10:3080/api/remote.mux");
 
+    const tlsExt = tls as typeof tls & { getCACertificates?: (type?: string) => readonly string[] };
+    const expectedRoots =
+      typeof tlsExt.getCACertificates === "function" ? tlsExt.getCACertificates("default") : tls.rootCertificates;
     expect(first.ca).toBeDefined();
-    expect(first.ca!.length).toBe(tls.rootCertificates.length + 1);
-    expect(first.ca!.slice(0, tls.rootCertificates.length)).toEqual([...tls.rootCertificates]);
+    expect(first.ca!.length).toBe(expectedRoots.length + 1);
+    expect(first.ca!.slice(0, expectedRoots.length)).toEqual([...expectedRoots]);
     expect(first.ca!.at(-1)).toBe(TEST_ROOT_CA_PEM);
     expect(first.agent).toBeDefined();
     expect(second.agent).toBe(first.agent);
@@ -211,6 +214,35 @@ describe("DshTlsCaProvider", () => {
     expect(await provider.resolveForUrl("wss://100.64.0.10:3080/api/remote.mux")).toEqual({});
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("NODE_EXTRA_CA_CERTS");
+    provider.dispose();
+  });
+
+  it("同时存在 NODE_EXTRA_CA_CERTS 与显式 CA 路径时合并去重，并在环境变量文件 mtime 变化时重载", async () => {
+    const dir = makeTempDir();
+    const explicitPath = join(dir, "self-signed.pem");
+    const extraEnvPath = join(dir, "extra-root.pem");
+    writeFileSync(explicitPath, TEST_SELF_SIGNED_CERT_PEM, "utf8");
+    writeFileSync(extraEnvPath, TEST_ROOT_CA_PEM, "utf8");
+
+    const provider = new DshTlsCaProvider({
+      caCertPath: explicitPath,
+      extraCaCertsEnv: extraEnvPath,
+      rootCertificates: ["RUNTIME_ROOT", `${TEST_ROOT_CA_PEM}\n`],
+    });
+    const first = await provider.resolveForUrl("https://100.64.0.10:3080/api/session/list");
+    expect(first.ca).toBeDefined();
+    expect(first.ca).toContain("RUNTIME_ROOT");
+    expect(first.ca).toContain(TEST_SELF_SIGNED_CERT_PEM);
+    // 已存在于 runtime root（仅末尾换行不同）时按证书体去重，不重复塞入
+    expect(first.ca!.filter((c) => c.trim() === TEST_ROOT_CA_PEM.trim())).toHaveLength(1);
+    expect(first.agent).toBeDefined();
+
+    // 当 extraCaCertsEnv 文件更新 mtime 时应重建 Agent
+    const nextDate = new Date(Date.now() + 10_000);
+    utimesSync(extraEnvPath, nextDate, nextDate);
+    const second = await provider.resolveForUrl("https://100.64.0.10:3080/api/session/list");
+    expect(second.agent).toBeDefined();
+    expect(second.agent).not.toBe(first.agent);
     provider.dispose();
   });
 

@@ -6,12 +6,14 @@
  *   Node 内置模块一律经 `require(...)` 延迟加载，环境变量通过 `window.process?.env` 读取。
  * - 严格只读、零 `child_process`。
  * - **仅当目标 URL 为 `https:` / `wss:` 时才读取磁盘**；普通 `http:` / `ws:` 绝不碰文件系统。
- * - 自定义 CA 会**追加**到 Node 默认根证书列表（`tls.rootCertificates`）之后，而不是替换默认信任库，
- *   防止后续连接公共可信 HTTPS 服务时误伤默认 CA；同时复用按文件 `mtimeMs` 缓存的专用 `https.Agent`。
+ * - 自定义 CA 会**追加**到运行时默认信任库（`tls.getCACertificates("default")` 或回退 `tls.rootCertificates`，
+ *   并保留 `$NODE_EXTRA_CA_CERTS`）之后，而不是替换默认信任库，防止误伤系统根证书或启动期额外信任根；
+ *   同时复用按文件 `mtimeMs` 缓存的专用 `https.Agent`，并在重载或停用时等待在途请求结束后再回收旧 Agent。
  */
 
 import type { Agent as HttpsAgent } from "https";
 import { describeUnknown } from "../utils/describe";
+import { clearTimer, setTimer } from "../utils/timers";
 
 declare function require(module: string): unknown;
 
@@ -49,11 +51,23 @@ interface OsLike {
   homedir(): string;
 }
 
+interface SocketLike {
+  destroy(): void;
+  once(event: "close", listener: () => void): unknown;
+}
+
+interface AgentInternalLike {
+  sockets?: Record<string, SocketLike[] | undefined>;
+  freeSockets?: Record<string, SocketLike[] | undefined>;
+  requests?: Record<string, unknown[] | undefined>;
+}
+
 interface HttpsLike {
-  Agent: new (options: { ca?: Array<string | Buffer> }) => HttpsAgent;
+  Agent: new (options: { ca?: Array<string | Buffer>; keepAlive?: boolean }) => HttpsAgent;
 }
 
 interface TlsLike {
+  getCACertificates?: (type?: "default" | "system" | "bundled" | "extra") => readonly string[];
   rootCertificates?: readonly string[];
 }
 
@@ -88,14 +102,37 @@ function loadCrypto(): CryptoLike {
 
 function loadDefaultRootCertificates(): readonly string[] {
   try {
-    return loadTls().rootCertificates ?? [];
+    const tls = loadTls();
+    if (typeof tls.getCACertificates === "function") {
+      const certs = tls.getCACertificates("default");
+      if (Array.isArray(certs) && certs.length > 0) {
+        return certs.filter((c): c is string => typeof c === "string");
+      }
+    }
+    return tls.rootCertificates ?? [];
   } catch {
     return [];
   }
 }
 
+function mergeUniqueCertificates(...groups: ReadonlyArray<readonly string[]>): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const group of groups) {
+    for (const raw of group) {
+      const key = raw.replace(/\r\n/gu, "\n").trim();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      result.push(raw);
+    }
+  }
+  return result;
+}
+
 /**
- * 尽力读取 `$NODE_EXTRA_CA_CERTS`（仅当设置项 `dshCaCertPath` 留空时作为兜底）。
+ * 尽力读取 `$NODE_EXTRA_CA_CERTS`：
+ * - 当同时配置 `dshCaCertPath` 时，与默认信任库及显式 CA 证书合并叠加；
+ * - 当 `dshCaCertPath` 留空时，直接作为环境变量兜底 CA。
  * 渲染进程无裸 `process` 全局，因此通过 `window.process?.env` 读取并在异常时返回 `undefined`。
  */
 export function readExtraCaCertsEnv(): string | undefined {
@@ -212,6 +249,8 @@ interface CachedCaEntry {
   source: "explicit" | "env";
   path: string;
   mtimeMs: number;
+  extraEnvPath: string | null;
+  extraEnvMtimeMs: number | null;
   ca: string[];
   agent: HttpsAgent;
 }
@@ -279,8 +318,12 @@ export class DshTlsCaProvider {
   private readonly warn: (message: string) => void;
   private cached: CachedCaEntry | null = null;
   private inFlight: Promise<ResolvedTlsOptions> | null = null;
+  private retired = false;
   private disposed = false;
   private warnedEnvErrors = new Set<string>();
+  private readonly retiredAgents = new Set<HttpsAgent>();
+  private readonly watchedSockets = new WeakSet<object>();
+  private readonly drainTimers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(private readonly opts: DshTlsCaProviderOptions = {}) {
     this.readFile = opts.readFile ?? defaultReadFile;
@@ -288,78 +331,219 @@ export class DshTlsCaProvider {
     this.warn = opts.onWarn ?? ((msg) => console.warn(msg));
   }
 
+  /** 当前尚未排空、等待 socket 自然关闭的已退役 Agent 数量。 */
+  get pendingRetiredAgentCount(): number {
+    return this.retiredAgents.size;
+  }
+
   async resolveForUrl(url: string): Promise<ResolvedTlsOptions> {
-    if (this.disposed || !isTlsUrl(url)) return {};
+    if (this.disposed || this.retired || !isTlsUrl(url)) return {};
     const explicitRaw = (this.opts.caCertPath ?? "").trim();
     const envRaw = (this.opts.extraCaCertsEnv ?? "").trim();
     const source: "explicit" | "env" | null = explicitRaw.length > 0 ? "explicit" : envRaw.length > 0 ? "env" : null;
     if (source === null) return {};
 
     const path = normalizeCaCertPath(source === "explicit" ? explicitRaw : envRaw, this.opts.homedir);
+    const normalizedEnvPath =
+      source === "explicit" && envRaw.length > 0 ? normalizeCaCertPath(envRaw, this.opts.homedir) : null;
+    const secondaryEnvPath = normalizedEnvPath !== null && normalizedEnvPath !== path ? normalizedEnvPath : null;
     if (this.inFlight) return this.inFlight;
 
-    const run = this.loadOrReuse(source, path).finally(() => {
+    const run = this.loadOrReuse(source, path, secondaryEnvPath).finally(() => {
       if (this.inFlight === run) this.inFlight = null;
     });
     this.inFlight = run;
     return run;
   }
 
-  private async loadOrReuse(source: "explicit" | "env", path: string): Promise<ResolvedTlsOptions> {
+  private normalizeUnreadable(path: string, err: unknown): DshTlsCaError {
+    return err instanceof DshTlsCaError
+      ? err
+      : new DshTlsCaError(
+          TLS_CA_ERROR_CODES.unreadable,
+          `Cannot load custom CA certificate file ${path}: ${describeUnknown(err)}`,
+          err
+        );
+  }
+
+  private warnEnvOnce(path: string, err: unknown): void {
+    const normalized = this.normalizeUnreadable(path, err);
+    const warnKey = `${path}\0${normalized.message}`;
+    if (!this.warnedEnvErrors.has(warnKey)) {
+      this.warnedEnvErrors.add(warnKey);
+      this.warn(`[dsh-bridge] Ignoring unusable NODE_EXTRA_CA_CERTS: ${normalized.message}`);
+    }
+  }
+
+  private async loadOrReuse(
+    source: "explicit" | "env",
+    path: string,
+    secondaryEnvPath: string | null
+  ): Promise<ResolvedTlsOptions> {
     try {
       const mtimeMs = await this.readMtime(path);
+      let extraEnvMtimeMs: number | null = null;
+      if (secondaryEnvPath !== null) {
+        try {
+          extraEnvMtimeMs = await this.readMtime(secondaryEnvPath);
+        } catch (err) {
+          this.warnEnvOnce(secondaryEnvPath, err);
+          extraEnvMtimeMs = null;
+        }
+      }
       if (this.disposed) return {};
       if (
+        !this.retired &&
         this.cached !== null &&
         this.cached.source === source &&
         this.cached.path === path &&
-        this.cached.mtimeMs === mtimeMs
+        this.cached.mtimeMs === mtimeMs &&
+        this.cached.extraEnvPath === secondaryEnvPath &&
+        this.cached.extraEnvMtimeMs === extraEnvMtimeMs
       ) {
         return { ca: this.cached.ca, agent: this.cached.agent };
       }
+
       const pemText = await this.readFile(path);
       if (this.disposed) return {};
       const customBlocks = validateCaPem(pemText, path);
-      const roots = this.opts.rootCertificates ?? loadDefaultRootCertificates();
-      const ca = [...roots, ...customBlocks];
-      const AgentCtor = loadHttps().Agent;
-      const agent = new AgentCtor({ ca });
 
-      this.clearCache();
-      this.cached = { source, path, mtimeMs, ca, agent };
+      let envBlocks: string[] = [];
+      if (secondaryEnvPath !== null && extraEnvMtimeMs !== null) {
+        try {
+          const envPem = await this.readFile(secondaryEnvPath);
+          if (this.disposed) return {};
+          envBlocks = validateCaPem(envPem, secondaryEnvPath);
+        } catch (err) {
+          this.warnEnvOnce(secondaryEnvPath, err);
+          extraEnvMtimeMs = null;
+          envBlocks = [];
+        }
+      }
+
+      const roots = this.opts.rootCertificates ?? loadDefaultRootCertificates();
+      const ca = mergeUniqueCertificates(roots, envBlocks, customBlocks);
+      const AgentCtor = loadHttps().Agent;
+      const agent = new AgentCtor({ ca, keepAlive: false });
+      if (this.disposed) {
+        try {
+          agent.destroy();
+        } catch {
+          // 尽力销毁
+        }
+        return {};
+      }
+
+      this.retireCache();
+      if (this.retired) {
+        this.retiredAgents.add(agent);
+        const timer = setTimer(() => {
+          this.drainTimers.delete(timer);
+          if (!this.disposed) this.retireAgent(agent);
+        }, 0);
+        this.drainTimers.add(timer);
+        return { ca, agent };
+      }
+      this.cached = {
+        source,
+        path,
+        mtimeMs,
+        extraEnvPath: secondaryEnvPath,
+        extraEnvMtimeMs,
+        ca,
+        agent,
+      };
       return { ca, agent };
     } catch (err) {
-      this.clearCache();
-      const normalized =
-        err instanceof DshTlsCaError
-          ? err
-          : new DshTlsCaError(
-              TLS_CA_ERROR_CODES.unreadable,
-              `Cannot load custom CA certificate file ${path}: ${describeUnknown(err)}`,
-              err
-            );
+      this.retireCache();
+      const normalized = this.normalizeUnreadable(path, err);
       if (source === "explicit") throw normalized;
-      const warnKey = `${path}\0${normalized.message}`;
-      if (!this.warnedEnvErrors.has(warnKey)) {
-        this.warnedEnvErrors.add(warnKey);
-        this.warn(`[dsh-bridge] Ignoring unusable NODE_EXTRA_CA_CERTS: ${normalized.message}`);
-      }
+      this.warnEnvOnce(path, normalized);
       return {};
     }
   }
 
-  private clearCache(): void {
-    if (!this.cached) return;
-    try {
-      this.cached.agent.destroy();
-    } catch {
-      // 尽力销毁旧 Agent 连接池
+  private retireAgent(agent: HttpsAgent): void {
+    const internal = agent as unknown as AgentInternalLike;
+    for (const list of Object.values(internal.freeSockets ?? {})) {
+      if (!Array.isArray(list)) continue;
+      for (const socket of list) {
+        try {
+          socket?.destroy();
+        } catch {
+          // 尽力销毁空闲 socket
+        }
+      }
     }
-    this.cached = null;
+    const activeSockets = Object.values(internal.sockets ?? {})
+      .flat()
+      .filter((s): s is SocketLike => Boolean(s));
+    const pendingRequests = Object.values(internal.requests ?? {})
+      .flat()
+      .filter(Boolean);
+    if (activeSockets.length === 0 && pendingRequests.length === 0) {
+      this.retiredAgents.delete(agent);
+      try {
+        agent.destroy();
+      } catch {
+        // 尽力销毁已排空 Agent
+      }
+      return;
+    }
+
+    this.retiredAgents.add(agent);
+    const onSettled = () => {
+      queueMicrotask(() => {
+        if (!this.disposed) this.retireAgent(agent);
+      });
+    };
+    for (const socket of activeSockets) {
+      if (this.watchedSockets.has(socket)) continue;
+      this.watchedSockets.add(socket);
+      try {
+        socket.once("close", onSettled);
+      } catch {
+        // 忽略非标准 socket
+      }
+    }
   }
 
+  private retireCache(): void {
+    if (!this.cached) return;
+    const prev = this.cached;
+    this.cached = null;
+    this.retireAgent(prev.agent);
+  }
+
+  /**
+   * 退役当前提供器：不强杀仍在传输中的 HTTPS socket，等其自然结束后再释放旧 Agent。
+   */
+  retire(): void {
+    this.retired = true;
+    this.retireCache();
+  }
+
+  /** 卸载兜底强制清理：销毁当前与所有仍在等待排空的旧 Agent。 */
   dispose(): void {
     this.disposed = true;
-    this.clearCache();
+    this.retired = true;
+    for (const timer of this.drainTimers) clearTimer(timer);
+    this.drainTimers.clear();
+    if (this.cached) {
+      try {
+        this.cached.agent.destroy();
+      } catch {
+        // 尽力销毁
+      }
+      this.cached = null;
+    }
+    for (const agent of this.retiredAgents) {
+      try {
+        agent.destroy();
+      } catch {
+        // 尽力销毁
+      }
+    }
+    this.retiredAgents.clear();
   }
 }
