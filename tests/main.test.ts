@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeBase64Url } from "../src/transport/auth";
+import { TEST_LEAF_CERT_PEM, TEST_LEAF_KEY_PEM, TEST_ROOT_CA_PEM } from "./fixtures/tlsCerts";
 
 const state = vi.hoisted(() => ({
   notices: [] as string[],
@@ -860,6 +862,113 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       plugin.onunload();
       await new Promise<void>((r) => serverA.srv.close(() => r()));
       await new Promise<void>((r) => serverB.srv.close(() => r()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("syncConnectionConfig 热同步 dshUrl/dshCaCertPath，并在从远端切回回环时重新启用自动发现", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsh-main-sync-"));
+    const credsPath = join(dir, ".credentials.yaml");
+    const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+    writeFileSync(
+      credsPath,
+      [
+        "records:",
+        "  client-connection/browser-session:",
+        "    kind: grant",
+        "    payload:",
+        "      version: 1",
+        `      secret: ${secretB64}`,
+        "",
+      ].join("\n")
+    );
+
+    const plugin = new DshPlugin(null as never, null as never);
+    try {
+      state.initialSettings = { dshUrl: "https://100.64.0.10:3080", dshCredentialsPath: credsPath };
+      vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(false);
+      await plugin.onload();
+      await flush();
+
+      const mux = state.muxInstances[0];
+      // 非回环失败会置 givenUp，避免扫描本机
+      const findSpy = vi.spyOn(plugin, "findWorkingDshUrl").mockResolvedValue(null);
+      for (let i = 0; i < REFIND_FAILURES; i++) mux.onRefused?.();
+      await flush();
+      expect(findSpy).not.toHaveBeenCalled();
+
+      // 配置未变化时 syncConnectionConfig 必须是 no-op
+      const rebindBefore = mux.rebindCalls.length;
+      await plugin.syncConnectionConfig();
+      expect(mux.rebindCalls).toHaveLength(rebindBefore);
+
+      // 在设置里改回本机回环地址与 CA 路径后调用 syncConnectionConfig：热切并重置 refind 状态
+      plugin.settings.values.dshUrl = "http://127.0.0.1:3099/";
+      plugin.settings.values.dshCaCertPath = join(dir, "rootCA.pem");
+      await plugin.syncConnectionConfig();
+      expect(mux.rebindCalls.at(-1)).toBe("http://127.0.0.1:3099");
+
+      for (let i = 0; i < REFIND_FAILURES; i++) mux.onRefused?.();
+      await flush();
+      expect(findSpy).toHaveBeenCalledWith("http://127.0.0.1:3099", true);
+    } finally {
+      plugin.onunload();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("probeDshUrl 使用当前 tlsProvider 验证自定义 CA 的 HTTPS 服务", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsh-main-https-probe-"));
+    const credsPath = join(dir, ".credentials.yaml");
+    const caPath = join(dir, "rootCA.pem");
+    const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+    writeFileSync(
+      credsPath,
+      [
+        "records:",
+        "  client-connection/browser-session:",
+        "    kind: grant",
+        "    payload:",
+        "      version: 1",
+        `      secret: ${secretB64}`,
+        "",
+      ].join("\n")
+    );
+    writeFileSync(caPath, TEST_ROOT_CA_PEM, "utf8");
+
+    const srv = createHttpsServer({ cert: TEST_LEAF_CERT_PEM, key: TEST_LEAF_KEY_PEM }, (req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { rpcId: string };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            type: "server-response",
+            rpcId: parsed.rpcId,
+            result: { ok: true, value: { items: [] } },
+          })
+        );
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const httpsPort = (srv.address() as { port: number }).port;
+    const httpsUrl = `https://127.0.0.1:${httpsPort}`;
+
+    const plugin = new DshPlugin(null as never, null as never);
+    try {
+      state.initialSettings = { dshUrl: httpsUrl, dshCredentialsPath: credsPath, dshCaCertPath: "" };
+      await plugin.onload();
+      await flush();
+
+      expect(await plugin.probeDshUrl(httpsUrl)).toBe(false);
+
+      plugin.settings.values.dshCaCertPath = caPath;
+      await plugin.syncConnectionConfig();
+      expect(await plugin.probeDshUrl(httpsUrl)).toBe(true);
+    } finally {
+      plugin.onunload();
+      await new Promise<void>((r) => srv.close(() => r()));
       rmSync(dir, { recursive: true, force: true });
     }
   });

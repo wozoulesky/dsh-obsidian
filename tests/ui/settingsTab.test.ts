@@ -14,6 +14,7 @@ function fakePlugin() {
         historyPageSize: 50,
         inlineEditSessionId: "",
         dshCredentialsPath: "",
+        dshCaCertPath: "",
         language: "auto" as LanguageSetting,
       } satisfies DshPluginSettings,
       save: async () => {},
@@ -190,10 +191,52 @@ describe("诊断连接按钮", () => {
     expect(mockNotices.at(-1)).toContain("something unexpected");
   });
 
-  it("声明式定义里也带诊断项（1.13+ 路径不会漏掉该功能）", () => {
+  it("声明式定义里也带诊断项与 HTTPS CA 证书项（1.13+ 路径不会漏掉该功能）", () => {
     const tab = new DshSettingTab(null as never, fakePlugin() as never);
     const names = tab.getSettingDefinitions().map((d) => (d as { name?: string }).name);
     expect(names).toContain("诊断连接");
+    expect(names).toContain("HTTPS CA 根证书文件路径（留空默认）");
+  });
+
+  it("点击诊断前先调用 syncConnectionConfig 热同步设置，并在地址非 http/https 时直接给出不可达诊断", async () => {
+    resetMockSettingHandlers();
+    mockNotices.length = 0;
+    const events: string[] = [];
+    const plugin = {
+      settings: {
+        values: { ...fakePlugin().settings.values, dshUrl: "https://100.64.0.10:3080", dshCaCertPath: "/tmp/rootCA.pem" },
+        save: async () => {},
+        saveDebounced: () => {},
+        flush: async () => {},
+      },
+      syncConnectionConfig: vi.fn(async () => {
+        events.push("sync");
+      }),
+      findWorkingDshUrl: vi.fn(async () => null),
+      applyBaseUrl: vi.fn(async () => {}),
+      runtime: {
+        i18n: new I18n(),
+        client: {
+          list: vi.fn(async () => {
+            events.push("list");
+            return { ok: true, value: { items: [] } };
+          }),
+        },
+      },
+    };
+    const tab = new DshSettingTab(null as never, plugin as never);
+    tab.display();
+    await mockButtonOnClick[DIAGNOSE_BUTTON_INDEX]();
+
+    expect(events).toEqual(["sync", "list"]);
+    expect(mockNotices.at(-1)).toContain("连接正常");
+
+    // 非法 URL（例如漏写 https://）不测旧客户端，直接诊断为不可达
+    mockNotices.length = 0;
+    plugin.settings.values.dshUrl = "100.64.0.10:3080";
+    await mockButtonOnClick[DIAGNOSE_BUTTON_INDEX]();
+    expect(plugin.runtime.client.list).toHaveBeenCalledTimes(1);
+    expect(mockNotices.at(-1)).toContain("DSH 地址解析不了");
   });
 });
 
@@ -231,12 +274,12 @@ describe("设置写入路径（TASK-028 项 1）", () => {
     const tab = new DshSettingTab(null as never, plugin as never);
     tab.display();
 
-    expect(mockTextOnChange).toHaveLength(5); // 5 个文本输入（dshUrl / 提及上限 / 内联超时 / 历史页大小 / 凭据路径）
+    expect(mockTextOnChange).toHaveLength(6); // 6 个文本输入（dshUrl / 提及上限 / 内联超时 / 历史页大小 / 凭据路径 / CA 证书路径）
     for (const onChange of mockTextOnChange) {
       void onChange("1234");
       void onChange("1235");
     }
-    expect(calls.saveDebounced).toBe(10);
+    expect(calls.saveDebounced).toBe(12);
     expect(calls.save).toBe(0);
   });
 
@@ -255,13 +298,19 @@ describe("设置写入路径（TASK-028 项 1）", () => {
     expect(plugin.settings.values.inlineEditSessionId).toBe("");
   });
 
-  it("hide()：关闭面板时把挂起的防抖写入落盘，且不吞掉框架自身的隐藏逻辑", () => {
+  it("hide()：关闭面板时把挂起的防抖写入落盘，且不吞掉框架自身的隐藏逻辑；有 syncConnectionConfig 时热同步配置", () => {
     const { plugin, calls } = countingPlugin();
     const tab = new DshSettingTab(null as never, plugin as never);
     tab.setControlValue("dshUrl", "http://127.0.0.1:3200");
     tab.hide();
     expect(calls.flush).toBe(1);
     expect((tab as unknown as { hidden: number }).hidden).toBe(1); // super.hide() 仍被执行
+
+    const syncSpy = vi.fn(async () => {});
+    const syncingPlugin = Object.assign(countingPlugin().plugin, { syncConnectionConfig: syncSpy });
+    const tab2 = new DshSettingTab(null as never, syncingPlugin as never);
+    tab2.hide();
+    expect(syncSpy).toHaveBeenCalledTimes(1);
   });
 });
 

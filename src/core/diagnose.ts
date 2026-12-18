@@ -23,6 +23,10 @@ export type DshFailureKind =
   | "unreachable"
   /** 连上了但无响应：进程卡住或端口被别的服务占用。 */
   | "notResponding"
+  /** HTTPS 证书校验失败：自签/mkcert 未配置根 CA 或证书 SAN 不包含目标主机/IP。 */
+  | "tlsFailed"
+  /** 用户指定的自定义 CA 证书文件不存在、不可读或内容无效。 */
+  | "caInvalid"
   /** HTTP 404：本机 DSH 过旧，没有该 API（版本兼容问题）。 */
   | "versionMismatch"
   /** HTTP 401/403 或凭据文件不可读：认证不可用。 */
@@ -34,10 +38,18 @@ const HINT_KEYS: Record<DshFailureKind, string | null> = {
   notRunning: "diag.notRunning",
   unreachable: "diag.unreachable",
   notResponding: "diag.notResponding",
+  tlsFailed: "diag.tlsFailed",
+  caInvalid: "diag.caInvalid",
   versionMismatch: "diag.versionMismatch",
   authFailed: "diag.authFailed",
   unknown: null,
 };
+
+const TLS_CERT_ERROR_CODE_REGEX =
+  /\b(?:DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT(?:_LOCALLY)?|CERT_HAS_EXPIRED|CERT_NOT_YET_VALID|ERR_TLS_CERT_ALTNAME_INVALID|CERT_UNTRUSTED|INVALID_CA)\b/;
+
+const TLS_CERT_PHRASE_REGEX =
+  /self[- ]signed certificate|unable to verify the first certificate|unable to get local issuer certificate|certificate has expired|certificate is not yet valid|Hostname\/IP does not match certificate/i;
 
 /**
  * 把底层错误串归类为可诊断的失败种类。
@@ -48,10 +60,15 @@ const HINT_KEYS: Record<DshFailureKind, string | null> = {
  * 关键词匹配保留为兜底：历史日志、服务端原文、第三方错误仍没有码。
  */
 export function classifyDshFailure(message: string): DshFailureKind {
-  // 1) errno / HTTP 状态最具体，先判（`transport/http-status: HTTP 401` 要靠这里细分）
+  // 0) 配置错误码先判（自定义 CA 文件不可用 / 非法 URL 格式）
+  if (/\btransport\/ca-(?:unreadable|invalid)\b/.test(message)) return "caInvalid";
+  if (/\bauth\/base-url-/.test(message)) return "unreachable";
+
+  // 1) errno / TLS / HTTP 状态最具体，先判（`transport/http-status: HTTP 401` 要靠这里细分）
   if (/ECONNREFUSED/.test(message)) return "notRunning";
   if (/\bENOTFOUND\b|EAI_AGAIN|getaddrinfo/i.test(message)) return "unreachable";
   if (/ETIMEDOUT|timeout after|timed out|Timeout/i.test(message)) return "notResponding";
+  if (TLS_CERT_ERROR_CODE_REGEX.test(message) || TLS_CERT_PHRASE_REGEX.test(message)) return "tlsFailed";
   if (/HTTP\s*404/.test(message)) return "versionMismatch";
   if (/HTTP\s*(401|403)/.test(message)) return "authFailed";
 
@@ -94,7 +111,9 @@ export async function probeDshConnection(list: () => Promise<RpcResult<unknown>>
     const kind = classifyDshFailure(detail);
     return { ok: false, detail, kind, hintKey: failureHintKey(kind) };
   } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
+    const raw = err instanceof Error ? err.message : String(err);
+    const code = typeof err === "object" && err !== null ? (err as { code?: unknown }).code : undefined;
+    const detail = typeof code === "string" && code.length > 0 && !raw.includes(code) ? `${code}: ${raw}` : raw;
     const kind = classifyDshFailure(detail);
     return { ok: false, detail, kind, hintKey: failureHintKey(kind) };
   }
@@ -688,6 +707,15 @@ export function sameUrl(a: string, b: string): boolean {
   return norm(a) === norm(b);
 }
 
+export function isValidHttpUrl(url: string): boolean {
+  try {
+    const protocol = new URL(url).protocol;
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 地址是否指向本机。`localhost` 也算（macOS 上可能先解析到 ::1，但插件探测的是 127.0.0.1）。
  *
@@ -735,8 +763,23 @@ export async function firstReachableDshUrl(
   return index === -1 ? null : candidates[index];
 }
 
-/** Node 网络层 errno 白名单（未包装成 TransportFailure 时的底层 socket 错误）。 */
-const NODE_NETWORK_ERRNOS = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT"]);
+/** Node 网络层 / TLS 错误码白名单（未包装成 TransportFailure 时的底层 socket/TLS 错误）。 */
+const NODE_NETWORK_ERRNOS = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ETIMEDOUT",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "CERT_UNTRUSTED",
+  "INVALID_CA",
+]);
 
 /**
  * 仅对传输层/认证层故障提取诊断提示键；服务端业务自由文本（如 "Missing API credentials for provider openai"
@@ -750,11 +793,14 @@ function actionFailureHintKey(err: unknown, raw: string): string | null {
     }
     return null;
   }
-  // 无结构化 code 时，只匹配强传输/鉴权契约特征（errno / HTTP 状态 / 显式 auth/ 或 transport/ 码 / 传输超时前缀），
+  // 无结构化 code 时，只匹配强传输/TLS/鉴权契约特征（errno / TLS 错误码与短语 / HTTP 状态 / 显式 auth/ 或 transport/ 码 / 传输超时前缀），
   // 跳过宽泛的自由文本关键词（如 credentials / timed out）。
+  if (/\btransport\/ca-(?:unreadable|invalid)\b/.test(raw)) return failureHintKey("caInvalid");
+  if (/\bauth\/base-url-/.test(raw)) return failureHintKey("unreachable");
   if (/ECONNREFUSED/.test(raw)) return failureHintKey("notRunning");
   if (/\bENOTFOUND\b|EAI_AGAIN|getaddrinfo/i.test(raw)) return failureHintKey("unreachable");
   if (/ETIMEDOUT|timeout after|\btransport\/timeout\b/i.test(raw)) return failureHintKey("notResponding");
+  if (TLS_CERT_ERROR_CODE_REGEX.test(raw) || TLS_CERT_PHRASE_REGEX.test(raw)) return failureHintKey("tlsFailed");
   if (/HTTP\s*404/.test(raw)) return failureHintKey("versionMismatch");
   if (/HTTP\s*(401|403)|\bauth\//.test(raw)) return failureHintKey("authFailed");
   return null;

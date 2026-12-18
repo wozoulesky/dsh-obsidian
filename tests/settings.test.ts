@@ -35,8 +35,20 @@ describe("DshSettings.load", () => {
     await settings.load();
     expect(settings.values.historyPageSize).toBe(5);
     expect(settings.values.mentionMaxChars).toBe(DEFAULT_SETTINGS.mentionMaxChars);
+    expect(settings.values.dshCaCertPath).toBe("");
     expect(settings.values.language).toBe("auto");
     expect(settings.dshUrl).toBe("http://loaded:3080"); // 访问器去掉尾部斜杠
+  });
+
+  it("非字符串路径字段在加载时自动归一化为空串，合法路径原样保留", async () => {
+    const malformed = makeSettings({ dshCredentialsPath: 123, dshCaCertPath: null });
+    await malformed.settings.load();
+    expect(malformed.settings.values.dshCredentialsPath).toBe("");
+    expect(malformed.settings.values.dshCaCertPath).toBe("");
+
+    const valid = makeSettings({ dshCaCertPath: "/Users/alice/rootCA.pem" });
+    await valid.settings.load();
+    expect(valid.settings.values.dshCaCertPath).toBe("/Users/alice/rootCA.pem");
   });
 
   it("language 保留合法值（auto/zh/en），非法持久化值自动归一化回 auto", async () => {

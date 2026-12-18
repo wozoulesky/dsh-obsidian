@@ -45,6 +45,7 @@ import {
 } from "./types";
 import { AUTH_ERROR_CODES, DshAuthError, type DshCookieAuth } from "./auth";
 import { RemoteMuxTransport, type RemoteMuxTransportOptions } from "./muxStream";
+import { DshTlsCaError, type DshTlsCaProvider, type ResolvedTlsOptions, type TlsResolver } from "./tls";
 import { clearTimer, setTimer } from "../utils/timers";
 
 /**
@@ -58,6 +59,10 @@ export const TRANSPORT_ERROR_CODES = {
   httpStatus: "transport/http-status",
   /** 连接被对端中断/重置。 */
   connectionFailed: "transport/connection-failed",
+  /** 自定义 CA 证书文件不可读或不存在。 */
+  caUnreadable: "transport/ca-unreadable",
+  /** 自定义 CA 证书文件内容无效或仅为叶子证书。 */
+  caInvalid: "transport/ca-invalid",
   /** 其余本地传输异常归一化。 */
   unexpected: "transport/unexpected",
 } as const;
@@ -75,11 +80,24 @@ export interface PostJsonHeaders {
   [name: string]: string | number | undefined;
 }
 
+function formatSocketError(err: Error): string {
+  const code = (err as { code?: unknown }).code;
+  return typeof code === "string" && code.length > 0 && !err.message.includes(code)
+    ? `${code}: ${err.message}`
+    : err.message;
+}
+
 /**
  * Node http/https POST，返回响应文本；非 2xx 或提前断开抛 TransportFailure；硬超时兜底。
  * headers 用于注入 Cookie（批 1 的 DshCookieAuth.cookieHeader()）；保持向后兼容的默认参数。
  */
-export function postJson(url: string, body: string, timeoutMs: number, headers?: PostJsonHeaders): Promise<string> {
+export function postJson(
+  url: string,
+  body: string,
+  timeoutMs: number,
+  headers?: PostJsonHeaders,
+  tlsOptions?: ResolvedTlsOptions
+): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     let settled = false;
     let deadline: ReturnType<typeof setTimeout> | null = null;
@@ -92,10 +110,11 @@ export function postJson(url: string, body: string, timeoutMs: number, headers?:
     try {
       const u = new URL(url);
       const isHttps = u.protocol === "https:";
+      const hostname = u.hostname.startsWith("[") && u.hostname.endsWith("]") ? u.hostname.slice(1, -1) : u.hostname;
       deadline = setTimer(() => fail(new TransportFailure(TRANSPORT_ERROR_CODES.timeout, `timeout after ${timeoutMs}ms`)), timeoutMs);
       const req = (isHttps ? https : http).request(
         {
-          hostname: u.hostname,
+          hostname,
           port: u.port ? Number(u.port) : isHttps ? 443 : 80,
           path: u.pathname,
           method: "POST",
@@ -104,6 +123,8 @@ export function postJson(url: string, body: string, timeoutMs: number, headers?:
             "content-length": Buffer.byteLength(body),
             ...(headers ?? {}),
           },
+          ...(isHttps && tlsOptions?.ca ? { ca: tlsOptions.ca } : {}),
+          ...(isHttps && tlsOptions?.agent ? { agent: tlsOptions.agent } : {}),
         },
         (res) => {
           const chunks: Buffer[] = [];
@@ -121,11 +142,23 @@ export function postJson(url: string, body: string, timeoutMs: number, headers?:
           });
           res.on("aborted", () => fail(new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, `connection aborted for ${url}`)));
           res.on("close", () => fail(new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, `connection closed prematurely for ${url}`)));
-          res.on("error", (err) => fail(new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, err.message, err)));
+          res.on("error", (err) =>
+            fail(
+              err instanceof TransportFailure
+                ? err
+                : new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, formatSocketError(err), err)
+            )
+          );
         }
       );
       req.setTimeout(timeoutMs, () => req.destroy(new TransportFailure(TRANSPORT_ERROR_CODES.timeout, `timeout after ${timeoutMs}ms`)));
-      req.on("error", (err) => fail(new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, err.message, err)));
+      req.on("error", (err) =>
+        fail(
+          err instanceof TransportFailure
+            ? err
+            : new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, formatSocketError(err), err)
+        )
+      );
       req.write(body);
       req.end();
     } catch (err) {
@@ -142,6 +175,8 @@ export interface DshClientOptions {
   auth?: DshCookieAuth;
   /** 测试注入：cookieHeader 函数（返回完整 Cookie 头值，不含 Cookie: 前缀）。 */
   cookieHeader?: () => Promise<string>;
+  /** 可选自定义 HTTPS/WSS TLS 解析器或 CA 提供器。 */
+  tls?: TlsResolver | DshTlsCaProvider;
   /**
    * 测试注入：流物理层（缺省内部构造 RemoteMuxTransport）。
    * 传入时忽略 transport 选项；auth/cookieHeader 若注入则透传给默认物理层。
@@ -161,6 +196,7 @@ export class DshClient {
       this.stream = new RemoteMuxTransport(opts.baseUrl, {
         auth: opts.auth,
         cookieHeader: opts.cookieHeader,
+        tls: (wsUrl) => this.resolveTls(wsUrl),
         onState: opts.transportOptions?.onState,
         onRefused: opts.transportOptions?.onRefused,
         onUnauthorized: (rejectedCookie) => {
@@ -195,7 +231,11 @@ export class DshClient {
    * 保持实例身份不变：`manager`/`approvals`/`globalStreams` 都持有本 client，
    * 换实例等于重挂整条 runtime 依赖。
    */
-  rebindBaseUrl(baseUrl: string, auth?: DshClientOptions["auth"] | (() => Promise<string>)): void {
+  rebindBaseUrl(
+    baseUrl: string,
+    auth?: DshClientOptions["auth"] | (() => Promise<string>),
+    tls?: DshClientOptions["tls"] | null
+  ): void {
     this.opts = { ...this.opts, baseUrl };
     if (typeof auth === "function") {
       this.opts.cookieHeader = auth;
@@ -204,10 +244,34 @@ export class DshClient {
       this.opts.auth = auth;
       delete this.opts.cookieHeader;
     }
+    if (tls === null) {
+      delete this.opts.tls;
+    } else if (tls !== undefined) {
+      this.opts.tls = tls;
+    }
     // 用闭包而不是传 auth 对象：auth 在 rebind 时被替换，闭包保证永远解析到**当前** opts，
     // 不会像 mux 构造期 `() => auth.cookieHeader()` 那样捕获旧 authority。
     this.modelCatalogEndpoint = null;
-    this.stream?.rebindBaseUrl(baseUrl, async () => String((await this.authHeader()).cookie ?? ""));
+    this.stream?.rebindBaseUrl(
+      baseUrl,
+      async () => String((await this.authHeader()).cookie ?? ""),
+      (wsUrl) => this.resolveTls(wsUrl)
+    );
+  }
+
+  private async resolveTls(url: string): Promise<ResolvedTlsOptions> {
+    const tls = this.opts.tls;
+    if (!tls) return {};
+    try {
+      return typeof tls === "function" ? await tls(url) : await tls.resolveForUrl(url);
+    } catch (err) {
+      if (err instanceof DshTlsCaError) {
+        throw new TransportFailure(err.code, `${err.code}: ${err.message}`, err);
+      }
+      throw err instanceof TransportFailure
+        ? err
+        : new TransportFailure(TRANSPORT_ERROR_CODES.unexpected, err instanceof Error ? err.message : String(err), err);
+    }
   }
 
   private async authHeader(): Promise<PostJsonHeaders> {
@@ -231,12 +295,13 @@ export class DshClient {
           : new DshAuthError(AUTH_ERROR_CODES.unexpected, err instanceof Error ? err.message : String(err), err);
       }
     };
-    const url = `${this.opts.baseUrl}/api/${method}`;
+    const url = `${this.opts.baseUrl.replace(/\/+$/, "")}/api/${method}`;
     const body = JSON.stringify(request);
     let headers = await resolveHeaders();
+    const tlsOptions = await this.resolveTls(url);
     let text: string;
     try {
-      text = await postJson(url, body, timeoutMs, headers);
+      text = await postJson(url, body, timeoutMs, headers, tlsOptions);
     } catch (err) {
       if (this.opts.auth && isUnauthorizedFailure(err)) {
         const rejected = typeof headers.cookie === "string" ? headers.cookie : undefined;
@@ -244,7 +309,7 @@ export class DshClient {
         if (outcome === "rotated" || outcome === "already-rotated") {
           if (outcome === "rotated") this.stream?.reconnectAfterAuthRotation();
           headers = await resolveHeaders();
-          text = await postJson(url, body, timeoutMs, headers);
+          text = await postJson(url, body, timeoutMs, headers, tlsOptions);
         } else {
           throw err;
         }

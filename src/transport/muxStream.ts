@@ -47,6 +47,8 @@ export interface RemoteMuxTransportOptions {
   auth?: DshCookieAuth;
   /** 测试注入：cookieHeader 函数（返回完整 Cookie 头值，不含 Cookie: 前缀）。 */
   cookieHeader?: () => Promise<string>;
+  /** 可选自定义 WSS TLS 解析器（注入 `ca`）。 */
+  tls?: (wsUrl: string) => Promise<{ ca?: Array<string | Buffer> }>;
   /** 状态变化（去重后的转换）：main.ts 接状态栏。 */
   onState?: (state: MuxState) => void;
   /**
@@ -181,6 +183,7 @@ export class RemoteMuxTransport {
   private readonly backoffMaxMs: number;
   /** 凭据来源。可变：换端口时 authority 变了，必须换新的 cookie 生产者（见 rebindBaseUrl）。 */
   private cookie: (() => Promise<string>) | undefined;
+  private tls: ((wsUrl: string) => Promise<{ ca?: Array<string | Buffer> }>) | undefined;
   private readonly onState: ((state: MuxState) => void) | undefined;
   private readonly onRefused: (() => void) | undefined;
   private readonly onUnauthorized: ((rejectedCookie?: string) => void) | undefined;
@@ -202,6 +205,7 @@ export class RemoteMuxTransport {
     this.onRefused = options.onRefused;
     const auth = options.auth;
     this.onUnauthorized = options.onUnauthorized ?? (auth ? (rejected) => auth.invalidateOnUnauthorized(rejected) : undefined);
+    this.tls = options.tls;
     if (options.cookieHeader) this.cookie = options.cookieHeader;
     else if (auth) this.cookie = () => auth.cookieHeader();
   }
@@ -237,7 +241,11 @@ export class RemoteMuxTransport {
    * 这里直接续上连接——调用方不该被要求"记得再调一次 start()"，
    * 漏调就会静默停在 reconnecting，正是本函数要消灭的那类故障。
    */
-  rebindBaseUrl(baseUrl: string, cookieHeader?: () => Promise<string>): void {
+  rebindBaseUrl(
+    baseUrl: string,
+    cookieHeader?: () => Promise<string>,
+    tls?: ((wsUrl: string) => Promise<{ ca?: Array<string | Buffer> }>) | null
+  ): void {
     const wasActive = !this.stopped;
     this.baseUrl = baseUrl;
     // 凭据来源必须一起换：cookie 名 = `dsh-auth-<sha256(authority)>`，authority 含端口，
@@ -245,6 +253,7 @@ export class RemoteMuxTransport {
     // 注意不能依赖构造期 `() => auth.cookieHeader()` 那个闭包：它捕获的是**旧 auth 对象**，
     // 换端口后旧 auth 的 authority 已经错了。
     if (cookieHeader) this.cookie = cookieHeader;
+    if (tls !== undefined) this.tls = tls ?? undefined;
     this.generation++; // 在途连接与帧全部失效
     const socket = this.socket;
     this.socket = null;
@@ -434,9 +443,27 @@ export class RemoteMuxTransport {
           finish(() => reject(new RemoteStreamCarrierError("api gateway: Remote stream connection attempt superseded")));
           return;
         }
+        const url = this.muxUrl();
+        let tlsOpts: { ca?: Array<string | Buffer> } | undefined;
+        if (this.tls) {
+          try {
+            tlsOpts = await this.tls(url);
+          } catch (err) {
+            failWithoutSocket(err instanceof Error ? err : new Error(String(err)));
+            return;
+          }
+          if (gen !== this.generation || this.stopped) {
+            finish(() => reject(new RemoteStreamCarrierError("api gateway: Remote stream connection attempt superseded")));
+            return;
+          }
+        }
         let socket: WebSocket;
         try {
-          socket = new WebSocket(this.muxUrl(), { handshakeTimeout: 5000, headers: headers ?? {} });
+          socket = new WebSocket(url, {
+            handshakeTimeout: 5000,
+            headers: headers ?? {},
+            ...(tlsOpts?.ca ? { ca: tlsOpts.ca } : {}),
+          });
         } catch (err) {
           failWithoutSocket(
             new RemoteStreamCarrierError(`WebSocket construction failed: ${err instanceof Error ? err.message : String(err)}`)

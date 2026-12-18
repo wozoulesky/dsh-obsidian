@@ -14,6 +14,12 @@ export interface DshPluginSettings {
    * 此时用户在这里手填路径是唯一确定性途径（TASK-034 记录的兼容性缺口）。
    */
   dshCredentialsPath: string;
+  /**
+   * 可选：自定义 HTTPS CA 根证书文件路径（PEM 格式；留空 = 使用默认信任库，若存在 `$NODE_EXTRA_CA_CERTS` 则自动兜底）。
+   *
+   * 仅在连接 `https://` / `wss://` 地址时读取，适用于 mkcert、自签或内网私有 CA 签发的服务端证书。
+   */
+  dshCaCertPath: string;
   /** 界面语言偏好：auto 跟随 Obsidian，zh/en 手动锁定。 */
   language: LanguageSetting;
 }
@@ -26,6 +32,7 @@ export const DEFAULT_SETTINGS: DshPluginSettings = {
   historyPageSize: 20,
   inlineEditSessionId: "",
   dshCredentialsPath: "",
+  dshCaCertPath: "",
   language: "auto",
 };
 
@@ -60,6 +67,8 @@ export class DshSettings {
     this.values = {
       ...DEFAULT_SETTINGS,
       ...data,
+      dshCredentialsPath: typeof data.dshCredentialsPath === "string" ? data.dshCredentialsPath : DEFAULT_SETTINGS.dshCredentialsPath,
+      dshCaCertPath: typeof data.dshCaCertPath === "string" ? data.dshCaCertPath : DEFAULT_SETTINGS.dshCaCertPath,
       language: resolveLanguageSetting(data.language),
     };
   }

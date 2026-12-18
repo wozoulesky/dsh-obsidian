@@ -79,6 +79,21 @@ describe("classifyDshFailure", () => {
     expect(failureHintKeyFor("some unexpected failure")).toBeNull();
   });
 
+  it("TLS 证书校验失败与自定义 CA 不可用分别归类为 tlsFailed / caInvalid，非法 URL 归类为 unreachable", () => {
+    expect(classifyDshFailure("DEPTH_ZERO_SELF_SIGNED_CERT: self-signed certificate")).toBe("tlsFailed");
+    expect(classifyDshFailure("UNABLE_TO_VERIFY_LEAF_SIGNATURE: unable to verify the first certificate")).toBe("tlsFailed");
+    expect(classifyDshFailure("SELF_SIGNED_CERT_IN_CHAIN: self-signed certificate in certificate chain")).toBe("tlsFailed");
+    expect(classifyDshFailure("ERR_TLS_CERT_ALTNAME_INVALID: Hostname/IP does not match certificate's altnames")).toBe("tlsFailed");
+    expect(classifyDshFailure("CERT_HAS_EXPIRED: certificate has expired")).toBe("tlsFailed");
+    expect(failureHintKeyFor("DEPTH_ZERO_SELF_SIGNED_CERT")).toBe("diag.tlsFailed");
+
+    expect(classifyDshFailure("transport/ca-unreadable: Cannot stat custom CA certificate file /x/ca.pem")).toBe("caInvalid");
+    expect(classifyDshFailure("transport/ca-invalid: Custom CA file /x/cert.pem contains only a leaf certificate")).toBe("caInvalid");
+    expect(failureHintKeyFor("transport/ca-invalid: bad")).toBe("diag.caInvalid");
+
+    expect(classifyDshFailure("auth/base-url-invalid: baseUrl is not a parseable URL")).toBe("unreachable");
+  });
+
   it("优先级：连接层先于 HTTP 码判定", () => {
     // 同时含 ECONNREFUSED 与 404 字样时，以连接层为准
     expect(classifyDshFailure("ECONNREFUSED while fetching HTTP 404 page")).toBe("notRunning");
@@ -804,6 +819,8 @@ describe("0.2.2 零外部命令多级端口发现与人话错误格式化", () =
       "diag.notRunning": "本机 DSH 似乎没有在运行",
       "diag.authFailed": "认证失败（401）",
       "diag.notResponding": "DSH 无响应",
+      "diag.tlsFailed": "HTTPS 证书校验失败",
+      "diag.caInvalid": "自定义 CA 证书文件不可用",
     };
     const t = (k: string, p?: Record<string, string | number>) =>
       (dict[k] ?? k).replace(/\{(\w+)\}/g, (_, name: string) => String(p?.[name] ?? ""));
@@ -817,6 +834,16 @@ describe("0.2.2 零外部命令多级端口发现与人话错误格式化", () =
     expect(formatDshActionError("chat.sendFailed", { code: "transport/timeout", message: "no response" }, t)).toContain(
       "DSH 无响应"
     );
+    expect(
+      formatDshActionError("chat.sendFailed", { code: "transport/ca-invalid", message: "leaf cert only" }, t)
+    ).toContain("自定义 CA 证书文件不可用");
+    expect(
+      formatDshActionError(
+        "chat.sendFailed",
+        Object.assign(new Error("self-signed certificate"), { code: "DEPTH_ZERO_SELF_SIGNED_CERT" }),
+        t
+      )
+    ).toContain("HTTPS 证书校验失败");
     // 业务自由文本含 credentials / timed out：绝不能误套本地凭据或断连诊断
     expect(
       formatDshActionError("chat.sendFailed", new Error("Missing API credentials for provider openai"), t)

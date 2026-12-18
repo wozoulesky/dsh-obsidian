@@ -3,6 +3,7 @@ import { installNodeShims } from "./transport/nodeShims";
 import { DshSettings } from "./settings";
 import { DshClient } from "./transport/client";
 import { DshCookieAuth, readDshHomeEnv } from "./transport/auth";
+import { DshTlsCaProvider, readExtraCaCertsEnv } from "./transport/tls";
 import type { MuxState, RemoteMuxTransport } from "./transport/muxStream";
 import { SessionStore } from "./core/store";
 import { SessionManager } from "./core/sessionManager";
@@ -13,7 +14,7 @@ import { DshChatView, VIEW_TYPE_DSH_CHAT } from "./ui/chatView";
 import { InlineEditModal } from "./ui/inlineEditModal";
 import { DshSettingTab } from "./ui/settingsTab";
 import { I18n, loadI18n, resolveEffectiveLanguage } from "./i18n";
-import { candidateDshUrls, discoverDshUrls, firstReachableDshUrl, isLoopbackUrl, sameUrl } from "./core/diagnose";
+import { candidateDshUrls, discoverDshUrls, firstReachableDshUrl, isLoopbackUrl, isValidHttpUrl, sameUrl } from "./core/diagnose";
 import { createRefindState, onConnected, onDiscoveryResult, onReconnectFailure, resetRefindCooldown, shouldRefind } from "./core/refind";
 
 /** 探测超时：回环上健康 DSH 的 `session/list` 是毫秒级，3s 只用兜住「端口被占用但不应答」的僵死情况。 */
@@ -62,6 +63,10 @@ export default class DshPlugin extends Plugin {
   private languageEpoch = 0;
   /** 按「归一化地址 + 凭据路径」复用的认证实例，避免探测与正式客户端各自登记一台设备。 */
   private authPool = new Map<string, DshCookieAuth>();
+  /** 自定义 HTTPS CA 证书加载器与专用 Agent 缓存。 */
+  private tlsProvider: DshTlsCaProvider | null = null;
+  /** 最近一次生效的客户端连接配置签名（用于设置修改后按需热重绑）。 */
+  private activeConnectionSignature = "";
 
   async onload(): Promise<void> {
     try {
@@ -78,11 +83,14 @@ export default class DshPlugin extends Plugin {
       const store = new SessionStore();
       // 非阻塞启动：先以已配置地址立刻建连并完成视图/命令/设置注册，后台并行探测与发现新端口。
       const configuredUrl = this.settings.dshUrl;
+      const validConfiguredUrl = isValidHttpUrl(configuredUrl);
+      const tls = this.rebuildTlsProvider();
       let runtime: DshRuntime;
 
       const client = new DshClient({
         baseUrl: configuredUrl,
-        auth: this.authFor(configuredUrl),
+        auth: validConfiguredUrl ? this.authFor(configuredUrl) : undefined,
+        tls,
         transportOptions: {
           // 每次连接被拒都计数（onState 对同值去重，只会在状态翻转时到一次），并通知 UI 感知 serviceDown 变化。
           onRefused: () => {
@@ -156,6 +164,7 @@ export default class DshPlugin extends Plugin {
       };
       runtime.inlineEdit = new InlineEditService({ manager, store, settings: this.settings, t: (key, params) => runtime.i18n.t(key, params) });
       this.runtime = runtime;
+      this.activeConnectionSignature = validConfiguredUrl ? this.connectionSignature(configuredUrl) : "";
 
       this.syncProtectedSessions();
       this.disposers.push(store.onChange(() => this.syncProtectedSessions()));
@@ -247,6 +256,46 @@ export default class DshPlugin extends Plugin {
     }
   }
 
+  private connectionSignature(baseUrl: string): string {
+    return `${baseUrl}\0${this.settings.values.dshCredentialsPath || ""}\0${this.settings.values.dshCaCertPath || ""}\0${readDshHomeEnv() ?? ""}\0${readExtraCaCertsEnv() ?? ""}`;
+  }
+
+  private rebuildTlsProvider(): DshTlsCaProvider {
+    this.tlsProvider?.dispose();
+    const provider = new DshTlsCaProvider({
+      caCertPath: this.settings.values.dshCaCertPath || undefined,
+      extraCaCertsEnv: readExtraCaCertsEnv(),
+    });
+    this.tlsProvider = provider;
+    return provider;
+  }
+
+  /**
+   * 同步设置页里的连接配置（DSH 地址 / 凭据路径 / CA 证书路径）到运行中客户端。
+   * 仅在配置真正发生变化且地址合法时执行原地热切换。
+   */
+  async syncConnectionConfig(): Promise<void> {
+    if (this.disposed || !this.runtime) return;
+    await this.settings.flush().catch((err) => console.error("[dsh-bridge] 设置落盘失败:", err));
+    if (this.disposed || !this.runtime) return;
+    const targetUrl = this.settings.dshUrl;
+    if (!isValidHttpUrl(targetUrl)) return;
+    const nextSig = this.connectionSignature(targetUrl);
+    if (nextSig === this.activeConnectionSignature) return;
+    const tls = this.rebuildTlsProvider();
+    this.refindState = createRefindState();
+    this.runtime.client.rebindBaseUrl(targetUrl, this.authFor(targetUrl), tls);
+    this.runtime.manager.resetCapabilities();
+    this.activeConnectionSignature = nextSig;
+    this.notifyConnectionListeners();
+    this.runtime.manager
+      .refresh()
+      .then(() => {
+        if (!this.disposed) this.notifyConnectionListeners();
+      })
+      .catch((err) => console.error("[dsh-bridge] 更新设置后刷新会话列表失败:", err));
+  }
+
   /** 凭据选项：探测用的一次性客户端与正式客户端共用，避免两处漂移（dshCredentialsPath 优先，$DSH_HOME → ~/.dsh）。 */
   private authOptions(baseUrl: string): ConstructorParameters<typeof DshCookieAuth>[0] {
     return {
@@ -298,7 +347,12 @@ export default class DshPlugin extends Plugin {
       const key = this.authPoolKey(url);
       const pooled = this.authPool.get(key);
       const auth = pooled ?? new DshCookieAuth(this.authOptions(url));
-      const client = new DshClient({ baseUrl: url, auth, timeoutMs: PROBE_TIMEOUT_MS });
+      const client = new DshClient({
+        baseUrl: url,
+        auth,
+        tls: this.tlsProvider ?? undefined,
+        timeoutMs: PROBE_TIMEOUT_MS,
+      });
       const result = await client.list();
       if (result.ok === true) {
         if (!pooled) this.rememberAuth(key, auth);
@@ -434,9 +488,11 @@ export default class DshPlugin extends Plugin {
     if (this.disposed || !this.runtime) return;
     const runtime = this.runtime;
     const previous = opts?.previous ?? runtime.client.baseUrlForTest;
-    runtime.client.rebindBaseUrl(newUrl, this.authFor(newUrl));
+    runtime.client.rebindBaseUrl(newUrl, this.authFor(newUrl), this.tlsProvider);
     runtime.manager.resetCapabilities();
+    this.refindState = createRefindState();
     this.settings.values.dshUrl = newUrl;
+    this.activeConnectionSignature = this.connectionSignature(this.settings.dshUrl);
     await this.settings.save().catch(() => {
       // 落盘失败不影响本次会话：内存与已切换的连接都已是新地址
     });
@@ -458,6 +514,8 @@ export default class DshPlugin extends Plugin {
     if (this.retryPromise) return this.retryPromise;
     const run = async (): Promise<boolean> => {
       try {
+        if (this.disposed || !this.runtime) return false;
+        await this.syncConnectionConfig();
         if (this.disposed || !this.runtime) return false;
         const runtime = this.runtime;
         resetRefindCooldown(this.refindState);
@@ -616,6 +674,8 @@ export default class DshPlugin extends Plugin {
     this.notifiedApprovalIds.clear();
     this.notifiedQuestionIds.clear();
     this.authPool.clear();
+    this.tlsProvider?.dispose();
+    this.tlsProvider = null;
     this.globalStreams?.stop();
     this.runtime?.mux?.stop();
     // 设置面板的逐键写入是防抖的（见 DshSettings.saveDebounced）：卸载时若仍有挂起写入，

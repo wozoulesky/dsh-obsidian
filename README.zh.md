@@ -24,6 +24,7 @@
   - **版本 ≥ 1.7.2**：侧边栏视图布局（`revealLeaf` 等）需要该版本以上 API。
   - **仅桌面版（`isDesktopOnly: true`）**：插件需要读取 `~/.dsh/.credentials.yaml` 中的密钥来签名认证，移动端没有 Node 文件系统能力，因此仅支持桌面端。
   - **桌面 App 与 `dsh web` 均可使用**：两者共用 `~/.dsh/.credentials.yaml` 里的同一套认证密钥，`3080` 也是内置默认候选端口。桌面 App 已完整真机验证；`dsh web` 协议路径一致，但尚未单独做端到端实测（见文末兼容表）。
+- **非回环地址与 HTTPS（如 Tailscale IP）**：自动端口发现刻意只扫描本机回环（`http://127.0.0.1`）。若 DSH `webserver` 监听在非回环地址（如 `https://100.64.0.10:3080`）或开启了 `https://`，请在设置页手动填写 **DSH 地址**（关闭设置页、点击「诊断连接」或「重新连接」后会立即生效）。若服务端使用自签、`mkcert` 或内网私有证书，请在设置页填写 **HTTPS CA 根证书文件路径**（`mkcert` 请填 `mkcert -CAROOT` 下的 `rootCA.pem`，不要只填单站点的 `cert.pem`）或配置环境变量 `NODE_EXTRA_CA_CERTS`；插件会将其追加到默认信任库并同时用于 `https` RPC 与 `wss` 实时事件流。
 
 ## 功能
 
@@ -126,6 +127,7 @@ npm test       # 单元测试
 | 0.1.2 之前（如 `0.1.0-rc.6`） | ≤ 0.1.4 | ❌ **不支持**——返回 401/404。请升级 DSH，或继续使用插件 0.1.4 |
 | 比 0.3.0 更新的 DSH（0.3.1+ / 0.4+） | 最新插件 | ⚠️ **未验证**——DSH 跨版本会调整端点与消息格式，升级 DSH 后面板异常时请先检查插件是否有新版本 |
 
-**直接文件系统访问（依社区审核要求披露）：** 插件仅在两类场景使用 Node `fs` 访问 vault 根目录之外的路径（vault API 无法越过根目录）；全部为**严格只读**、不写盘、不外传密钥本身、零 `child_process` 外部命令调用：
+**直接文件系统访问（依社区审核要求披露）：** 插件仅在三类场景使用 Node `fs` 访问 vault 根目录之外的路径（vault API 无法越过根目录）；全部为**严格只读**、不写盘、不外传密钥本身、零 `child_process` 外部命令调用：
 1. **鉴权（`~/.dsh/.credentials.yaml` / `$DSH_HOME/.credentials.yaml` 或设置中的自定义路径）：** 仅读取签名密钥用于为你配置的 DSH 地址（默认本机）签发 browser-session cookie，绝不写入、绝不记录或外传密钥本身。
 2. **本地端口发现回退：** 仅在自动定位本机 DSH 端口时只读 Linux `/proc/net/tcp` 与 `/proc/net/tcp6`（无需派生 `lsof`/`ss`），以及兼容旧版 DSH `0.2.1` 桌面端时只读其 Chromium `Cookies` / `Network/Cookies` 文件（位于系统 Electron 用户目录 `@deepseek-ai/dsh-desktop` 下）。
+3. **自定义 HTTPS CA 根证书（可选设置项或 `$NODE_EXTRA_CA_CERTS`）：** 严格只读，且**仅在**配置了 `https://` 地址与自定义 CA 路径（或 `NODE_EXTRA_CA_CERTS`）时才读取，用于校验用户指定的 TLS 服务端证书。
