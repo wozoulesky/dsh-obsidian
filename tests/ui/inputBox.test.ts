@@ -2007,6 +2007,139 @@ describe("图片附件（TASK-030）", () => {
         );
         runtime.unsentDrafts?.dispose();
       }
+
+      // K6. 图文批次删空正文后，在重输前先恢复中间批次 B，再于原槽位重输：原图文归属与 A→B→C 顺序均不丢失，且纯图批次恢复不凭空多出空行
+      for (const textOwner of ["first", "third"] as const) {
+        let resolveA!: (ok: boolean) => void;
+        let resolveB!: (ok: boolean) => void;
+        let resolveC!: (ok: boolean) => void;
+        let call = 0;
+        const { box, container, runtime, textarea, attachBtn, chips } = attachSetup(undefined, () =>
+          new Promise<boolean>((resolve) => {
+            const idx = call++;
+            if (idx === 0) resolveA = resolve;
+            else if (idx === 1) resolveB = resolve;
+            else resolveC = resolve;
+          })
+        );
+
+        pickMock
+          .mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 5 } })
+          .mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "B", byteLength: 5 } })
+          .mockResolvedValueOnce({ ok: true, image: { path: "c.png", mediaType: "image/png", data: "C", byteLength: 5 } });
+
+        attachBtn.dispatch("click");
+        await flush();
+        if (textOwner === "first") textarea.type("旧A");
+        textarea.pressEnter();
+
+        attachBtn.dispatch("click");
+        await flush();
+        textarea.type("消息B");
+        textarea.pressEnter();
+
+        attachBtn.dispatch("click");
+        await flush();
+        if (textOwner === "third") textarea.type("旧C");
+        textarea.pressEnter();
+
+        resolveA(false);
+        resolveC(false);
+        await flush();
+        container.children[2].children[1].dispatch("click");
+        expect(textarea.value).toBe(textOwner === "first" ? "旧A" : "旧C");
+
+        // 删空正文，在重输之前就先恢复在途失败的 B
+        textarea.type("");
+        resolveB(false);
+        await flush();
+        container.children[2].children[1].dispatch("click");
+        expect(textarea.value).toBe(textOwner === "first" ? "\n消息B" : "消息B\n");
+
+        if (textOwner === "first") {
+          textarea.selectionStart = 0;
+          textarea.selectionEnd = 0;
+          textarea.dispatch("beforeinput");
+          textarea.value = "新A\n消息B";
+          textarea.selectionStart = 2;
+          textarea.selectionEnd = 2;
+          textarea.dispatch("input");
+        } else {
+          textarea.selectionStart = 4;
+          textarea.selectionEnd = 4;
+          textarea.dispatch("beforeinput");
+          textarea.value = "消息B\n新C";
+          textarea.selectionStart = 6;
+          textarea.selectionEnd = 6;
+          textarea.dispatch("input");
+        }
+
+        expect(chips.children.map((c) => c.children[0].text)).toEqual([
+          expect.stringContaining("a.png"),
+          expect.stringContaining("b.png"),
+          expect.stringContaining("c.png"),
+        ]);
+
+        box.dispose();
+        expect(runtime.unsentDrafts?.batches).toEqual(
+          textOwner === "first"
+            ? [
+                { text: "新A", images: [expect.objectContaining({ path: "a.png" })] },
+                { text: "消息B", images: [expect.objectContaining({ path: "b.png" })] },
+                { text: "", images: [expect.objectContaining({ path: "c.png" })] },
+              ]
+            : [
+                { text: "", images: [expect.objectContaining({ path: "a.png" })] },
+                { text: "消息B", images: [expect.objectContaining({ path: "b.png" })] },
+                { text: "新C", images: [expect.objectContaining({ path: "c.png" })] },
+              ]
+        );
+        runtime.unsentDrafts?.dispose();
+      }
+
+      // 原本全为纯图批次 A/C 时，恢复文字批次 B 不得凭空生成前导/尾随空行
+      {
+        let resolveA!: (ok: boolean) => void;
+        let resolveB!: (ok: boolean) => void;
+        let resolveC!: (ok: boolean) => void;
+        let call = 0;
+        const { box, container, runtime, textarea, attachBtn } = attachSetup(undefined, () =>
+          new Promise<boolean>((resolve) => {
+            const idx = call++;
+            if (idx === 0) resolveA = resolve;
+            else if (idx === 1) resolveB = resolve;
+            else resolveC = resolve;
+          })
+        );
+
+        pickMock
+          .mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 5 } })
+          .mockResolvedValueOnce({ ok: true, image: { path: "c.png", mediaType: "image/png", data: "C", byteLength: 5 } });
+
+        attachBtn.dispatch("click");
+        await flush();
+        textarea.pressEnter();
+
+        textarea.type("消息B");
+        textarea.pressEnter();
+
+        attachBtn.dispatch("click");
+        await flush();
+        textarea.pressEnter();
+
+        resolveA(false);
+        resolveC(false);
+        await flush();
+        container.children[2].children[1].dispatch("click");
+        expect(textarea.value).toBe("");
+
+        resolveB(false);
+        await flush();
+        container.children[2].children[1].dispatch("click");
+        expect(textarea.value).toBe("消息B");
+        box.dispose();
+        runtime.unsentDrafts?.dispose();
+      }
     }
   });
 

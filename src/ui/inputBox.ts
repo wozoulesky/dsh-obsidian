@@ -345,7 +345,8 @@ export class DshInputBox {
     }
     if (rawLiveText.length === 0) {
       const firstSlotIdx = segments.findIndex((s) => s.hasTextSlot);
-      const keepSlotIdx = firstSlotIdx >= 0 ? firstSlotIdx : 0;
+      const keepSlotIdx =
+        firstSlotIdx >= 0 ? firstSlotIdx : this.pendingImages.length === 0 ? 0 : -1;
       for (let i = 0; i < segments.length; i++) {
         segments[i].text = "";
         segments[i].hasTextSlot = i === keepSlotIdx;
@@ -622,7 +623,11 @@ export class DshInputBox {
       const seg = segments[i];
       if (flatIndex < cursor + seg.images.length) {
         seg.images.splice(flatIndex - cursor, 1);
-        if (!seg.hasTextSlot && seg.text.length === 0 && seg.images.length === 0) {
+        if (
+          seg.text.length === 0 &&
+          seg.images.length === 0 &&
+          (!seg.hasTextSlot || (this.textarea.value.length === 0 && segments.length > 1))
+        ) {
           segments.splice(i, 1);
         }
         break;
@@ -716,22 +721,13 @@ export class DshInputBox {
       const rawCurrentText = this.textarea.value;
       let currentSegments: ComposerSegment[] = [];
       if (this.composerSegments.length > 0) {
-        if (rawCurrentText.length > 0) {
+        if (rawCurrentText.length > 0 || this.pendingImages.length > 0) {
           currentSegments = this.reconcileComposerSegments().map((s) => ({
             order: s.order,
             text: s.text,
             images: [...s.images],
             hasTextSlot: s.hasTextSlot,
           }));
-        } else if (this.pendingImages.length > 0) {
-          currentSegments = this.reconcileComposerSegments()
-            .filter((s) => s.images.length > 0)
-            .map((s) => ({
-              order: s.order,
-              text: "",
-              images: [...s.images],
-              hasTextSlot: false,
-            }));
         }
       } else if (rawCurrentText.trim().length > 0 || this.pendingImages.length > 0) {
         const normalizedText = rawCurrentText.trim().length > 0 ? rawCurrentText : "";
