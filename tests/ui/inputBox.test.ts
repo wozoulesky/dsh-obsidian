@@ -1645,6 +1645,217 @@ describe("图片附件（TASK-030）", () => {
         runtime.unsentDrafts?.dispose();
       }
     }
+
+    // K. 删空已恢复分段的全部正文后重新输入，再恢复中间批次 B（删空首段、删空尾段、两段全删、及单段回填删空重输）：
+    //    原分段顺序始终不丢失（“新A → B → C”）
+    {
+      // K1. 删空首段 A 的正文并原位重输（含无图与带图两轮，覆盖 beforeinput 选区与直接覆写两种驱动）
+      for (const withImages of [false, true]) {
+        for (const useSelection of [true, false]) {
+          let resolveA!: (ok: boolean) => void;
+          let resolveB!: (ok: boolean) => void;
+          let resolveC!: (ok: boolean) => void;
+          let call = 0;
+          const { box, container, runtime, textarea, attachBtn, chips } = attachSetup(undefined, () =>
+            new Promise<boolean>((resolve) => {
+              const idx = call++;
+              if (idx === 0) resolveA = resolve;
+              else if (idx === 1) resolveB = resolve;
+              else resolveC = resolve;
+            })
+          );
+
+          if (withImages) {
+            pickMock
+              .mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 5 } })
+              .mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "B", byteLength: 5 } })
+              .mockResolvedValueOnce({ ok: true, image: { path: "c.png", mediaType: "image/png", data: "C", byteLength: 5 } });
+          }
+
+          if (withImages) {
+            attachBtn.dispatch("click");
+            await flush();
+          }
+          textarea.type("消息A");
+          textarea.pressEnter();
+
+          if (withImages) {
+            attachBtn.dispatch("click");
+            await flush();
+          }
+          textarea.type("消息B");
+          textarea.pressEnter();
+
+          if (withImages) {
+            attachBtn.dispatch("click");
+            await flush();
+          }
+          textarea.type("消息C");
+          textarea.pressEnter();
+
+          resolveA(false);
+          resolveC(false);
+          await flush();
+
+          container.children[2].children[1].dispatch("click");
+          expect(textarea.value).toBe("消息A\n消息C");
+
+          if (useSelection) {
+            textarea.selectionStart = 0;
+            textarea.selectionEnd = 3;
+            textarea.dispatch("beforeinput");
+            textarea.value = "\n消息C";
+            textarea.selectionStart = 0;
+            textarea.selectionEnd = 0;
+            textarea.dispatch("input");
+
+            textarea.dispatch("beforeinput");
+            textarea.value = "新A\n消息C";
+            textarea.selectionStart = 2;
+            textarea.selectionEnd = 2;
+            textarea.dispatch("input");
+          } else {
+            textarea.type("\n消息C");
+            textarea.type("新A\n消息C");
+          }
+
+          resolveB(false);
+          await flush();
+          container.children[2].children[1].dispatch("click");
+          expect(textarea.value).toBe("新A\n消息B\n消息C");
+          if (withImages) {
+            expect(chips.children.map((c) => c.children[0].text)).toEqual([
+              expect.stringContaining("a.png"),
+              expect.stringContaining("b.png"),
+              expect.stringContaining("c.png"),
+            ]);
+          }
+          box.dispose();
+          runtime.unsentDrafts?.dispose();
+        }
+      }
+
+      // K2. 删空尾段 C 正文（"消息A\n" → "消息A\n新C"），以及两段全删只留分隔换行（"\n" → "新A\n新C"）
+      for (const clearBoth of [false, true]) {
+        let resolveA!: (ok: boolean) => void;
+        let resolveB!: (ok: boolean) => void;
+        let resolveC!: (ok: boolean) => void;
+        let call = 0;
+        const { box, container, runtime, textarea } = attachSetup(undefined, () =>
+          new Promise<boolean>((resolve) => {
+            const idx = call++;
+            if (idx === 0) resolveA = resolve;
+            else if (idx === 1) resolveB = resolve;
+            else resolveC = resolve;
+          })
+        );
+
+        textarea.type("消息A");
+        textarea.pressEnter();
+        textarea.type("消息B");
+        textarea.pressEnter();
+        textarea.type("消息C");
+        textarea.pressEnter();
+
+        resolveA(false);
+        resolveC(false);
+        await flush();
+        container.children[2].children[1].dispatch("click");
+
+        if (clearBoth) {
+          textarea.selectionStart = 0;
+          textarea.selectionEnd = 3;
+          textarea.dispatch("beforeinput");
+          textarea.value = "\n消息C";
+          textarea.selectionStart = 0;
+          textarea.selectionEnd = 0;
+          textarea.dispatch("input");
+
+          textarea.selectionStart = 1;
+          textarea.selectionEnd = 4;
+          textarea.dispatch("beforeinput");
+          textarea.value = "\n";
+          textarea.selectionStart = 1;
+          textarea.selectionEnd = 1;
+          textarea.dispatch("input");
+
+          textarea.selectionStart = 0;
+          textarea.selectionEnd = 0;
+          textarea.dispatch("beforeinput");
+          textarea.value = "新A\n";
+          textarea.selectionStart = 2;
+          textarea.selectionEnd = 2;
+          textarea.dispatch("input");
+
+          textarea.selectionStart = 3;
+          textarea.selectionEnd = 3;
+          textarea.dispatch("beforeinput");
+          textarea.value = "新A\n新C";
+          textarea.selectionStart = 5;
+          textarea.selectionEnd = 5;
+          textarea.dispatch("input");
+        } else {
+          textarea.selectionStart = 4;
+          textarea.selectionEnd = 7;
+          textarea.dispatch("beforeinput");
+          textarea.value = "消息A\n";
+          textarea.selectionStart = 4;
+          textarea.selectionEnd = 4;
+          textarea.dispatch("input");
+
+          textarea.dispatch("beforeinput");
+          textarea.value = "消息A\n新C";
+          textarea.selectionStart = 6;
+          textarea.selectionEnd = 6;
+          textarea.dispatch("input");
+        }
+
+        resolveB(false);
+        await flush();
+        container.children[2].children[1].dispatch("click");
+        expect(textarea.value).toBe(clearBoth ? "新A\n消息B\n新C" : "消息A\n消息B\n新C");
+        box.dispose();
+        runtime.unsentDrafts?.dispose();
+      }
+
+      // K3. 单段 A 失败回填后被整段删空再原位重输 "新A"，随后 B、C 失败恢复 → "新A\n消息B\n消息C"
+      {
+        let resolveA!: (ok: boolean) => void;
+        let resolveB!: (ok: boolean) => void;
+        let resolveC!: (ok: boolean) => void;
+        let call = 0;
+        const { box, container, runtime, textarea } = attachSetup(undefined, () =>
+          new Promise<boolean>((resolve) => {
+            const idx = call++;
+            if (idx === 0) resolveA = resolve;
+            else if (idx === 1) resolveB = resolve;
+            else resolveC = resolve;
+          })
+        );
+
+        textarea.type("消息A");
+        textarea.pressEnter();
+        textarea.type("消息B");
+        textarea.pressEnter();
+        textarea.type("消息C");
+        textarea.pressEnter();
+
+        resolveA(false);
+        await flush();
+        expect(textarea.value).toBe("消息A");
+
+        textarea.type("");
+        textarea.type("新A");
+
+        resolveB(false);
+        resolveC(false);
+        await flush();
+        container.children[2].children[1].dispatch("click");
+        expect(textarea.value).toBe("新A\n消息B\n消息C");
+        box.dispose();
+        runtime.unsentDrafts?.dispose();
+      }
+    }
   });
 
   it("只有图片没有文本也能发送（正文为空串，由 content 组装层决定不发空文本块）", async () => {

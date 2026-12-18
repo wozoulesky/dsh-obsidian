@@ -29,6 +29,14 @@ export interface OrderedDraftBatch extends StashedDraftBatch {
   readonly order: number;
 }
 
+interface ComposerSegment {
+  order: number;
+  text: string;
+  images: ReadyImage[];
+  /** 该分段在编辑区正文中占有一个段落槽位（即使当前正文被删空，只要分隔换行仍在就保留槽位与顺序号）。 */
+  hasTextSlot: boolean;
+}
+
 /**
  * 托管在视图生命周期之外（挂于 `DshRuntime`）的未发送/失败草稿暂存区：
  * 关闭聊天面板再重开、或在途提交在面板关闭后才被阻断/失败，正文与图片均保留，直到用户恢复/忽略或插件卸载。
@@ -184,7 +192,7 @@ export class DshInputBox {
   private draftStoreUnsub: (() => void) | null = null;
   private draftBarEl: HTMLElement | null = null;
   /** 编辑区当前各分段对应的顺序号、正文与图片：支持多批次乱序交错分次恢复与关窗写回不丢边界。 */
-  private composerSegments: Array<{ order: number; text: string; images: ReadyImage[] }> = [];
+  private composerSegments: ComposerSegment[] = [];
   private renderedSegmentText = "";
   private preEditSel: { start: number; end: number } | null = null;
   private disposed = false;
@@ -301,61 +309,79 @@ export class DshInputBox {
     this.reconcileComposerSegments();
   }
 
-  private reconcileComposerSegments(): Array<{ order: number; text: string; images: ReadyImage[] }> {
+  private reconcileComposerSegments(): ComposerSegment[] {
     const rawLiveText = this.textarea.value;
-    const liveText = rawLiveText.trim().length > 0 ? rawLiveText : "";
-    if (liveText.length === 0 && this.pendingImages.length === 0) {
-      this.composerSegments = [];
+    if (this.composerSegments.length === 0) {
       this.renderedSegmentText = "";
       return [];
     }
-    if (this.composerSegments.length === 0) {
-      return [];
-    }
-    const segments = this.composerSegments.map((s) => ({
+    const segments: ComposerSegment[] = this.composerSegments.map((s) => ({
       order: s.order,
       text: s.text,
       images: [...s.images],
+      hasTextSlot: s.hasTextSlot,
     }));
     const trackedImages = segments.flatMap((s) => s.images);
     const imagesSynced =
       trackedImages.length === this.pendingImages.length &&
       trackedImages.every((img, i) => img === this.pendingImages[i]);
     if (!imagesSynced) {
-      const fallback = [
+      const fallback: ComposerSegment[] = [
         {
           order: segments[0].order,
-          text: liveText,
+          text: rawLiveText,
           images: [...this.pendingImages],
+          hasTextSlot: rawLiveText.length > 0,
         },
-      ].filter((s) => s.text.length > 0 || s.images.length > 0);
+      ].filter((s) => s.hasTextSlot || s.text.length > 0 || s.images.length > 0);
       this.composerSegments = fallback;
-      this.renderedSegmentText = liveText;
+      this.renderedSegmentText = rawLiveText;
       return fallback;
     }
     if (rawLiveText === this.renderedSegmentText) {
-      const kept = segments.filter((s) => s.text.length > 0 || s.images.length > 0);
+      const kept = segments.filter((s) => s.hasTextSlot || s.text.length > 0 || s.images.length > 0);
       this.composerSegments = kept;
       return kept;
     }
-    if (liveText.length === 0) {
-      for (const seg of segments) seg.text = "";
-      const kept = segments.filter((s) => s.images.length > 0);
-      this.composerSegments = kept;
+    if (rawLiveText.length === 0) {
+      if (this.pendingImages.length > 0) {
+        for (const seg of segments) {
+          seg.text = "";
+          seg.hasTextSlot = false;
+        }
+        const kept = segments.filter((s) => s.images.length > 0);
+        this.composerSegments = kept;
+        this.renderedSegmentText = "";
+        return kept;
+      }
+      // 整段文本被全部删空：保留首个段落槽位以维持后续原位重输的原 order，直到真正发送/关窗再按空内容忽略
+      const placeholder: ComposerSegment[] = [
+        {
+          order: segments[0].order,
+          text: "",
+          images: [],
+          hasTextSlot: true,
+        },
+      ];
+      this.composerSegments = placeholder;
       this.renderedSegmentText = "";
-      return kept;
+      return placeholder;
     }
-    const textIndices = segments.map((_s, idx) => idx).filter((idx) => segments[idx].text.length > 0);
-    if (textIndices.length === 0) {
+    const slotIndices = segments
+      .map((_s, idx) => idx)
+      .filter((idx) => segments[idx].hasTextSlot);
+    if (slotIndices.length === 0) {
       segments[segments.length - 1].text = rawLiveText;
-      const kept = segments.filter((s) => s.text.length > 0 || s.images.length > 0);
+      segments[segments.length - 1].hasTextSlot = true;
+      const kept = segments.filter((s) => s.hasTextSlot || s.text.length > 0 || s.images.length > 0);
       this.composerSegments = kept;
       this.renderedSegmentText = rawLiveText;
       return kept;
     }
-    if (textIndices.length === 1) {
-      segments[textIndices[0]].text = rawLiveText;
-      const kept = segments.filter((s) => s.text.length > 0 || s.images.length > 0);
+    if (slotIndices.length === 1) {
+      segments[slotIndices[0]].text = rawLiveText;
+      segments[slotIndices[0]].hasTextSlot = true;
+      const kept = segments.filter((s) => s.hasTextSlot || s.text.length > 0 || s.images.length > 0);
       this.composerSegments = kept;
       this.renderedSegmentText = rawLiveText;
       return kept;
@@ -366,10 +392,10 @@ export class DshInputBox {
     const segStarts: number[] = [];
     const sepPositions: number[] = [];
     let offset = 0;
-    for (let j = 0; j < textIndices.length; j++) {
+    for (let j = 0; j < slotIndices.length; j++) {
       segStarts.push(offset);
-      offset += segments[textIndices[j]].text.length;
-      if (j < textIndices.length - 1) {
+      offset += segments[slotIndices[j]].text.length;
+      if (j < slotIndices.length - 1) {
         sepPositions.push(offset);
         offset += 1;
       }
@@ -476,47 +502,56 @@ export class DshInputBox {
 
     const assignSpan = (u: number, v: number, spanText: string): void => {
       for (let k = u; k <= v; k++) {
-        segments[textIndices[k]].text = "";
+        segments[slotIndices[k]].text = "";
+        segments[slotIndices[k]].hasTextSlot = false;
       }
       if (u === v) {
-        segments[textIndices[u]].text = spanText;
+        segments[slotIndices[u]].text = spanText;
+        segments[slotIndices[u]].hasTextSlot = true;
         return;
       }
-      const allSingleLine = textIndices
+      const allSingleLine = slotIndices
         .slice(u, v + 1)
-        .every((idx) => !this.composerSegments[idx].text.includes("\n"));
+        .every(
+          (idx) =>
+            this.composerSegments[idx].text.length > 0 &&
+            !this.composerSegments[idx].text.includes("\n")
+        );
       if (allSingleLine) {
         const parts = spanText.split("\n");
         if (parts.length === v - u + 1 && parts.every((p) => p.length > 0)) {
           for (let k = 0; k < parts.length; k++) {
-            segments[textIndices[u + k]].text = parts[k];
+            segments[slotIndices[u + k]].text = parts[k];
+            segments[slotIndices[u + k]].hasTextSlot = true;
           }
           return;
         }
       }
       if (pre <= segStarts[u] && oldChangeEnd === segStarts[v]) {
-        segments[textIndices[v]].text = spanText;
+        segments[slotIndices[v]].text = spanText;
+        segments[slotIndices[v]].hasTextSlot = true;
       } else {
-        segments[textIndices[u]].text = spanText;
+        segments[slotIndices[u]].text = spanText;
+        segments[slotIndices[u]].hasTextSlot = true;
       }
     };
 
     let chunkStart = 0;
     let groupStart = 0;
     for (const split of candidateSplits) {
-      if (split.newSepPos >= chunkStart && split.newSepPos < newText.length) {
+      if (split.newSepPos >= chunkStart && split.newSepPos <= newText.length) {
         assignSpan(groupStart, split.afterPos, newText.slice(chunkStart, split.newSepPos));
         chunkStart = split.newSepPos + 1;
         groupStart = split.afterPos + 1;
       }
     }
-    assignSpan(groupStart, textIndices.length - 1, newText.slice(chunkStart));
+    assignSpan(groupStart, slotIndices.length - 1, newText.slice(chunkStart));
 
-    const kept = segments.filter((s) => s.text.length > 0 || s.images.length > 0);
+    const kept = segments.filter((s) => s.hasTextSlot || s.text.length > 0 || s.images.length > 0);
     this.composerSegments = kept;
     this.renderedSegmentText = kept
+      .filter((s) => s.hasTextSlot)
       .map((s) => s.text)
-      .filter((t) => t.length > 0)
       .join("\n");
     return kept;
   }
@@ -525,8 +560,6 @@ export class DshInputBox {
     const rawLiveText = this.textarea.value;
     const liveText = rawLiveText.trim().length > 0 ? rawLiveText : "";
     if (liveText.length === 0 && this.pendingImages.length === 0) {
-      this.composerSegments = [];
-      this.renderedSegmentText = "";
       return [];
     }
     if (this.composerSegments.length === 0) {
@@ -538,26 +571,29 @@ export class DshInputBox {
         },
       ];
     }
-    return this.reconcileComposerSegments().map((s) => ({
-      order: s.order,
-      text: s.text,
-      images: [...s.images],
-    }));
+    return this.reconcileComposerSegments()
+      .filter((s) => s.text.trim().length > 0 || s.images.length > 0)
+      .map((s) => ({
+        order: s.order,
+        text: s.text.trim().length > 0 ? s.text : "",
+        images: [...s.images],
+      }));
   }
 
   private setComposerSegments(
-    segments: readonly { order: number; text: string; images: readonly ReadyImage[] }[]
+    segments: readonly { order: number; text: string; images: readonly ReadyImage[]; hasTextSlot?: boolean }[]
   ): void {
-    const normalized = segments
+    const normalized: ComposerSegment[] = segments
       .map((s) => ({
         order: s.order,
         text: s.text,
         images: [...s.images],
+        hasTextSlot: s.hasTextSlot ?? s.text.length > 0,
       }))
-      .filter((s) => s.text.length > 0 || s.images.length > 0);
+      .filter((s) => s.hasTextSlot || s.text.length > 0 || s.images.length > 0);
     const mergedText = normalized
+      .filter((s) => s.hasTextSlot)
       .map((s) => s.text)
-      .filter((t) => t.length > 0)
       .join("\n");
     const mergedImages = normalized.flatMap((s) => s.images);
     this.composerSegments = normalized;
@@ -579,14 +615,17 @@ export class DshInputBox {
 
   private removePendingImageAt(flatIndex: number): void {
     if (flatIndex < 0 || flatIndex >= this.pendingImages.length) return;
-    const segments = this.snapshotComposerSegments();
+    const segments =
+      this.composerSegments.length > 0
+        ? this.reconcileComposerSegments()
+        : this.snapshotComposerSegments().map((s) => ({ ...s, hasTextSlot: s.text.length > 0 }));
     this.pendingImages.splice(flatIndex, 1);
     let cursor = 0;
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i];
       if (flatIndex < cursor + seg.images.length) {
         seg.images.splice(flatIndex - cursor, 1);
-        if (seg.text.length === 0 && seg.images.length === 0) {
+        if (!seg.hasTextSlot && seg.text.length === 0 && seg.images.length === 0) {
           segments.splice(i, 1);
         }
         break;
@@ -594,7 +633,10 @@ export class DshInputBox {
       cursor += seg.images.length;
     }
     this.composerSegments = segments;
-    this.renderedSegmentText = this.textarea.value;
+    this.renderedSegmentText = segments
+      .filter((s) => s.hasTextSlot)
+      .map((s) => s.text)
+      .join("\n");
     this.renderChips();
   }
 
@@ -674,8 +716,34 @@ export class DshInputBox {
     }
 
     if (restoredBatches.length > 0) {
-      const currentSegments = this.snapshotComposerSegments();
-      const combinedSegments = [...restoredBatches, ...currentSegments].sort((a, b) => a.order - b.order);
+      const hasVisibleComposerContent =
+        this.textarea.value.trim().length > 0 || this.pendingImages.length > 0;
+      const currentSegments: ComposerSegment[] = hasVisibleComposerContent
+        ? this.composerSegments.length > 0
+          ? this.reconcileComposerSegments().map((s) => ({
+              order: s.order,
+              text: s.text,
+              images: [...s.images],
+              hasTextSlot: s.hasTextSlot,
+            }))
+          : [
+              {
+                order: this.draftStore.reserveOrder(),
+                text: this.textarea.value,
+                images: [...this.pendingImages],
+                hasTextSlot: this.textarea.value.trim().length > 0,
+              },
+            ]
+        : [];
+      const incomingSegments: ComposerSegment[] = restoredBatches.map((b) => ({
+        order: b.order,
+        text: b.text,
+        images: [...b.images],
+        hasTextSlot: b.text.length > 0,
+      }));
+      const combinedSegments = [...incomingSegments, ...currentSegments].sort(
+        (a, b) => a.order - b.order
+      );
       this.setComposerSegments(combinedSegments);
     }
 
@@ -726,17 +794,26 @@ export class DshInputBox {
       new Notice(formatImageRejection(rejection, limits, (k, p) => this.runtime.i18n.t(k, p)));
       return;
     }
-    const synced = this.snapshotComposerSegments();
+    const synced: ComposerSegment[] =
+      this.composerSegments.length > 0
+        ? this.reconcileComposerSegments()
+        : this.snapshotComposerSegments().map((s) => ({
+            ...s,
+            hasTextSlot: s.text.length > 0,
+          }));
     this.pendingImages.push(result.image);
     if (synced.length === 0) {
       this.composerSegments = [
-        { order: this.draftStore.reserveOrder(), text: "", images: [result.image] },
+        { order: this.draftStore.reserveOrder(), text: "", images: [result.image], hasTextSlot: false },
       ];
       this.renderedSegmentText = "";
     } else {
       synced[synced.length - 1].images.push(result.image);
       this.composerSegments = synced;
-      this.renderedSegmentText = this.textarea.value;
+      this.renderedSegmentText = synced
+        .filter((s) => s.hasTextSlot)
+        .map((s) => s.text)
+        .join("\n");
     }
     this.renderChips();
   }
