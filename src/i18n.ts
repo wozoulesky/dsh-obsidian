@@ -47,6 +47,7 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "chat.pleaseCreateSession": "请先创建会话",
   "chat.sendFailed": "发送失败：{message}",
   "chat.connectionChanged": "DSH 连接配置已变更，消息未发送",
+  "chat.actionCancelledByConnectionChange": "DSH 连接配置已变更，操作已取消",
   "chat.newSessionFailed": "新建会话失败：{message}",
   "chat.stopFailed": "停止失败：{message}",
   "chat.loadFailed": "加载失败：{message}",
@@ -140,6 +141,8 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "input.imageTooMany": "一次最多发送 {count} 张图片",
   "input.imageTooLarge": "图片过大（单张上限 {size}）",
   "input.imageTotalTooLarge": "图片总量过大（单条消息上限 {size}），请分次发送",
+  "input.unsentDraft": "未发送草稿：{preview}",
+  "input.restoreDraft": "恢复草稿",
 
   // 内联编辑
   "inline.promptNoSelection": "请先在编辑器中选择要修改的文本。",
@@ -257,6 +260,7 @@ export const EN_STRINGS: Record<string, string> = {
   "chat.pleaseCreateSession": "Create a session first",
   "chat.sendFailed": "Send failed: {message}",
   "chat.connectionChanged": "DSH connection configuration changed; message was not sent",
+  "chat.actionCancelledByConnectionChange": "DSH connection configuration changed; operation was cancelled",
   "chat.newSessionFailed": "Failed to create session: {message}",
   "chat.stopFailed": "Failed to stop: {message}",
   "chat.loadFailed": "Failed to load: {message}",
@@ -348,6 +352,8 @@ export const EN_STRINGS: Record<string, string> = {
   "input.imageTooMany": "You can send at most {count} images at a time",
   "input.imageTooLarge": "Image too large (limit {size} per image)",
   "input.imageTotalTooLarge": "Images too large in total (limit {size} per message), please send them in batches",
+  "input.unsentDraft": "Unsent draft: {preview}",
+  "input.restoreDraft": "Restore draft",
 
   // Inline edit
   "inline.promptNoSelection": "Select the text you want to change in the editor first.",

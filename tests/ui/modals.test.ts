@@ -1347,6 +1347,79 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
     expect(mockNotices).toContain(DEFAULT_STRINGS["chat.connectionChanged"]);
     expect(textarea.value).toBe("/unknown @file:notes/secret.md");
 
+    // Case C: 发送因连接切换失败时若用户已开始输入下一条内容，保留新输入并在恢复条暂存旧草稿
+    let releaseReadC!: (text: string) => void;
+    pluginApp.vault.cachedRead.mockImplementationOnce(
+      () => new Promise<string>((resolve) => (releaseReadC = resolve))
+    );
+    mockNotices.length = 0;
+    textarea.value = "请总结 @file:notes/secret.md";
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(10);
+    textarea.value = "下一条新草稿";
+
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 3;
+    releaseReadC("机密笔记正文");
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(manager.promptContent).not.toHaveBeenCalled();
+    expect(mockNotices).toContain(DEFAULT_STRINGS["chat.connectionChanged"]);
+    expect(textarea.value).toBe("下一条新草稿");
+    const restoreButtons = (view.contentEl as unknown as MockElement).findByClass("dsh-unsent-draft-restore");
+    expect(restoreButtons).toHaveLength(1);
+    restoreButtons[0].dispatch("click");
+    expect(textarea.value).toBe("请总结 @file:notes/secret.md\n下一条新草稿");
+    expect((view.contentEl as unknown as MockElement).findByClass("dsh-unsent-draft-bar")).toHaveLength(0);
+
+    // Case D: /clear 与「新建」按钮在连接切换/失败时不静默吞掉操作，且 /clear 会保留输入便于重试
+    let releaseNewClear!: (id: string) => void;
+    manager.newSession.mockImplementationOnce(
+      () => new Promise<string>((resolve) => (releaseNewClear = resolve))
+    );
+    manager.openSession.mockClear();
+    mockNotices.length = 0;
+    textarea.value = "/clear";
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(10);
+
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 4;
+    releaseNewClear("s-old-server");
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(manager.openSession).not.toHaveBeenCalled();
+    expect(mockNotices).toContain(DEFAULT_STRINGS["chat.actionCancelledByConnectionChange"]);
+    expect(mockNotices).not.toContain(DEFAULT_STRINGS["chat.clearDone"]);
+    expect(textarea.value).toBe("/clear");
+
+    // 同一连接下 /clear 执行失败也应返还输入并提示清空失败
+    mockNotices.length = 0;
+    manager.newSession.mockRejectedValueOnce(new Error("clear rpc failed"));
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(mockNotices.some((msg) => msg.includes("清空会话失败"))).toBe(true);
+    expect(textarea.value).toBe("/clear");
+
+    // 头部「新建」按钮在新建途中遇连接切换也应给出取消提示
+    let releaseHeaderNew!: (id: string) => void;
+    manager.newSession.mockImplementationOnce(
+      () => new Promise<string>((resolve) => (releaseHeaderNew = resolve))
+    );
+    manager.openSession.mockClear();
+    mockNotices.length = 0;
+    const newBtn = (view.contentEl as unknown as MockElement)
+      .findAll("button")
+      .find((btn) => btn.text === DEFAULT_STRINGS["chat.new"]);
+    expect(newBtn).toBeDefined();
+    newBtn!.dispatch("click");
+    await vi.advanceTimersByTimeAsync(10);
+
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 5;
+    releaseHeaderNew("s-header-old-server");
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(manager.openSession).not.toHaveBeenCalled();
+    expect(mockNotices).toContain(DEFAULT_STRINGS["chat.actionCancelledByConnectionChange"]);
+
     await view.onClose();
   });
 });

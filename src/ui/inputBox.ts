@@ -38,6 +38,9 @@ export class DshInputBox {
   private addBtn?: HTMLButtonElement;
   /** 已渲染的 chip 数量：为 0 且无待清理项时完全不碰 DOM（也避免无谓的 empty()）。 */
   private renderedChips = 0;
+  /** 发送失败时输入框已被用户键入新内容占用：暂存未发送草稿并提供一键恢复条，既不覆盖新输入也不丢旧草稿。 */
+  private stashedDraft: string | null = null;
+  private draftBarEl: HTMLElement | null = null;
   /** IME 组合输入中（compositionstart → true，compositionend → false）：此期间 Enter 归输入法。 */
   private composing = false;
 
@@ -93,10 +96,31 @@ export class DshInputBox {
     this.mentionIndex.invalidate();
     this.pendingImages = [];
     this.renderChips(); // 同步清掉 chip（视图销毁前不留悬空 UI）
+    this.stashedDraft = null;
+    this.renderStashedDraft();
     this.closeSuggest();
   }
 
   focus(): void {
+    this.textarea.focus();
+  }
+
+  /** 当前暂存的未发送草稿（无则为 null）。 */
+  get unsentDraft(): string | null {
+    return this.stashedDraft;
+  }
+
+  /** 将暂存的未发送草稿合并回输入框（前置在当前新输入之前），并清除恢复条。 */
+  restoreUnsentDraft(): void {
+    if (this.stashedDraft === null) return;
+    const draft = this.stashedDraft;
+    this.stashedDraft = null;
+    this.renderStashedDraft();
+    const current = this.textarea.value;
+    const merged = current.length > 0 ? `${draft}\n${current}` : draft;
+    this.textarea.value = merged;
+    this.textarea.selectionStart = merged.length;
+    this.textarea.setSelectionRange?.(merged.length, merged.length);
     this.textarea.focus();
   }
 
@@ -109,6 +133,7 @@ export class DshInputBox {
   refreshLanguage(): void {
     this.textarea.placeholder = this.runtime.i18n.t("input.placeholder");
     this.addBtn?.setText(this.runtime.i18n.t("input.attachImage"));
+    if (this.stashedDraft !== null) this.renderStashedDraft();
     this.refreshSuggest();
   }
 
@@ -211,19 +236,27 @@ export class DshInputBox {
       e.preventDefault();
       const rawText = this.textarea.value;
       const text = rawText.trim();
-      const images = this.pendingImages;
-      if (text.length === 0 && images.length === 0) return;
+      const sentImages = [...this.pendingImages];
+      if (text.length === 0 && sentImages.length === 0) return;
       this.textarea.value = "";
       this.closeSuggest();
-      const ok = await this.onSend(text, images);
+      const ok = await this.onSend(text, sentImages);
       if (ok) {
-        // 发送成功才清空待发图片；失败保留（用户不必重新选一遍）
-        this.pendingImages = [];
+        // 仅清理本次实际提交的图片：在途期间用户新选的图片不得被误清
+        const sentSet = new Set(sentImages);
+        this.pendingImages = this.pendingImages.filter((img) => !sentSet.has(img));
         this.renderChips();
-      } else if (this.textarea.value.length === 0 && rawText.length > 0) {
-        // 仅在输入框仍为空时回填：若发送期间用户已开始键入新内容，绝不覆盖
-        this.textarea.value = rawText;
-        this.textarea.setSelectionRange?.(rawText.length, rawText.length);
+      } else if (rawText.length > 0) {
+        if (this.textarea.value.length === 0) {
+          // 仅在输入框仍为空时直接回填
+          this.textarea.value = rawText;
+          this.textarea.selectionStart = rawText.length;
+          this.textarea.setSelectionRange?.(rawText.length, rawText.length);
+        } else {
+          // 发送期间用户已键入新内容：不覆盖当前输入，将旧草稿暂存到可恢复草稿条，避免数据丢失
+          this.stashedDraft = this.stashedDraft !== null ? `${this.stashedDraft}\n${rawText}` : rawText;
+          this.renderStashedDraft();
+        }
       }
       return;
     }
@@ -306,6 +339,37 @@ export class DshInputBox {
     this.textarea.value = before.slice(0, start) + insert + value.slice(cursor);
     this.closeSuggest();
     this.textarea.focus();
+  }
+
+  private renderStashedDraft(): void {
+    this.draftBarEl?.remove();
+    this.draftBarEl = null;
+    if (this.stashedDraft === null) return;
+    const compact = this.stashedDraft.replace(/\s+/gu, " ").trim();
+    const preview = compact.length > 48 ? `${compact.slice(0, 48)}…` : compact;
+    const bar = this.container.createDiv({ cls: "dsh-unsent-draft-bar" });
+    bar.createSpan({
+      cls: "dsh-unsent-draft-text",
+      text: this.runtime.i18n.t("input.unsentDraft", { preview }),
+    });
+    const restoreBtn = bar.createEl("button", {
+      cls: "dsh-unsent-draft-restore",
+      text: this.runtime.i18n.t("input.restoreDraft"),
+      attr: { type: "button" },
+    });
+    restoreBtn.addEventListener("click", () => {
+      this.restoreUnsentDraft();
+    });
+    const dismissBtn = bar.createEl("button", {
+      cls: "dsh-unsent-draft-dismiss",
+      text: "✕",
+      attr: { type: "button" },
+    });
+    dismissBtn.addEventListener("click", () => {
+      this.stashedDraft = null;
+      this.renderStashedDraft();
+    });
+    this.draftBarEl = bar;
   }
 
   private closeSuggest(): void {

@@ -480,9 +480,9 @@ describe("图片附件（TASK-030）", () => {
     expect(textarea.value).toBe("看这张图");
   });
 
-  it("发送失败但用户已在发送期间键入新内容：不覆盖新内容", async () => {
+  it("发送失败但用户已在发送期间键入新内容：不覆盖新内容，同时暂存旧草稿并支持恢复或忽略", async () => {
     let resolveSend!: (ok: boolean) => void;
-    const { textarea } = attachSetup(
+    const { box, container, textarea } = attachSetup(
       undefined,
       () =>
         new Promise<boolean>((resolve) => {
@@ -500,6 +500,59 @@ describe("图片附件（TASK-030）", () => {
     await flush();
 
     expect(textarea.value).toBe("新内容");
+    expect(box.unsentDraft).toBe("旧内容");
+    expect(container.children).toHaveLength(3); // wrap + attachBar + unsentDraftBar
+    const draftBar = container.children[2];
+    expect(draftBar.children[1].cls).toBe("dsh-unsent-draft-restore");
+    expect(draftBar.children[2].text).toBe("✕");
+
+    // 点击恢复：将旧草稿合并到当前新输入前并移除恢复条
+    draftBar.children[1].dispatch("click");
+    expect(textarea.value).toBe("旧内容\n新内容");
+    expect(box.unsentDraft).toBeNull();
+    expect(container.children).toHaveLength(2);
+
+    // 再次验证点击 ✕ 可主动丢弃暂存草稿
+    textarea.type("第一条失败");
+    textarea.pressEnter();
+    textarea.type("第二条新草稿");
+    resolveSend(false);
+    await flush();
+    expect(box.unsentDraft).toBe("第一条失败");
+    expect(container.children).toHaveLength(3);
+    container.children[2].children[2].dispatch("click");
+    expect(box.unsentDraft).toBeNull();
+    expect(textarea.value).toBe("第二条新草稿");
+    expect(container.children).toHaveLength(2);
+  });
+
+  it("在途发送期间新附图片，先发批次成功后不得误清后续新选图片", async () => {
+    let resolveSend!: (ok: boolean) => void;
+    const sent: Array<{ text: string; images: unknown[] }> = [];
+    const { textarea, chips, attachBtn } = attachSetup(undefined, (text, images) => {
+      sent.push({ text, images });
+      return new Promise<boolean>((resolve) => {
+        resolveSend = resolve;
+      });
+    });
+
+    pickMock.mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "AAAA", byteLength: 4 } });
+    attachBtn.dispatch("click");
+    await flush();
+    textarea.type("第一批");
+    textarea.pressEnter();
+
+    // 在途发送尚未返回前，用户又附加了 b.png
+    pickMock.mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "BBBB", byteLength: 4 } });
+    attachBtn.dispatch("click");
+    await flush();
+    expect(chips.children).toHaveLength(2);
+
+    resolveSend(true);
+    await flush();
+    expect(sent[0].images).toEqual([expect.objectContaining({ path: "a.png" })]);
+    expect(chips.children).toHaveLength(1);
+    expect(chips.children[0].children[0].text).toContain("b.png");
   });
 
   it("只有图片没有文本也能发送（正文为空串，由 content 组装层决定不发空文本块）", async () => {
