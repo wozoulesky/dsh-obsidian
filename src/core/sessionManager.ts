@@ -1,4 +1,4 @@
-import { DshClient } from "../transport/client";
+import { DshClient, type DshCallOptions } from "../transport/client";
 import { RemoteStreamError } from "../transport/muxStream";
 import { SessionStore } from "./store";
 import { narrowCommandDescriptors } from "./commands";
@@ -882,7 +882,7 @@ export class SessionManager {
     sessionId: string,
     text: string,
     mode: "queue" | "steer" = "queue",
-    opts?: { timeoutMs?: number; signal?: AbortSignal }
+    opts?: DshCallOptions
   ): Promise<RpcResult<PromptResult>> {
     return this.promptContent(sessionId, [{ type: "text", text }], mode, opts);
   }
@@ -897,7 +897,7 @@ export class SessionManager {
     sessionId: string,
     content: readonly PromptContentPart[],
     mode: "queue" | "steer" = "queue",
-    opts?: { timeoutMs?: number; signal?: AbortSignal }
+    opts?: DshCallOptions
   ): Promise<RpcResult<PromptResult>> {
     if (content.length === 0) {
       return {
@@ -966,9 +966,12 @@ export class SessionManager {
   async runCommand(
     sessionId: string,
     line: string,
-    submittedAttachments: CommandSubmitAttachment[] = []
+    submittedAttachments: CommandSubmitAttachment[] = [],
+    opts?: DshCallOptions
   ): Promise<RpcResult<CommandExecution | undefined>> {
-    return this.client.executeCommand(sessionId, line, submittedAttachments);
+    return opts
+      ? this.client.executeCommand(sessionId, line, submittedAttachments, opts)
+      : this.client.executeCommand(sessionId, line, submittedAttachments);
   }
 
   /* ---- TASK-030 项 4：目标（goals/*，参数全部平铺） ---- */

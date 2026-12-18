@@ -1,7 +1,13 @@
+import { createServer } from "http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApprovalModal, DshChatView, QuestionModal } from "../../src/ui/chatView";
 import { DEFAULT_STRINGS, I18n } from "../../src/i18n";
 import { SessionStore } from "../../src/core/store";
+import { SessionManager } from "../../src/core/sessionManager";
+import { DshSettings } from "../../src/settings";
+import { DshClient } from "../../src/transport/client";
+import { DshCookieAuth, encodeBase64Url } from "../../src/transport/auth";
+import type { RemoteMuxTransport } from "../../src/transport/muxStream";
 import { FALLBACK_IMAGE_LIMITS, type ReadyImage } from "../../src/ui/imageAttach";
 import type { DshRuntime } from "../../src/main";
 import type { MuxState } from "../../src/transport/muxStream";
@@ -1539,5 +1545,277 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
     expect(inputInternal.unsentImages).toEqual([imgA, imgB]);
 
     await view.onClose();
+  });
+});
+
+describe("DshChatView + SessionManager + DshClient 发包前 imageLimits 同步复核", () => {
+  beforeEach(() => {
+    vi.useRealTimers();
+    mockModals.length = 0;
+    mockNotices.length = 0;
+    resetMockSettingHandlers();
+  });
+
+  it("在凭据获取与 401 重试 TLS 等待期间目标会话收紧 imageLimits：阻断实际 HTTP 发包并完整保留草稿与图片", async () => {
+    const requests: string[] = [];
+    const srv = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { rpcId: string; method: string };
+        requests.push(parsed.method);
+        if (parsed.method === "commands/execute") {
+          res.writeHead(401);
+          res.end("unauthorized");
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            type: "server-response",
+            rpcId: parsed.rpcId,
+            result: { ok: true, value: { accepted: true } },
+          })
+        );
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+    try {
+      const store = new SessionStore();
+      store.applyFollowSnapshot("s1", {
+        type: "snapshot",
+        header: { version: 1, id: "s1", createdAt: 1 },
+        cursor: 1,
+        records: [],
+        hasMore: false,
+        projections: {
+          asOfSeq: 1,
+          values: {
+            title: "全链路限制测试",
+            imageLimits: { ...FALLBACK_IMAGE_LIMITS, maxImagesPerMessage: 2 },
+          },
+        },
+      });
+      const i18n = new I18n();
+      const settings = new DshSettings({ loadData: async () => ({}), saveData: async () => {} });
+      await settings.load();
+      const fakeStream = { rebindBaseUrl: vi.fn(), reconnectAfterAuthRotation: vi.fn() } as unknown as RemoteMuxTransport;
+
+      // 1) session/prompt 在 cookieHeader 异步挂起期间收紧限制（2→1）：服务器收到 0 次请求，完整保留文本与双图
+      {
+        let cookieStarted!: () => void;
+        const cookieStartedPromise = new Promise<void>((r) => (cookieStarted = r));
+        let releaseCookie!: () => void;
+        const client = new DshClient({
+          baseUrl: url,
+          cookieHeader: async () => {
+            cookieStarted();
+            await new Promise<void>((r) => (releaseCookie = r));
+            return "cookie-a";
+          },
+          streamTransport: fakeStream,
+        });
+        const manager = new SessionManager({
+          client,
+          store,
+          vaultPath: "/vault",
+          settings,
+          t: (k, p) => i18n.t(k, p),
+        });
+        manager.currentId = "s1";
+        vi.spyOn(manager, "refresh").mockResolvedValue(undefined);
+        vi.spyOn(manager, "modelCatalog").mockResolvedValue({
+          ok: true,
+          value: { default: { provider: "p", model: "m" }, routableProviders: [], groups: [], failures: [] },
+        });
+        vi.spyOn(manager, "loadCommands").mockResolvedValue([]);
+
+        const pluginApp = {
+          vault: {
+            on: vi.fn(() => ({})),
+            offref: vi.fn(),
+            getFiles: vi.fn(() => []),
+            getAllFolders: vi.fn(() => []),
+            getAbstractFileByPath: vi.fn(() => null),
+            cachedRead: vi.fn(async () => ""),
+            adapter: { list: vi.fn(async () => ({ files: [], folders: [] })) },
+          },
+          workspace: { on: vi.fn(() => ({})), offref: vi.fn() },
+        };
+        const runtime = {
+          plugin: { app: pluginApp },
+          settings,
+          i18n,
+          muxState: "connected" as const,
+          mux: { serviceDown: false },
+          store,
+          manager,
+          client,
+          approvals: { pendingApprovals: [], pendingQuestions: [], onChange: () => () => {} },
+          onConnectionChange: () => () => {},
+          retryConnection: vi.fn(async () => false),
+        } as unknown as DshRuntime;
+
+        const leaf = new WorkspaceLeaf() as unknown as { app?: unknown };
+        leaf.app = pluginApp;
+        const view = new DshChatView(leaf as never, runtime);
+        await view.onOpen();
+
+        const textarea = (view.contentEl as unknown as MockElement).findAll("textarea")[0];
+        const inputInternal = (
+          view as unknown as {
+            input: {
+              pendingImages: ReadyImage[];
+              renderChips(): void;
+              unsentDraft: string | null;
+              unsentImages: readonly ReadyImage[];
+            };
+          }
+        ).input;
+        const imgA: ReadyImage = { path: "a.png", mediaType: "image/png", data: "AA", byteLength: 10 };
+        const imgB: ReadyImage = { path: "b.png", mediaType: "image/png", data: "BB", byteLength: 10 };
+        inputInternal.pendingImages = [imgA, imgB];
+        inputInternal.renderChips();
+        textarea.value = "看图说明";
+        textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+
+        await cookieStartedPromise;
+        store.applyControlFrame({
+          type: "projection",
+          sessionId: "s1",
+          seq: 2,
+          key: "imageLimits",
+          value: { ...FALLBACK_IMAGE_LIMITS, maxImagesPerMessage: 1 },
+        });
+        releaseCookie();
+        await vi.waitFor(() => {
+          expect(mockNotices).toContain("一次最多发送 1 张图片");
+        });
+
+        expect(requests).toHaveLength(0);
+        expect(mockNotices.filter((m) => m === "一次最多发送 1 张图片")).toHaveLength(1);
+        expect(inputInternal.unsentDraft).toBe("看图说明");
+        expect(inputInternal.unsentImages).toEqual([imgA, imgB]);
+        await view.onClose();
+      }
+
+      // 2) 带图斜杠命令遇到首次 401 后，在重试 TLS 解析期间限制收紧（2→1）：阻断重试发包，保留文本与双图
+      {
+        store.applyControlFrame({
+          type: "projection",
+          sessionId: "s1",
+          seq: 3,
+          key: "imageLimits",
+          value: { ...FALLBACK_IMAGE_LIMITS, maxImagesPerMessage: 2 },
+        });
+        mockNotices.length = 0;
+        const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+        const yaml = ["records:", "  client-connection/browser-session:", "    kind: grant", "    payload:", "      version: 1", `      secret: ${secretB64}`, ""].join("\n");
+        const auth = new DshCookieAuth({ baseUrl: url, readCredentialsFile: async () => yaml });
+        let tlsCalls = 0;
+        let retryTlsStarted!: () => void;
+        const retryTlsStartedPromise = new Promise<void>((r) => (retryTlsStarted = r));
+        let releaseRetryTls!: () => void;
+        const client = new DshClient({
+          baseUrl: url,
+          auth,
+          tls: async () => {
+            tlsCalls += 1;
+            if (tlsCalls === 2) {
+              retryTlsStarted();
+              await new Promise<void>((r) => (releaseRetryTls = r));
+            }
+            return {};
+          },
+          streamTransport: fakeStream,
+        });
+        const manager = new SessionManager({
+          client,
+          store,
+          vaultPath: "/vault",
+          settings,
+          t: (k, p) => i18n.t(k, p),
+        });
+        manager.currentId = "s1";
+        vi.spyOn(manager, "refresh").mockResolvedValue(undefined);
+        vi.spyOn(manager, "modelCatalog").mockResolvedValue({
+          ok: true,
+          value: { default: { provider: "p", model: "m" }, routableProviders: [], groups: [], failures: [] },
+        });
+        vi.spyOn(manager, "loadCommands").mockResolvedValue([]);
+
+        const pluginApp = {
+          vault: {
+            on: vi.fn(() => ({})),
+            offref: vi.fn(),
+            getFiles: vi.fn(() => []),
+            getAllFolders: vi.fn(() => []),
+            getAbstractFileByPath: vi.fn(() => null),
+            cachedRead: vi.fn(async () => ""),
+            adapter: { list: vi.fn(async () => ({ files: [], folders: [] })) },
+          },
+          workspace: { on: vi.fn(() => ({})), offref: vi.fn() },
+        };
+        const runtime = {
+          plugin: { app: pluginApp },
+          settings,
+          i18n,
+          muxState: "connected" as const,
+          mux: { serviceDown: false },
+          store,
+          manager,
+          client,
+          approvals: { pendingApprovals: [], pendingQuestions: [], onChange: () => () => {} },
+          onConnectionChange: () => () => {},
+          retryConnection: vi.fn(async () => false),
+        } as unknown as DshRuntime;
+
+        const leaf = new WorkspaceLeaf() as unknown as { app?: unknown };
+        leaf.app = pluginApp;
+        const view = new DshChatView(leaf as never, runtime);
+        await view.onOpen();
+
+        const textarea = (view.contentEl as unknown as MockElement).findAll("textarea")[0];
+        const inputInternal = (
+          view as unknown as {
+            input: {
+              pendingImages: ReadyImage[];
+              renderChips(): void;
+              unsentDraft: string | null;
+              unsentImages: readonly ReadyImage[];
+            };
+          }
+        ).input;
+        const imgA: ReadyImage = { path: "a.png", mediaType: "image/png", data: "AA", byteLength: 10 };
+        const imgB: ReadyImage = { path: "b.png", mediaType: "image/png", data: "BB", byteLength: 10 };
+        inputInternal.pendingImages = [imgA, imgB];
+        inputInternal.renderChips();
+        textarea.value = "/goal 看图";
+        textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+
+        await retryTlsStartedPromise;
+        store.applyControlFrame({
+          type: "projection",
+          sessionId: "s1",
+          seq: 4,
+          key: "imageLimits",
+          value: { ...FALLBACK_IMAGE_LIMITS, maxImagesPerMessage: 1 },
+        });
+        releaseRetryTls();
+        await vi.waitFor(() => {
+          expect(mockNotices).toContain("一次最多发送 1 张图片");
+        });
+
+        expect(requests).toEqual(["commands/execute"]);
+        expect(mockNotices.filter((m) => m === "一次最多发送 1 张图片")).toHaveLength(1);
+        expect(inputInternal.unsentDraft).toBe("/goal 看图");
+        expect(inputInternal.unsentImages).toEqual([imgA, imgB]);
+        await view.onClose();
+      }
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
   });
 });

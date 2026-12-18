@@ -1001,6 +1001,111 @@ describe("DshClient.rebindBaseUrl（换端口需同时换 auth）", () => {
     }
   });
 
+  it("call() 在每次 postJson 实际写包前（含首次等待 cookieHeader/TLS 与 401 旋转凭据重试前）同步执行 beforeDispatch 并可阻断发包", async () => {
+    const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+    const yaml = ["records:", "  client-connection/browser-session:", "    kind: grant", "    payload:", "      version: 1", `      secret: ${secretB64}`, ""].join("\n");
+    const observedMethods: string[] = [];
+    let attemptCount = 0;
+
+    const srv = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        attemptCount += 1;
+        const parsed = JSON.parse(body) as { rpcId: string; method: string };
+        observedMethods.push(parsed.method);
+        res.writeHead(401);
+        res.end("unauthorized");
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+    const fakeStream = { rebindBaseUrl: vi.fn(), reconnectAfterAuthRotation: vi.fn() } as unknown as RemoteMuxTransport;
+
+    try {
+      // 1) 首次等待 cookieHeader 期间收紧限制 → beforeDispatch 同步抛错，服务器收到 0 次请求
+      let maxAllowed = 2;
+      let cookieGateStarted!: () => void;
+      const cookieGateStartedPromise = new Promise<void>((r) => (cookieGateStarted = r));
+      let releaseCookie!: () => void;
+      const clientInit = new DshClient({
+        baseUrl: url,
+        cookieHeader: async () => {
+          cookieGateStarted();
+          await new Promise<void>((r) => (releaseCookie = r));
+          return "cookie-init";
+        },
+        streamTransport: fakeStream,
+      });
+
+      const pendingPrompt = clientInit.prompt(
+        {
+          sessionId: "s1",
+          mode: "queue",
+          content: [
+            { type: "image", mediaType: "image/png", data: "AA", name: "a.png" },
+            { type: "image", mediaType: "image/png", data: "BB", name: "b.png" },
+          ],
+        },
+        {
+          beforeDispatch: () => {
+            if (maxAllowed < 2) throw new Error("blocked-before-initial-post");
+          },
+        }
+      );
+      await cookieGateStartedPromise;
+      maxAllowed = 1;
+      releaseCookie();
+
+      await expect(pendingPrompt).rejects.toThrow("blocked-before-initial-post");
+      expect(attemptCount).toBe(0);
+
+      // 2) 首次 401 后在重试 TLS 解析阶段收紧限制 → 第 2 次发包前 beforeDispatch 同步阻断重试，仅收到首次 401 请求
+      maxAllowed = 2;
+      let tlsCalls = 0;
+      let retryTlsStarted!: () => void;
+      const retryTlsStartedPromise = new Promise<void>((r) => (retryTlsStarted = r));
+      let releaseRetryTls!: () => void;
+      const auth = new DshCookieAuth({ baseUrl: url, readCredentialsFile: async () => yaml });
+      const clientRetry = new DshClient({
+        baseUrl: url,
+        auth,
+        tls: async () => {
+          tlsCalls += 1;
+          if (tlsCalls === 2) {
+            retryTlsStarted();
+            await new Promise<void>((r) => (releaseRetryTls = r));
+          }
+          return {};
+        },
+        streamTransport: fakeStream,
+      });
+
+      const pendingCmd = clientRetry.executeCommand(
+        "s1",
+        "/goal",
+        [
+          { type: "image", mediaType: "image/png", data: "AA", name: "a.png" },
+          { type: "image", mediaType: "image/png", data: "BB", name: "b.png" },
+        ],
+        {
+          beforeDispatch: () => {
+            if (maxAllowed < 2) throw new Error("blocked-before-retry-post");
+          },
+        }
+      );
+      await retryTlsStartedPromise;
+      maxAllowed = 1;
+      releaseRetryTls();
+
+      await expect(pendingCmd).rejects.toThrow("blocked-before-retry-post");
+      expect(attemptCount).toBe(1);
+      expect(observedMethods).toEqual(["commands/execute"]);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
   it("modelCatalog() 探测或缓存复用期间遇到 rebindBaseUrl：丢弃旧服滞后 200 响应并中止，切换后仅拉取新服目录", async () => {
     const mkCatalogSrv = (modelId: string, holdFirst = false) => {
       let releaseHeld: (() => void) | null = null;

@@ -201,6 +201,16 @@ export function postJson(
   });
 }
 
+export interface DshCallOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /**
+   * 每次实际通过 HTTP 写包前（含 401 刷新凭据后的重试发包前）同步调用；
+   * 该钩子与 `postJson()` 内的 `http.request` / `req.write` 之间无任何异步等待，抛错即阻断发包并向上传播。
+   */
+  beforeDispatch?: () => void;
+}
+
 export interface DshClientOptions {
   baseUrl: string;
   timeoutMs?: number;
@@ -374,7 +384,7 @@ export class DshClient {
   async call<T>(
     method: string,
     args: Record<string, unknown>,
-    overrides?: { forceRpcId?: string; timeoutMs?: number; signal?: AbortSignal }
+    overrides?: DshCallOptions & { forceRpcId?: string }
   ): Promise<RpcResult<T>> {
     const binding = this.binding;
     const isSuperseded = (): boolean => this.isBindingSuperseded(binding);
@@ -450,6 +460,8 @@ export class DshClient {
         const rem = callDeadline - Date.now();
         if (rem <= 0 || timedOut) throw makeTimeoutError();
         assertNotAborted();
+        if (isSuperseded()) throwSuperseded("DSH connection rebound before request was sent");
+        overrides?.beforeDispatch?.();
         try {
           return await raceAbort(postJson(url, body, rem, hdrs, tlsOpts, callController.signal));
         } catch (postErr) {
@@ -544,7 +556,7 @@ export class DshClient {
 
   create(
     payload: SessionCreatePayload,
-    opts?: { timeoutMs?: number; signal?: AbortSignal }
+    opts?: DshCallOptions
   ): Promise<RpcResult<SessionCreateResult>> {
     return this.call<SessionCreateResult>("session/create", { request: payload }, opts);
   }
@@ -552,7 +564,7 @@ export class DshClient {
   /** prompt：客户端自铸 requestId（UUID），必填；缺省时 mintId 补上。 */
   prompt(
     payload: PromptRequestInput,
-    opts?: { timeoutMs?: number; signal?: AbortSignal }
+    opts?: DshCallOptions
   ): Promise<RpcResult<PromptResult>> {
     const request: PromptPayload = { ...payload, requestId: payload.requestId ?? mintId() };
     return this.call<PromptResult>("session/prompt", { request }, opts);
@@ -648,9 +660,10 @@ export class DshClient {
   executeCommand(
     agentId: string,
     line: string,
-    submittedAttachments: CommandSubmitAttachment[]
+    submittedAttachments: CommandSubmitAttachment[],
+    opts?: DshCallOptions
   ): Promise<RpcResult<CommandExecution | undefined>> {
-    return this.call<CommandExecution | undefined>("commands/execute", { agentId, line, submittedAttachments });
+    return this.call<CommandExecution | undefined>("commands/execute", { agentId, line, submittedAttachments }, opts);
   }
 
   /* ---- goals/*（TASK-030 项 4）：参数全部平铺，首参恒为 agentId ---- */

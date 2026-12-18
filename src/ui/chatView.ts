@@ -21,6 +21,7 @@ import {
   formatImageRejection,
   toCommandAttachments,
   validateImageBatch,
+  type ImageRejection,
   type ReadyImage,
 } from "./imageAttach";
 import { formatDshActionError } from "../core/diagnose";
@@ -39,6 +40,17 @@ import type { PendingApproval, PendingQuestion } from "../core/approvalCenter";
 import type { AskUserQuestionAnswerItem, CommandDescriptor, GoalProjection, ImageAttachmentLimits, ModelCatalog } from "../transport/types";
 
 export const VIEW_TYPE_DSH_CHAT = "dsh-chat";
+
+class PreDispatchAbortError extends Error {
+  constructor(
+    readonly reason:
+      | { kind: "connection-changed" }
+      | { kind: "image-limit"; rejection: ImageRejection; limits: ImageAttachmentLimits }
+  ) {
+    super(reason.kind);
+    this.name = "PreDispatchAbortError";
+  }
+}
 
 /**
  * 钉底写入值：赋一个必然超过最大滚动量的值，由浏览器钳到最大值——
@@ -445,6 +457,38 @@ export class DshChatView extends ItemView {
     return this.runtime.store.getView(sessionId)?.imageLimits ?? FALLBACK_IMAGE_LIMITS;
   }
 
+  private assertReadyToDispatch(
+    sessionId: string,
+    images: readonly ReadyImage[],
+    connectionToken: string
+  ): void {
+    if (this.closed || this.currentConnectionToken() !== connectionToken) {
+      throw new PreDispatchAbortError({ kind: "connection-changed" });
+    }
+    if (images.length > 0) {
+      const limits = this.targetSessionImageLimits(sessionId);
+      const rejection = validateImageBatch([], images, limits);
+      if (rejection !== null) {
+        throw new PreDispatchAbortError({ kind: "image-limit", rejection, limits });
+      }
+    }
+  }
+
+  private notifyDispatchFailure(actionErrorKey: string, err: unknown, connectionToken: string): void {
+    if (this.closed) return;
+    if (err instanceof PreDispatchAbortError) {
+      if (err.reason.kind === "image-limit") {
+        new Notice(formatImageRejection(err.reason.rejection, err.reason.limits, this.translate));
+      } else {
+        new Notice(this.runtime.i18n.t("chat.connectionChanged"));
+      }
+    } else if (this.currentConnectionToken() !== connectionToken) {
+      new Notice(this.runtime.i18n.t("chat.connectionChanged"));
+    } else {
+      new Notice(formatDshActionError(actionErrorKey, err, this.translate));
+    }
+  }
+
   /** 执行斜杠命令；返回 `not-a-command` 表示服务端不认识这行（调用方回退为普通 prompt）。 */
   private async runCommandLine(
     sessionId: string,
@@ -453,22 +497,13 @@ export class DshChatView extends ItemView {
     connectionToken: string = this.currentConnectionToken()
   ): Promise<"ok" | "failed" | "not-a-command"> {
     const name = line.trim().split(/\s/u)[0] ?? line;
-    if (this.closed || this.currentConnectionToken() !== connectionToken) {
-      if (!this.closed) new Notice(this.runtime.i18n.t("chat.connectionChanged"));
-      return "failed";
-    }
-    if (images.length > 0) {
-      const limits = this.targetSessionImageLimits(sessionId);
-      const rejection = validateImageBatch([], images, limits);
-      if (rejection !== null) {
-        if (!this.closed) new Notice(formatImageRejection(rejection, limits, this.translate));
-        return "failed";
-      }
-    }
     try {
+      this.assertReadyToDispatch(sessionId, images, connectionToken);
       // 附件随命令提交：`/goal`、`/plan` 声明了 input.attachments（真机实测），
       // 不收附件的命令由 host 明确报错——插件不猜。
-      const res = await this.runtime.manager.runCommand(sessionId, line, toCommandAttachments(images));
+      const res = await this.runtime.manager.runCommand(sessionId, line, toCommandAttachments(images), {
+        beforeDispatch: () => this.assertReadyToDispatch(sessionId, images, connectionToken),
+      });
       const outcome = classifyCommandResult(res);
       if (outcome === "fallback") {
         // 服务端未命中任何命令：若期间连接已变，send() 会阻断回退到新连接 prompt
@@ -495,13 +530,7 @@ export class DshChatView extends ItemView {
       }
       return "ok";
     } catch (err) {
-      if (!this.closed) {
-        if (this.currentConnectionToken() !== connectionToken) {
-          new Notice(this.runtime.i18n.t("chat.connectionChanged"));
-        } else {
-          new Notice(formatDshActionError("chat.commandSendFailed", err, this.translate));
-        }
-      }
+      this.notifyDispatchFailure("chat.commandSendFailed", err, connectionToken);
       return "failed";
     }
   }
@@ -530,27 +559,11 @@ export class DshChatView extends ItemView {
         },
         this.runtime.settings.values.mentionMaxChars
       );
-      if (isConnectionStale()) {
-        clearPendingPlan();
-        if (!this.closed) {
-          new Notice(this.runtime.i18n.t("chat.connectionChanged"));
-        }
-        return false;
-      }
-      // 异步解析 @提及 期间目标会话的 imageLimits 投影可能变严：实际发包前再针对目标会话复核一次
-      if (images.length > 0) {
-        const limits = this.targetSessionImageLimits(sessionId);
-        const rejection = validateImageBatch([], images, limits);
-        if (rejection !== null) {
-          clearPendingPlan();
-          if (!this.closed) {
-            new Notice(formatImageRejection(rejection, limits, this.translate));
-          }
-          return false;
-        }
-      }
+      this.assertReadyToDispatch(sessionId, images, connectionToken);
       const content = buildPromptContent(resolved, images);
-      const res = await this.runtime.manager.promptContent(sessionId, content, "queue");
+      const res = await this.runtime.manager.promptContent(sessionId, content, "queue", {
+        beforeDispatch: () => this.assertReadyToDispatch(sessionId, images, connectionToken),
+      });
       if (!res.ok) {
         if (!this.closed) {
           new Notice(this.formatRpcError("chat.sendFailed", res.error));
@@ -560,13 +573,7 @@ export class DshChatView extends ItemView {
       }
       return true;
     } catch (err) {
-      if (!this.closed) {
-        if (this.currentConnectionToken() !== connectionToken) {
-          new Notice(this.runtime.i18n.t("chat.connectionChanged"));
-        } else {
-          new Notice(formatDshActionError("chat.sendFailed", err, this.translate));
-        }
-      }
+      this.notifyDispatchFailure("chat.sendFailed", err, connectionToken);
       clearPendingPlan();
       return false;
     }
