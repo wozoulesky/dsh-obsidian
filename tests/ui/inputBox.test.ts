@@ -25,6 +25,7 @@ class FakeEl {
   text = "";
   value = "";
   selectionStart = 0;
+  selectionEnd = 0;
   classes = new Set<string>();
   private parent: FakeEl | null = null;
 
@@ -1476,6 +1477,173 @@ describe("图片附件（TASK-030）", () => {
         expect.stringContaining("b.png"),
         expect.stringContaining("c.png"),
       ]);
+    }
+
+    // J. 多行且含重复文本的分段分别编辑（A='A\nA'、C='A'，以及对称四行 A='A\nA'、C='A\nA' 按选区/光标删除前段或后段）：
+    //    分段边界不塌缩，B 失败恢复后严格保持 A→B→C
+    {
+      // J1. Codex 复现场景（带 beforeinput 选区与不带 beforeinput 仅靠编辑后光标两种情况，以及 type() 无中间选区兜底）：
+      //     A="A\nA" → "A"，C="A" → "A!"，B="B" 随后失败恢复 → "A\nB\nA!"
+      for (const mode of ["withSelection", "postCursorOnly", "typeOverwrite"] as const) {
+        let resolveA!: (ok: boolean) => void;
+        let resolveB!: (ok: boolean) => void;
+        let resolveC!: (ok: boolean) => void;
+        let call = 0;
+        const { box, container, runtime, textarea, attachBtn, chips } = attachSetup(undefined, () =>
+          new Promise<boolean>((resolve) => {
+            const idx = call++;
+            if (idx === 0) resolveA = resolve;
+            else if (idx === 1) resolveB = resolve;
+            else resolveC = resolve;
+          })
+        );
+
+        pickMock
+          .mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 5 } })
+          .mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "B", byteLength: 5 } })
+          .mockResolvedValueOnce({ ok: true, image: { path: "c.png", mediaType: "image/png", data: "C", byteLength: 5 } });
+
+        attachBtn.dispatch("click");
+        await flush();
+        textarea.type("A\nA");
+        textarea.pressEnter();
+
+        attachBtn.dispatch("click");
+        await flush();
+        textarea.type("B");
+        textarea.pressEnter();
+
+        attachBtn.dispatch("click");
+        await flush();
+        textarea.type("A");
+        textarea.pressEnter();
+
+        resolveA(false);
+        resolveC(false);
+        await flush();
+
+        container.children[2].children[1].dispatch("click");
+        expect(textarea.value).toBe("A\nA\nA");
+
+        if (mode === "withSelection") {
+          textarea.selectionStart = 1;
+          textarea.selectionEnd = 3;
+          textarea.dispatch("beforeinput");
+          textarea.value = "A\nA";
+          textarea.selectionStart = 1;
+          textarea.selectionEnd = 1;
+          textarea.dispatch("input");
+        } else if (mode === "postCursorOnly") {
+          textarea.value = "A\nA";
+          textarea.selectionStart = 1;
+          textarea.selectionEnd = 1;
+          textarea.dispatch("input");
+        } else {
+          textarea.type("A\nA");
+        }
+        textarea.type("A\nA!");
+
+        resolveB(false);
+        await flush();
+        container.children[2].children[1].dispatch("click");
+        expect(textarea.value).toBe("A\nB\nA!");
+        expect(chips.children.map((c) => c.children[0].text)).toEqual([
+          expect.stringContaining("a.png"),
+          expect.stringContaining("b.png"),
+          expect.stringContaining("c.png"),
+        ]);
+
+        box.dispose();
+        const container2 = new FakeEl();
+        new DshInputBox(container2 as unknown as HTMLElement, runtime, () => undefined, async () => true, () => undefined);
+        container2.children[2].children[1].dispatch("click");
+        expect(container2.children[0].children[0].value).toBe("A\nB\nA!");
+        runtime.unsentDrafts?.dispose();
+      }
+    }
+
+    {
+      // J2. 完全对称四行（A="A\nA"、C="A\nA"）：选区删除前段与选区删除后段均可精确区分所属分段
+      for (const editTarget of ["editFirst", "editSecond"] as const) {
+        let resolveA!: (ok: boolean) => void;
+        let resolveB!: (ok: boolean) => void;
+        let resolveC!: (ok: boolean) => void;
+        let call = 0;
+        const { box, container, runtime, textarea, attachBtn } = attachSetup(undefined, () =>
+          new Promise<boolean>((resolve) => {
+            const idx = call++;
+            if (idx === 0) resolveA = resolve;
+            else if (idx === 1) resolveB = resolve;
+            else resolveC = resolve;
+          })
+        );
+
+        pickMock
+          .mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 5 } })
+          .mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "B", byteLength: 5 } })
+          .mockResolvedValueOnce({ ok: true, image: { path: "c.png", mediaType: "image/png", data: "C", byteLength: 5 } });
+
+        attachBtn.dispatch("click");
+        await flush();
+        textarea.type("A\nA");
+        textarea.pressEnter();
+
+        attachBtn.dispatch("click");
+        await flush();
+        textarea.type("B");
+        textarea.pressEnter();
+
+        attachBtn.dispatch("click");
+        await flush();
+        textarea.type("A\nA");
+        textarea.pressEnter();
+
+        resolveA(false);
+        resolveC(false);
+        await flush();
+
+        container.children[2].children[1].dispatch("click");
+        expect(textarea.value).toBe("A\nA\nA\nA");
+
+        if (editTarget === "editFirst") {
+          // 删除 A 的第 2 行 "\nA"，并在 A 末尾追加 "!"
+          textarea.selectionStart = 1;
+          textarea.selectionEnd = 3;
+          textarea.dispatch("beforeinput");
+          textarea.value = "A\nA\nA";
+          textarea.selectionStart = 1;
+          textarea.selectionEnd = 1;
+          textarea.dispatch("input");
+
+          textarea.dispatch("beforeinput");
+          textarea.value = "A!\nA\nA";
+          textarea.selectionStart = 2;
+          textarea.selectionEnd = 2;
+          textarea.dispatch("input");
+        } else {
+          // 删除 C 的第 2 行 "\nA"，并在 C 末尾追加 "!"
+          textarea.selectionStart = 5;
+          textarea.selectionEnd = 7;
+          textarea.dispatch("beforeinput");
+          textarea.value = "A\nA\nA";
+          textarea.selectionStart = 5;
+          textarea.selectionEnd = 5;
+          textarea.dispatch("input");
+
+          textarea.dispatch("beforeinput");
+          textarea.value = "A\nA\nA!";
+          textarea.selectionStart = 6;
+          textarea.selectionEnd = 6;
+          textarea.dispatch("input");
+        }
+
+        resolveB(false);
+        await flush();
+        container.children[2].children[1].dispatch("click");
+        expect(textarea.value).toBe(editTarget === "editFirst" ? "A!\nB\nA\nA" : "A\nA\nB\nA!");
+        box.dispose();
+        runtime.unsentDrafts?.dispose();
+      }
     }
   });
 

@@ -186,6 +186,7 @@ export class DshInputBox {
   /** 编辑区当前各分段对应的顺序号、正文与图片：支持多批次乱序交错分次恢复与关窗写回不丢边界。 */
   private composerSegments: Array<{ order: number; text: string; images: ReadyImage[] }> = [];
   private renderedSegmentText = "";
+  private preEditSel: { start: number; end: number } | null = null;
   private disposed = false;
   /** IME 组合输入中（compositionstart → true，compositionend → false）：此期间 Enter 归输入法。 */
   private composing = false;
@@ -213,6 +214,10 @@ export class DshInputBox {
     this.textarea.addEventListener("compositionend", () => {
       this.composing = false;
     });
+    const trackSel = (): void => this.recordSelection();
+    for (const evt of ["beforeinput", "select", "keyup", "mouseup", "focus"] as const) {
+      this.textarea.addEventListener(evt, trackSel);
+    }
     this.textarea.addEventListener("input", () => {
       this.syncComposerOrderAfterEdit();
       this.scheduleSuggest();
@@ -268,12 +273,28 @@ export class DshInputBox {
     }
     this.composerSegments = [];
     this.renderedSegmentText = "";
+    this.preEditSel = null;
     this.textarea.value = "";
     this.pendingImages = [];
     this.renderChips(); // 同步清掉 DOM 中的已选 chip，同时保留外部 draftStore 里的未发草稿以供重开恢复
     this.draftBarEl?.remove();
     this.draftBarEl = null;
     this.closeSuggest();
+  }
+
+  private recordSelection(): void {
+    if (this.composerSegments.length === 0) {
+      this.preEditSel = null;
+      return;
+    }
+    if (this.textarea.value !== this.renderedSegmentText) return;
+    const s = this.textarea.selectionStart ?? this.renderedSegmentText.length;
+    const e = this.textarea.selectionEnd ?? s;
+    const maxLen = this.renderedSegmentText.length;
+    this.preEditSel = {
+      start: Math.max(0, Math.min(s, e, maxLen)),
+      end: Math.max(0, Math.min(Math.max(s, e), maxLen)),
+    };
   }
 
   private syncComposerOrderAfterEdit(): void {
@@ -354,27 +375,87 @@ export class DshInputBox {
       }
     }
 
-    let pre = 0;
-    const maxPre = Math.min(oldText.length, newText.length);
-    while (pre < maxPre && oldText.charCodeAt(pre) === newText.charCodeAt(pre)) {
-      pre++;
-    }
-    let suf = 0;
-    const maxSuf = Math.min(oldText.length - pre, newText.length - pre);
-    while (
-      suf < maxSuf &&
-      oldText.charCodeAt(oldText.length - 1 - suf) === newText.charCodeAt(newText.length - 1 - suf)
-    ) {
-      suf++;
-    }
-    const oldChangeEnd = oldText.length - suf;
     const delta = newText.length - oldText.length;
-    const cursor = this.textarea.selectionStart ?? newText.length;
+    const rawCursor = this.textarea.selectionStart ?? newText.length;
+    const cursor = Math.max(0, Math.min(rawCursor, newText.length));
+    const sel = this.preEditSel;
+    this.preEditSel = null;
+
+    let pre = 0;
+    let oldChangeEnd = oldText.length;
+    let anchored = false;
+
+    if (sel !== null) {
+      const tailLen = newText.length - cursor;
+      const candidateOldEnd = oldText.length - tailLen;
+      if (
+        cursor >= sel.start &&
+        tailLen >= 0 &&
+        candidateOldEnd >= sel.end &&
+        candidateOldEnd <= oldText.length &&
+        oldText.slice(0, sel.start) === newText.slice(0, sel.start) &&
+        oldText.slice(candidateOldEnd) === newText.slice(cursor)
+      ) {
+        pre = sel.start;
+        oldChangeEnd = candidateOldEnd;
+        anchored = true;
+      } else if (
+        sel.start === sel.end &&
+        delta < 0 &&
+        cursor < sel.start &&
+        cursor - delta === sel.end &&
+        oldText.slice(0, cursor) === newText.slice(0, cursor) &&
+        oldText.slice(sel.end) === newText.slice(cursor)
+      ) {
+        pre = cursor;
+        oldChangeEnd = sel.end;
+        anchored = true;
+      }
+    }
+
+    if (!anchored && cursor < newText.length) {
+      const tailLen = newText.length - cursor;
+      if (
+        tailLen <= oldText.length &&
+        oldText.slice(oldText.length - tailLen) === newText.slice(cursor)
+      ) {
+        oldChangeEnd = oldText.length - tailLen;
+        const maxAnchoredPre = Math.min(oldChangeEnd, cursor);
+        while (pre < maxAnchoredPre && oldText.charCodeAt(pre) === newText.charCodeAt(pre)) {
+          pre++;
+        }
+        anchored = true;
+      }
+    }
+
+    if (!anchored) {
+      const maxPre = Math.min(oldText.length, newText.length);
+      while (pre < maxPre && oldText.charCodeAt(pre) === newText.charCodeAt(pre)) {
+        pre++;
+      }
+      let suf = 0;
+      const maxSuf = Math.min(oldText.length - pre, newText.length - pre);
+      while (
+        suf < maxSuf &&
+        oldText.charCodeAt(oldText.length - 1 - suf) === newText.charCodeAt(newText.length - 1 - suf)
+      ) {
+        suf++;
+      }
+      oldChangeEnd = oldText.length - suf;
+    }
 
     const candidateSplits: Array<{ afterPos: number; newSepPos: number }> = [];
     for (let j = 0; j < sepPositions.length; j++) {
       const oldSep = sepPositions[j];
       const shiftedSep = oldSep + delta;
+      if (anchored) {
+        if (oldSep < pre) {
+          candidateSplits.push({ afterPos: j, newSepPos: oldSep });
+        } else if (oldSep >= oldChangeEnd) {
+          candidateSplits.push({ afterPos: j, newSepPos: shiftedSep });
+        }
+        continue;
+      }
       const matchesPrefix = oldSep < pre;
       const matchesSuffix =
         oldSep >= oldChangeEnd ||
@@ -388,7 +469,7 @@ export class DshInputBox {
         });
       } else if (matchesPrefix) {
         candidateSplits.push({ afterPos: j, newSepPos: oldSep });
-      } else if (oldSep >= oldChangeEnd) {
+      } else if (matchesSuffix) {
         candidateSplits.push({ afterPos: j, newSepPos: shiftedSep });
       }
     }
@@ -481,6 +562,7 @@ export class DshInputBox {
     const mergedImages = normalized.flatMap((s) => s.images);
     this.composerSegments = normalized;
     this.renderedSegmentText = mergedText;
+    this.preEditSel = null;
     if (this.textarea.value !== mergedText) {
       this.textarea.value = mergedText;
       this.textarea.selectionStart = mergedText.length;
@@ -682,6 +764,7 @@ export class DshInputBox {
     // `isComposing` 是标准属性；同时用 compositionstart/end 跟踪的组合态兜底
     // （部分平台在 commit 那一拍 isComposing 已回落，而 compositionend 顺序更稳定）。
     if (this.composing || e.isComposing) return;
+    this.recordSelection();
     if (this.suggestEl) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -742,6 +825,7 @@ export class DshInputBox {
             ];
       this.composerSegments = [];
       this.renderedSegmentText = "";
+      this.preEditSel = null;
       this.textarea.value = "";
       if (sentImages.length > 0) {
         this.pendingImages = [];
