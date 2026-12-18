@@ -1116,4 +1116,33 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("bootstrapConnection 发现期间若用户在设置内存改写为 HTTPS，不覆写新配置（即使尚未触发 hide）", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(false);
+    let resolveDiscovery!: (url: string | null) => void;
+    let discoveryEntered!: () => void;
+    const discoveryEnteredPromise = new Promise<void>((r) => (discoveryEntered = r));
+    vi.spyOn(plugin, "findWorkingDshUrl").mockImplementation(
+      () =>
+        new Promise<string | null>((resolve) => {
+          discoveryEntered();
+          resolveDiscovery = resolve;
+        })
+    );
+    const applySpy = vi.spyOn(plugin, "applyBaseUrl");
+
+    await plugin.onload();
+    await discoveryEnteredPromise;
+
+    // 模拟用户在设置页刚输入新地址、尚未关闭面板调用 syncConnectionConfig
+    plugin.settings.values.dshUrl = "https://100.64.0.10:8443";
+    resolveDiscovery("http://127.0.0.1:56516");
+    await flush();
+    await flush();
+
+    expect(applySpy).not.toHaveBeenCalled();
+    expect(plugin.settings.values.dshUrl).toBe("https://100.64.0.10:8443");
+    plugin.onunload();
+  });
 });

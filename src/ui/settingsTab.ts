@@ -40,8 +40,14 @@ class ConfirmOverwriteI18nModal extends Modal {
 }
 
 export class DshSettingTab extends PluginSettingTab {
+  private diagnosisSeq = 0;
+
   constructor(app: App, private plugin: DshPlugin) {
     super(app, plugin);
+  }
+
+  private invalidateDiagnosis(): void {
+    this.diagnosisSeq += 1;
   }
 
   /**
@@ -50,15 +56,39 @@ export class DshSettingTab extends PluginSettingTab {
    * 失败则把 401/404/ECONNREFUSED 归类成可执行结论（见 core/diagnose.ts）。
    */
   private async runDiagnosis(): Promise<void> {
+    const seq = ++this.diagnosisSeq;
     const t = (key: string, params?: I18nParams) => this.plugin.runtime.i18n.t(key, params);
-    const syncFn = (
-      this.plugin as { syncConnectionConfig?: (opts?: { notifyInvalid?: boolean }) => Promise<unknown> }
-    ).syncConnectionConfig;
+    const pluginExt = this.plugin as {
+      syncConnectionConfig?: (opts?: { notifyInvalid?: boolean }) => Promise<unknown>;
+      getConnectionConfigEpoch?: () => number;
+    };
+    const syncFn = pluginExt.syncConnectionConfig;
     const hasSync = typeof syncFn === "function";
     if (hasSync) {
       await syncFn.call(this.plugin, { notifyInvalid: false });
+      if (seq !== this.diagnosisSeq) return;
     }
-    const configuredUrl = (this.plugin.settings.values.dshUrl ?? "").trim();
+    const readSnapshot = () => ({
+      url: (this.plugin.settings.values.dshUrl ?? "").trim(),
+      creds: this.plugin.settings.values.dshCredentialsPath ?? "",
+      ca: this.plugin.settings.values.dshCaCertPath ?? "",
+      epoch:
+        typeof pluginExt.getConnectionConfigEpoch === "function"
+          ? pluginExt.getConnectionConfigEpoch.call(this.plugin)
+          : undefined,
+    });
+    const snapshot = readSnapshot();
+    const isStale = (): boolean => {
+      if (seq !== this.diagnosisSeq) return true;
+      const cur = readSnapshot();
+      return (
+        cur.url !== snapshot.url ||
+        cur.creds !== snapshot.creds ||
+        cur.ca !== snapshot.ca ||
+        cur.epoch !== snapshot.epoch
+      );
+    };
+    const configuredUrl = snapshot.url;
     const outcome = await probeDshConnection(() => {
       if (hasSync && !isValidHttpUrl(configuredUrl)) {
         return Promise.reject(
@@ -70,6 +100,7 @@ export class DshSettingTab extends PluginSettingTab {
       }
       return this.plugin.runtime.client.list();
     });
+    if (isStale()) return;
     if (outcome.ok) {
       new Notice(t("settings.diagnoseOk"));
       return;
@@ -80,8 +111,10 @@ export class DshSettingTab extends PluginSettingTab {
     const detected = canDiscoverLocalHttpUrl(normalizedUrl)
       ? await this.plugin.findWorkingDshUrl(normalizedUrl, true)
       : null;
+    if (isStale()) return;
     if (detected !== null) {
       await this.plugin.applyBaseUrl(detected, this.plugin.runtime.i18n, { notify: false });
+      if (seq !== this.diagnosisSeq) return;
       new Notice(t("settings.dshUrlDetected", { url: detected }));
       return;
     }
@@ -266,6 +299,9 @@ export class DshSettingTab extends PluginSettingTab {
     } else {
       values[key] = typeof value === "string" ? value.trim() : value;
     }
+    if (key === "dshUrl" || key === "dshCredentialsPath" || key === "dshCaCertPath") {
+      this.invalidateDiagnosis();
+    }
     // 逐键输入走防抖：每敲一个字符写一次 data.json 是纯浪费（见 DshSettings.saveDebounced）。
     // 重置内联会话等「写完即生效」的路径仍用 save()，见下方按钮与声明式 render。
     this.plugin.settings.saveDebounced();
@@ -276,6 +312,7 @@ export class DshSettingTab extends PluginSettingTab {
    * 否则「改完最后一项就直接关设置」会丢掉那次改动（防抖窗口内的写入还没发出去）。
    */
   hide(): void {
+    this.invalidateDiagnosis();
     super.hide();
     const syncFn = (
       this.plugin as { syncConnectionConfig?: (opts?: { notifyInvalid?: boolean }) => Promise<unknown> }
@@ -303,6 +340,7 @@ export class DshSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName(t("settings.dshUrlName")).setDesc(t("settings.dshUrlDesc")).addText((text) =>
       text.setValue(s.values.dshUrl).onChange(async (v) => {
         s.values.dshUrl = v.trim();
+        this.invalidateDiagnosis();
         s.saveDebounced();
       })
     );
@@ -340,6 +378,7 @@ export class DshSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName(t("settings.credentialsPathName")).setDesc(t("settings.credentialsPathDesc")).addText((text) =>
       text.setValue(s.values.dshCredentialsPath).onChange(async (v) => {
         s.values.dshCredentialsPath = v.trim();
+        this.invalidateDiagnosis();
         s.saveDebounced();
       })
     );
@@ -347,6 +386,7 @@ export class DshSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName(t("settings.caCertPathName")).setDesc(t("settings.caCertPathDesc")).addText((text) =>
       text.setValue(s.values.dshCaCertPath).onChange(async (v) => {
         s.values.dshCaCertPath = v.trim();
+        this.invalidateDiagnosis();
         s.saveDebounced();
       })
     );

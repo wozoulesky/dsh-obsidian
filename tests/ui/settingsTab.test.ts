@@ -263,6 +263,63 @@ describe("诊断连接按钮", () => {
     expect(plugin.settings.values.dshUrl).toBe("https://127.0.0.1:59999");
     expect(mockNotices.at(-1)).toContain("HTTPS 证书校验失败");
   });
+
+  it("runDiagnosis 探测期间用户修改 dshUrl 或关闭设置面板时，丢弃过期发现结果（不覆盖新设置）", async () => {
+    resetMockSettingHandlers();
+    mockNotices.length = 0;
+
+    let resolveDiscovery!: (url: string | null) => void;
+    let discoveryEntered!: () => void;
+    const discoveryEnteredPromise = new Promise<void>((r) => (discoveryEntered = r));
+    const applySpy = vi.fn(async (url: string) => {
+      plugin.settings.values.dshUrl = url;
+    });
+    const plugin = {
+      ...pluginWithList(async () => {
+        throw new Error("connect ECONNREFUSED 127.0.0.1:3080");
+      }),
+      findWorkingDshUrl: vi.fn(
+        () =>
+          new Promise<string | null>((resolve) => {
+            discoveryEntered();
+            resolveDiscovery = resolve;
+          })
+      ),
+      applyBaseUrl: applySpy,
+    };
+
+    const tab = new DshSettingTab(null as never, plugin as never);
+    tab.display();
+    const diagPromise = mockButtonOnClick[DIAGNOSE_BUTTON_INDEX]();
+    await discoveryEnteredPromise;
+
+    // 场景 A：用户在发现完成前把地址改成了 HTTPS
+    tab.setControlValue("dshUrl", "https://127.0.0.1:8443");
+    resolveDiscovery("http://127.0.0.1:56516");
+    await diagPromise;
+
+    expect(applySpy).not.toHaveBeenCalled();
+    expect(plugin.settings.values.dshUrl).toBe("https://127.0.0.1:8443");
+    expect(mockNotices).toHaveLength(0);
+
+    // 场景 B：发现完成前关闭设置面板（hide）同样废弃过期结果
+    resetMockSettingHandlers();
+    mockNotices.length = 0;
+    plugin.settings.values.dshUrl = "http://127.0.0.1:3080";
+    const discoveryEntered2Promise = new Promise<void>((r) => (discoveryEntered = r));
+    const tab2 = new DshSettingTab(null as never, plugin as never);
+    tab2.display();
+    const diagPromise2 = mockButtonOnClick[DIAGNOSE_BUTTON_INDEX]();
+    await discoveryEntered2Promise;
+
+    tab2.hide();
+    resolveDiscovery("http://127.0.0.1:57777");
+    await diagPromise2;
+
+    expect(applySpy).not.toHaveBeenCalled();
+    expect(plugin.settings.values.dshUrl).toBe("http://127.0.0.1:3080");
+    expect(mockNotices).toHaveLength(0);
+  });
 });
 
 describe("设置写入路径（TASK-028 项 1）", () => {

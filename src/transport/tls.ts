@@ -6,12 +6,14 @@
  *   Node 内置模块一律经 `require(...)` 延迟加载，环境变量通过 `window.process?.env` 读取。
  * - 严格只读、零 `child_process`。
  * - **仅当目标 URL 为 `https:` / `wss:` 时才读取磁盘**；普通 `http:` / `ws:` 绝不碰文件系统。
- * - 自定义 CA 会**追加**到运行时默认信任库（`tls.getCACertificates("default")` 或回退 `tls.rootCertificates`，
- *   并保留 `$NODE_EXTRA_CA_CERTS`）之后，而不是替换默认信任库，防止误伤系统根证书或启动期额外信任根；
+ * - 自定义 CA 通过无参 `tls.createSecureContext()` + `context.addCACert()` **增量追加**到运行时完整默认信任库
+ *   （内置根 + 系统根 + 启动期 `$NODE_EXTRA_CA_CERTS`，兼容尚无 `tls.getCACertificates` 的旧版 Node/Electron），
+ *   并在无法构造原生上下文时回退到合并证书数组，绝不替换默认信任库；
  *   同时复用按文件 `mtimeMs` 缓存的专用 `https.Agent`，并在重载或停用时等待在途请求结束后再回收旧 Agent。
  */
 
 import type { Agent as HttpsAgent } from "https";
+import type { SecureContext } from "tls";
 import { describeUnknown } from "../utils/describe";
 import { clearTimer, setTimer } from "../utils/timers";
 
@@ -63,10 +65,19 @@ interface AgentInternalLike {
 }
 
 interface HttpsLike {
-  Agent: new (options: { ca?: Array<string | Buffer>; keepAlive?: boolean }) => HttpsAgent;
+  Agent: new (options: { ca?: Array<string | Buffer>; secureContext?: SecureContext; keepAlive?: boolean }) => HttpsAgent;
+}
+
+interface NativeSecureContextHandle {
+  addCACert?: (cert: string | Buffer) => void;
+}
+
+interface NativeSecureContext {
+  context?: NativeSecureContextHandle;
 }
 
 interface TlsLike {
+  createSecureContext?: (options?: { ca?: ReadonlyArray<string | Buffer> }) => NativeSecureContext;
   getCACertificates?: (type?: "default" | "system" | "bundled" | "extra") => readonly string[];
   rootCertificates?: readonly string[];
 }
@@ -112,6 +123,25 @@ function loadDefaultRootCertificates(): readonly string[] {
     return tls.rootCertificates ?? [];
   } catch {
     return [];
+  }
+}
+
+function createAdditiveSecureContext(extraCerts: readonly string[]): SecureContext | undefined {
+  try {
+    const tls = loadTls();
+    if (typeof tls.createSecureContext !== "function") return undefined;
+    // 无参 createSecureContext() 会由 OpenSSL 加载完整运行时默认信任库
+    // （bundled + 系统根 + 启动期 NODE_EXTRA_CA_CERTS），在 Node 18/20 / Electron 32
+    // （尚无 tls.getCACertificates）上也能零损失地增量追加自定义 CA。
+    const sc = tls.createSecureContext();
+    const ctx = sc.context;
+    if (typeof ctx?.addCACert !== "function") return undefined;
+    for (const cert of extraCerts) {
+      ctx.addCACert(cert);
+    }
+    return sc as SecureContext;
+  } catch {
+    return undefined;
   }
 }
 
@@ -228,6 +258,7 @@ export function validateCaPem(pemText: string, displayPath: string): string[] {
 
 export interface ResolvedTlsOptions {
   ca?: string[];
+  secureContext?: SecureContext;
   agent?: HttpsAgent;
 }
 
@@ -252,6 +283,7 @@ interface CachedCaEntry {
   extraEnvPath: string | null;
   extraEnvMtimeMs: number | null;
   ca: string[];
+  secureContext?: SecureContext;
   agent: HttpsAgent;
 }
 
@@ -401,7 +433,11 @@ export class DshTlsCaProvider {
         this.cached.extraEnvPath === secondaryEnvPath &&
         this.cached.extraEnvMtimeMs === extraEnvMtimeMs
       ) {
-        return { ca: this.cached.ca, agent: this.cached.agent };
+        return {
+          ca: this.cached.ca,
+          ...(this.cached.secureContext ? { secureContext: this.cached.secureContext } : {}),
+          agent: this.cached.agent,
+        };
       }
 
       const pemText = await this.readFile(path);
@@ -421,10 +457,12 @@ export class DshTlsCaProvider {
         }
       }
 
+      const extraCerts = mergeUniqueCertificates(envBlocks, customBlocks);
       const roots = this.opts.rootCertificates ?? loadDefaultRootCertificates();
-      const ca = mergeUniqueCertificates(roots, envBlocks, customBlocks);
+      const ca = mergeUniqueCertificates(roots, extraCerts);
+      const secureContext = this.opts.rootCertificates === undefined ? createAdditiveSecureContext(extraCerts) : undefined;
       const AgentCtor = loadHttps().Agent;
-      const agent = new AgentCtor({ ca, keepAlive: false });
+      const agent = new AgentCtor(secureContext ? { secureContext, keepAlive: false } : { ca, keepAlive: false });
       if (this.disposed) {
         try {
           agent.destroy();
@@ -434,6 +472,11 @@ export class DshTlsCaProvider {
         return {};
       }
 
+      const resolved: ResolvedTlsOptions = {
+        ca,
+        ...(secureContext ? { secureContext } : {}),
+        agent,
+      };
       this.retireCache();
       if (this.retired) {
         this.retiredAgents.add(agent);
@@ -442,7 +485,7 @@ export class DshTlsCaProvider {
           if (!this.disposed) this.retireAgent(agent);
         }, 0);
         this.drainTimers.add(timer);
-        return { ca, agent };
+        return resolved;
       }
       this.cached = {
         source,
@@ -451,9 +494,10 @@ export class DshTlsCaProvider {
         extraEnvPath: secondaryEnvPath,
         extraEnvMtimeMs,
         ca,
+        secureContext,
         agent,
       };
-      return { ca, agent };
+      return resolved;
     } catch (err) {
       this.retireCache();
       const normalized = this.normalizeUnreadable(path, err);

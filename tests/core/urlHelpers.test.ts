@@ -77,7 +77,9 @@ describe("isValidHttpUrl & canDiscoverLocalHttpUrl", () => {
     expect(isValidHttpUrl("100.64.0.10:3080")).toBe(false);
     expect(isValidHttpUrl("ws://127.0.0.1:3080")).toBe(false);
     expect(isValidHttpUrl("https://127.0.0.1:3080?x=1")).toBe(false);
+    expect(isValidHttpUrl("https://127.0.0.1:3080?")).toBe(false);
     expect(isValidHttpUrl("https://127.0.0.1:3080/#frag")).toBe(false);
+    expect(isValidHttpUrl("https://127.0.0.1:3080#")).toBe(false);
     expect(isValidHttpUrl("https://user:pass@127.0.0.1:3080")).toBe(false);
     expect(isValidHttpUrl("not-a-url")).toBe(false);
   });
@@ -91,6 +93,8 @@ describe("isValidHttpUrl & canDiscoverLocalHttpUrl", () => {
     expect(canDiscoverLocalHttpUrl("https://localhost:3080")).toBe(false);
     expect(canDiscoverLocalHttpUrl("https://[::1]:3080")).toBe(false);
     expect(canDiscoverLocalHttpUrl("http://127.0.0.1:3080?x=1")).toBe(false);
+    expect(canDiscoverLocalHttpUrl("http://127.0.0.1:3080?")).toBe(false);
+    expect(canDiscoverLocalHttpUrl("http://127.0.0.1:3080#")).toBe(false);
     expect(canDiscoverLocalHttpUrl("http://100.64.0.10:3080")).toBe(false);
     expect(canDiscoverLocalHttpUrl("not-a-url")).toBe(false);
   });

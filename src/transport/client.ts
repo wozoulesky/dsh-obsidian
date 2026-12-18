@@ -12,6 +12,7 @@
  */
 import * as http from "http";
 import * as https from "https";
+import type { SecureContext } from "tls";
 import {
   mintId,
   isServerResponse,
@@ -112,45 +113,53 @@ export function postJson(
       const isHttps = u.protocol === "https:";
       const hostname = u.hostname.startsWith("[") && u.hostname.endsWith("]") ? u.hostname.slice(1, -1) : u.hostname;
       deadline = setTimer(() => fail(new TransportFailure(TRANSPORT_ERROR_CODES.timeout, `timeout after ${timeoutMs}ms`)), timeoutMs);
-      const req = (isHttps ? https : http).request(
-        {
-          hostname,
-          port: u.port ? Number(u.port) : isHttps ? 443 : 80,
-          path: u.pathname,
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "content-length": Buffer.byteLength(body),
-            ...(headers ?? {}),
-          },
-          ...(isHttps && tlsOptions?.ca ? { ca: tlsOptions.ca } : {}),
-          ...(isHttps && tlsOptions?.agent ? { agent: tlsOptions.agent } : {}),
+      const baseOptions: http.RequestOptions = {
+        hostname,
+        port: u.port ? Number(u.port) : isHttps ? 443 : 80,
+        path: u.pathname,
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(body),
+          ...(headers ?? {}),
         },
-        (res) => {
-          const chunks: Buffer[] = [];
-          res.on("data", (c: Buffer) => chunks.push(c));
-          res.on("end", () => {
-            if (settled) return;
-            settled = true;
-            if (deadline) clearTimer(deadline);
-            const text = Buffer.concat(chunks).toString("utf8");
-            if (res.statusCode !== undefined && res.statusCode >= 200 && res.statusCode < 300) {
-              resolve(text);
-            } else {
-              reject(new TransportFailure(TRANSPORT_ERROR_CODES.httpStatus, `HTTP ${String(res.statusCode)} for ${url}`));
-            }
-          });
-          res.on("aborted", () => fail(new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, `connection aborted for ${url}`)));
-          res.on("close", () => fail(new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, `connection closed prematurely for ${url}`)));
-          res.on("error", (err) =>
-            fail(
-              err instanceof TransportFailure
-                ? err
-                : new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, formatSocketError(err), err)
-            )
-          );
-        }
-      );
+      };
+      const httpsOptions: https.RequestOptions & { secureContext?: SecureContext } = {
+        ...baseOptions,
+        // `agent` / `secureContext` 互斥于 `ca`：若把未补齐根证书的 `ca` 一并透传，Node 会覆写 Agent 里的扩展信任库。
+        ...(tlsOptions?.agent
+          ? { agent: tlsOptions.agent }
+          : tlsOptions?.secureContext
+            ? { secureContext: tlsOptions.secureContext }
+            : tlsOptions?.ca
+              ? { ca: tlsOptions.ca }
+              : {}),
+      };
+      const onResponse = (res: http.IncomingMessage) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          if (settled) return;
+          settled = true;
+          if (deadline) clearTimer(deadline);
+          const text = Buffer.concat(chunks).toString("utf8");
+          if (res.statusCode !== undefined && res.statusCode >= 200 && res.statusCode < 300) {
+            resolve(text);
+          } else {
+            reject(new TransportFailure(TRANSPORT_ERROR_CODES.httpStatus, `HTTP ${String(res.statusCode)} for ${url}`));
+          }
+        });
+        res.on("aborted", () => fail(new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, `connection aborted for ${url}`)));
+        res.on("close", () => fail(new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, `connection closed prematurely for ${url}`)));
+        res.on("error", (err) =>
+          fail(
+            err instanceof TransportFailure
+              ? err
+              : new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, formatSocketError(err), err)
+          )
+        );
+      };
+      const req = isHttps ? https.request(httpsOptions, onResponse) : http.request(baseOptions, onResponse);
       req.setTimeout(timeoutMs, () => req.destroy(new TransportFailure(TRANSPORT_ERROR_CODES.timeout, `timeout after ${timeoutMs}ms`)));
       req.on("error", (err) =>
         fail(
@@ -186,21 +195,40 @@ export interface DshClientOptions {
   transportOptions?: RemoteMuxTransportOptions;
 }
 
+interface ClientBinding {
+  readonly epoch: number;
+  readonly baseUrl: string;
+  readonly timeoutMs: number;
+  readonly auth?: DshCookieAuth;
+  readonly cookieHeader?: () => Promise<string>;
+  readonly tls?: TlsResolver | DshTlsCaProvider;
+}
+
 export class DshClient {
   private readonly stream: RemoteMuxTransport | undefined;
+  private binding: ClientBinding;
   /** 记住已探测成功的模型目录端点（0.2.3+ 首选 models/catalog，0.1.5–0.2.2 回退 session/modelCatalog）；rebind 时清零。 */
   private modelCatalogEndpoint: "models/catalog" | "session/modelCatalog" | null = null;
 
-  constructor(private opts: DshClientOptions) {
+  constructor(opts: DshClientOptions) {
+    const initialBinding: ClientBinding = {
+      epoch: 0,
+      baseUrl: opts.baseUrl,
+      timeoutMs: opts.timeoutMs ?? 30000,
+      auth: opts.auth,
+      cookieHeader: opts.cookieHeader,
+      tls: opts.tls,
+    };
+    this.binding = initialBinding;
     if (!opts.streamTransport) {
       this.stream = new RemoteMuxTransport(opts.baseUrl, {
         auth: opts.auth,
         cookieHeader: opts.cookieHeader,
-        tls: (wsUrl) => this.resolveTls(wsUrl),
+        tls: (wsUrl) => this.resolveTlsFor(initialBinding, wsUrl),
         onState: opts.transportOptions?.onState,
         onRefused: opts.transportOptions?.onRefused,
         onUnauthorized: (rejectedCookie) => {
-          this.opts.auth?.invalidateOnUnauthorized(rejectedCookie);
+          this.binding.auth?.invalidateOnUnauthorized(rejectedCookie);
         },
         backoffBaseMs: opts.transportOptions?.backoffBaseMs,
         backoffMaxMs: opts.transportOptions?.backoffMaxMs,
@@ -217,7 +245,7 @@ export class DshClient {
 
   /** 当前入口地址（诊断/测试用；改它请走 rebindBaseUrl）。 */
   get baseUrlForTest(): string {
-    return this.opts.baseUrl;
+    return this.binding.baseUrl;
   }
 
   /**
@@ -236,31 +264,27 @@ export class DshClient {
     auth?: DshClientOptions["auth"] | (() => Promise<string>),
     tls?: DshClientOptions["tls"] | null
   ): void {
-    this.opts = { ...this.opts, baseUrl };
-    if (typeof auth === "function") {
-      this.opts.cookieHeader = auth;
-      delete this.opts.auth;
-    } else if (auth !== undefined) {
-      this.opts.auth = auth;
-      delete this.opts.cookieHeader;
-    }
-    if (tls === null) {
-      delete this.opts.tls;
-    } else if (tls !== undefined) {
-      this.opts.tls = tls;
-    }
-    // 用闭包而不是传 auth 对象：auth 在 rebind 时被替换，闭包保证永远解析到**当前** opts，
-    // 不会像 mux 构造期 `() => auth.cookieHeader()` 那样捕获旧 authority。
-    this.modelCatalogEndpoint = null;
-    this.stream?.rebindBaseUrl(
+    const prev = this.binding;
+    const nextBinding: ClientBinding = {
+      epoch: prev.epoch + 1,
       baseUrl,
-      async () => String((await this.authHeader()).cookie ?? ""),
-      (wsUrl) => this.resolveTls(wsUrl)
-    );
+      timeoutMs: prev.timeoutMs,
+      auth: typeof auth === "function" ? undefined : auth !== undefined ? auth : prev.auth,
+      cookieHeader: typeof auth === "function" ? auth : auth !== undefined ? undefined : prev.cookieHeader,
+      tls: tls === null ? undefined : tls !== undefined ? tls : prev.tls,
+    };
+    this.binding = nextBinding;
+    // 用绑定到 nextBinding 不可变快照的闭包，确保同一代客户端与 mux 不会在重绑瞬间串用旧代凭据或 TLS。
+    this.modelCatalogEndpoint = null;
+    const nextCookieHeader =
+      nextBinding.cookieHeader || nextBinding.auth
+        ? async () => String((await this.authHeaderFor(nextBinding)).cookie ?? "")
+        : undefined;
+    this.stream?.rebindBaseUrl(baseUrl, nextCookieHeader, (wsUrl) => this.resolveTlsFor(nextBinding, wsUrl));
   }
 
-  private async resolveTls(url: string): Promise<ResolvedTlsOptions> {
-    const tls = this.opts.tls;
+  private async resolveTlsFor(binding: ClientBinding, url: string): Promise<ResolvedTlsOptions> {
+    const tls = binding.tls;
     if (!tls) return {};
     try {
       return typeof tls === "function" ? await tls(url) : await tls.resolveForUrl(url);
@@ -274,33 +298,33 @@ export class DshClient {
     }
   }
 
-  private async authHeader(): Promise<PostJsonHeaders> {
-    if (this.opts.cookieHeader) return { cookie: await this.opts.cookieHeader() };
-    if (this.opts.auth) return { cookie: await this.opts.auth.cookieHeader() };
+  private async authHeaderFor(binding: ClientBinding): Promise<PostJsonHeaders> {
+    if (binding.cookieHeader) return { cookie: await binding.cookieHeader() };
+    if (binding.auth) return { cookie: await binding.auth.cookieHeader() };
     return {};
   }
 
-  private buildRpcUrl(method: string): string {
+  private buildRpcUrlFor(baseUrl: string, method: string): string {
     let u: URL;
     try {
-      u = new URL(this.opts.baseUrl);
+      u = new URL(baseUrl);
     } catch (err) {
       throw new DshAuthError(
         AUTH_ERROR_CODES.baseUrlInvalid,
-        `baseUrl is not a parseable URL: ${JSON.stringify(this.opts.baseUrl)}`,
+        `baseUrl is not a parseable URL: ${JSON.stringify(baseUrl)}`,
         err
       );
     }
     if (u.protocol !== "http:" && u.protocol !== "https:") {
       throw new DshAuthError(
         AUTH_ERROR_CODES.baseUrlSchemeInvalid,
-        `baseUrl must be an http/https address: ${JSON.stringify(this.opts.baseUrl)}`
+        `baseUrl must be an http/https address: ${JSON.stringify(baseUrl)}`
       );
     }
-    if (u.username !== "" || u.password !== "" || u.search !== "" || u.hash !== "") {
+    if (u.username !== "" || u.password !== "" || u.search !== "" || u.hash !== "" || /[?#]/u.test(baseUrl)) {
       throw new DshAuthError(
         AUTH_ERROR_CODES.baseUrlInvalid,
-        `baseUrl must not include credentials, query string, or hash fragment: ${JSON.stringify(this.opts.baseUrl)}`
+        `baseUrl must not include credentials, query string, or hash fragment: ${JSON.stringify(baseUrl)}`
       );
     }
     const basePath = u.pathname.replace(/\/+$/u, "");
@@ -310,12 +334,13 @@ export class DshClient {
 
   /** 通用一元调用：铸造 rpcId → POST /api/<method>（payload 已包 {args:{...}}）→ 校验回显 → 返回 result。 */
   async call<T>(method: string, args: Record<string, unknown>, overrides?: { forceRpcId?: string }): Promise<RpcResult<T>> {
+    const binding = this.binding;
     const rpcId = overrides?.forceRpcId ?? mintId();
     const request: ClientRequest = { type: "client-request", rpcId, method, payload: { args } };
-    const timeoutMs = this.opts.timeoutMs ?? 30000;
+    const timeoutMs = binding.timeoutMs;
     const resolveHeaders = async (): Promise<PostJsonHeaders> => {
       try {
-        return await this.authHeader();
+        return await this.authHeaderFor(binding);
       } catch (err) {
         // 认证失败（DshAuthError）明确传播，不静默吞：上层据此提示「DSH 凭据不可读」
         throw err instanceof DshAuthError
@@ -323,20 +348,40 @@ export class DshClient {
           : new DshAuthError(AUTH_ERROR_CODES.unexpected, err instanceof Error ? err.message : String(err), err);
       }
     };
+    const url = this.buildRpcUrlFor(binding.baseUrl, method);
     let headers = await resolveHeaders();
-    const url = this.buildRpcUrl(method);
+    if (this.binding.epoch !== binding.epoch) {
+      throw new TransportFailure(
+        TRANSPORT_ERROR_CODES.connectionFailed,
+        "DSH connection rebound before request was sent"
+      );
+    }
     const body = JSON.stringify(request);
-    const tlsOptions = await this.resolveTls(url);
+    const tlsOptions = await this.resolveTlsFor(binding, url);
+    if (this.binding.epoch !== binding.epoch) {
+      throw new TransportFailure(
+        TRANSPORT_ERROR_CODES.connectionFailed,
+        "DSH connection rebound before request was sent"
+      );
+    }
     let text: string;
     try {
       text = await postJson(url, body, timeoutMs, headers, tlsOptions);
     } catch (err) {
-      if (this.opts.auth && isUnauthorizedFailure(err)) {
+      if (this.binding.epoch === binding.epoch && binding.auth && isUnauthorizedFailure(err)) {
         const rejected = typeof headers.cookie === "string" ? headers.cookie : undefined;
-        const outcome = this.opts.auth.invalidateOnUnauthorized(rejected);
+        const outcome = binding.auth.invalidateOnUnauthorized(rejected);
         if (outcome === "rotated" || outcome === "already-rotated") {
-          if (outcome === "rotated") this.stream?.reconnectAfterAuthRotation();
+          if (outcome === "rotated" && this.binding.epoch === binding.epoch) {
+            this.stream?.reconnectAfterAuthRotation();
+          }
           headers = await resolveHeaders();
+          if (this.binding.epoch !== binding.epoch) {
+            throw new TransportFailure(
+              TRANSPORT_ERROR_CODES.connectionFailed,
+              "DSH connection rebound before retry was sent"
+            );
+          }
           text = await postJson(url, body, timeoutMs, headers, tlsOptions);
         } else {
           throw err;
@@ -431,20 +476,27 @@ export class DshClient {
     if (this.modelCatalogEndpoint !== null) {
       return this.call<ModelCatalog>(this.modelCatalogEndpoint, {});
     }
+    const epoch = this.binding.epoch;
     const primary = "models/catalog" as const;
     const fallback = "session/modelCatalog" as const;
     try {
       const res = await this.call<ModelCatalog>(primary, {});
       if (res.ok) {
-        this.modelCatalogEndpoint = primary;
+        if (this.binding.epoch === epoch) this.modelCatalogEndpoint = primary;
         return res;
       }
       if (!isMissingEndpointResult(res)) return res;
     } catch (err) {
       if (!isMissingEndpointFailure(err)) throw err;
     }
+    if (this.binding.epoch !== epoch) {
+      throw new TransportFailure(
+        TRANSPORT_ERROR_CODES.connectionFailed,
+        "DSH connection rebound during modelCatalog probe"
+      );
+    }
     const res = await this.call<ModelCatalog>(fallback, {});
-    if (res.ok) this.modelCatalogEndpoint = fallback;
+    if (res.ok && this.binding.epoch === epoch) this.modelCatalogEndpoint = fallback;
     return res;
   }
 

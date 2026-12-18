@@ -143,7 +143,7 @@ function parseHttpUrl(baseUrl: string): URL {
       `baseUrl must be an http/https address: ${JSON.stringify(baseUrl)}`
     );
   }
-  if (url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") {
+  if (url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "" || /[?#]/u.test(baseUrl)) {
     throw new DshAuthError(
       AUTH_ERROR_CODES.baseUrlInvalid,
       `baseUrl must not include credentials, query string, or hash fragment: ${JSON.stringify(baseUrl)}`

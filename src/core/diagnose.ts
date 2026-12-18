@@ -708,6 +708,7 @@ export function sameUrl(a: string, b: string): boolean {
 }
 
 export function isValidHttpUrl(url: string): boolean {
+  if (/[?#]/u.test(url)) return false;
   try {
     const parsed = new URL(url);
     return (

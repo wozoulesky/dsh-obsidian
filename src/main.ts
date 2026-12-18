@@ -69,6 +69,43 @@ export default class DshPlugin extends Plugin {
   private retiredTlsProviders = new Set<DshTlsCaProvider>();
   /** 最近一次生效的客户端连接配置签名（用于设置修改后按需热重绑）。 */
   private activeConnectionSignature = "";
+  /** 连接配置/入口切换代际（含无效配置与手动修改），用于废止在途诊断与自动发现。 */
+  private connectionConfigEpoch = 0;
+
+  getConnectionConfigEpoch(): number {
+    return this.connectionConfigEpoch;
+  }
+
+  private captureAutoSwitchSnapshot(url: string): {
+    url: string;
+    epoch: number;
+    credentialsPath: string;
+    caCertPath: string;
+  } {
+    return {
+      url,
+      epoch: this.connectionConfigEpoch,
+      credentialsPath: this.settings.values.dshCredentialsPath ?? "",
+      caCertPath: this.settings.values.dshCaCertPath ?? "",
+    };
+  }
+
+  private canAutoSwitchFrom(snapshot: {
+    url: string;
+    epoch: number;
+    credentialsPath: string;
+    caCertPath: string;
+  }): boolean {
+    if (this.disposed || !this.runtime) return false;
+    if (this.connectionConfigEpoch !== snapshot.epoch) return false;
+    if ((this.settings.values.dshCredentialsPath ?? "") !== snapshot.credentialsPath) return false;
+    if ((this.settings.values.dshCaCertPath ?? "") !== snapshot.caCertPath) return false;
+    const currentSettingUrl = this.settings.dshUrl;
+    if (!canDiscoverLocalHttpUrl(currentSettingUrl)) return false;
+    if (!sameUrl(currentSettingUrl, snapshot.url)) return false;
+    if (!sameUrl(this.runtime.client.baseUrlForTest, snapshot.url)) return false;
+    return true;
+  }
 
   async onload(): Promise<void> {
     try {
@@ -331,6 +368,7 @@ export default class DshPlugin extends Plugin {
         this.runtime.manager.resetCapabilities();
         this.runtime.muxState = "reconnecting";
         this.activeConnectionSignature = invalidSig;
+        this.connectionConfigEpoch += 1;
         this.updateStatusBar();
         this.notifyConnectionListeners();
       }
@@ -348,6 +386,7 @@ export default class DshPlugin extends Plugin {
     if (wasStoppedForInvalid) this.runtime.mux.start();
     this.runtime.manager.resetCapabilities();
     this.activeConnectionSignature = nextSig;
+    this.connectionConfigEpoch += 1;
     this.notifyConnectionListeners();
     this.runtime.manager
       .refresh()
@@ -519,9 +558,19 @@ export default class DshPlugin extends Plugin {
 
   /** 启动后后台连接引导：先探已保存地址，不通且为 loopback 时再发起快速发现并原地热切换。 */
   private async bootstrapConnection(configuredUrl: string): Promise<void> {
+    const snapshot = this.captureAutoSwitchSnapshot(configuredUrl);
     try {
       const ok = await this.probeDshUrl(configuredUrl);
-      if (this.disposed || !sameUrl(this.runtime.client.baseUrlForTest, configuredUrl)) return;
+      if (
+        this.disposed ||
+        this.connectionConfigEpoch !== snapshot.epoch ||
+        (this.settings.values.dshCredentialsPath ?? "") !== snapshot.credentialsPath ||
+        (this.settings.values.dshCaCertPath ?? "") !== snapshot.caCertPath ||
+        !sameUrl(this.settings.dshUrl, configuredUrl) ||
+        !sameUrl(this.runtime.client.baseUrlForTest, configuredUrl)
+      ) {
+        return;
+      }
       if (ok) {
         this.runtime.manager
           .refresh()
@@ -531,8 +580,9 @@ export default class DshPlugin extends Plugin {
           .catch((err) => console.error("[dsh-bridge] 会话列表拉取失败:", err));
         return;
       }
+      if (!this.canAutoSwitchFrom(snapshot)) return;
       const found = await this.findWorkingDshUrl(configuredUrl, true);
-      if (this.disposed || !sameUrl(this.runtime.client.baseUrlForTest, configuredUrl)) return;
+      if (!this.canAutoSwitchFrom(snapshot)) return;
       if (this.runtime.muxState === "connected") return;
       if (found !== null) {
         await this.applyBaseUrl(found, this.runtime.i18n, { notify: true, previous: configuredUrl });
@@ -558,6 +608,7 @@ export default class DshPlugin extends Plugin {
     this.refindState = createRefindState();
     this.settings.values.dshUrl = newUrl;
     this.activeConnectionSignature = this.connectionSignature(this.settings.dshUrl);
+    this.connectionConfigEpoch += 1;
     await this.settings.save().catch(() => {
       // 落盘失败不影响本次会话：内存与已切换的连接都已是新地址
     });
@@ -585,11 +636,26 @@ export default class DshPlugin extends Plugin {
         const runtime = this.runtime;
         resetRefindCooldown(this.refindState);
         const currentUrl = runtime.client.baseUrlForTest;
-        const staleOrConnected = () =>
-          runtime.muxState === "connected" || !sameUrl(runtime.client.baseUrlForTest, currentUrl);
+        const snapshot = this.captureAutoSwitchSnapshot(currentUrl);
+        const checkInterrupted = (): boolean | null => {
+          if (runtime.muxState === "connected") return true;
+          if (!sameUrl(runtime.client.baseUrlForTest, currentUrl)) {
+            return !this.activeConnectionSignature.startsWith("invalid\0") && isValidHttpUrl(this.settings.dshUrl);
+          }
+          if (
+            this.connectionConfigEpoch !== snapshot.epoch ||
+            !sameUrl(this.settings.dshUrl, currentUrl) ||
+            (this.settings.values.dshCredentialsPath ?? "") !== snapshot.credentialsPath ||
+            (this.settings.values.dshCaCertPath ?? "") !== snapshot.caCertPath
+          ) {
+            return false;
+          }
+          return null;
+        };
         if (await this.probeDshUrl(currentUrl)) {
           if (this.disposed) return false;
-          if (staleOrConnected()) return true;
+          const interrupted = checkInterrupted();
+          if (interrupted !== null) return interrupted;
           runtime.mux.start();
           runtime.manager
             .refresh()
@@ -600,10 +666,14 @@ export default class DshPlugin extends Plugin {
           return true;
         }
         if (this.disposed) return false;
-        if (staleOrConnected()) return true;
+        const interruptedBeforeFind = checkInterrupted();
+        if (interruptedBeforeFind !== null) return interruptedBeforeFind;
+        if (!this.canAutoSwitchFrom(snapshot)) return false;
         const found = await this.findWorkingDshUrl(currentUrl, true);
         if (this.disposed) return false;
-        if (staleOrConnected()) return true;
+        const interruptedAfterFind = checkInterrupted();
+        if (interruptedAfterFind !== null) return interruptedAfterFind;
+        if (!this.canAutoSwitchFrom(snapshot)) return false;
         if (found !== null) {
           await this.applyBaseUrl(found, runtime.i18n, { notify: true, previous: currentUrl });
           return true;
@@ -665,13 +735,15 @@ export default class DshPlugin extends Plugin {
     state.refinding = true;
     try {
       const currentUrl = runtime.client.baseUrlForTest;
+      const snapshot = this.captureAutoSwitchSnapshot(currentUrl);
       // 只对明文 http:// 回环做本机端口发现：远端或手动 https:// 入口绝不能被本机端口顶掉。
       if (!canDiscoverLocalHttpUrl(currentUrl)) {
         state.givenUp = true; // 非明文回环地址不适用本机端口发现，本轮不再尝试
         return;
       }
+      if (!this.canAutoSwitchFrom(snapshot)) return;
       const reachable = await this.findWorkingDshUrl(currentUrl, true);
-      if (this.disposed || runtime.muxState === "connected" || !sameUrl(runtime.client.baseUrlForTest, currentUrl)) {
+      if (runtime.muxState === "connected" || !this.canAutoSwitchFrom(snapshot)) {
         return;
       }
       // 没找到（DSH 可能还在启动）→ 累计 misses，满阈值进入渐进退避冷却。
@@ -697,9 +769,10 @@ export default class DshPlugin extends Plugin {
     state.refinding = true;
     try {
       const currentUrl = runtime.client.baseUrlForTest;
-      if (!canDiscoverLocalHttpUrl(currentUrl)) return;
+      const snapshot = this.captureAutoSwitchSnapshot(currentUrl);
+      if (!this.canAutoSwitchFrom(snapshot)) return;
       const reachable = await this.findWorkingDshUrl(currentUrl, allowScan);
-      if (this.disposed || runtime.muxState === "connected" || !sameUrl(runtime.client.baseUrlForTest, currentUrl)) {
+      if (runtime.muxState === "connected" || !this.canAutoSwitchFrom(snapshot)) {
         return;
       }
       if (reachable !== null) {

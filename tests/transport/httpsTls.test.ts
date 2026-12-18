@@ -1,5 +1,6 @@
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as tls from "node:tls";
@@ -429,6 +430,86 @@ describe("HTTPS + WSS 自定义 CA 端到端链路", () => {
       provider.dispose();
       await new Promise<void>((r) => slowSrv.close(() => r()));
       rmSync(localDir, { recursive: true, force: true });
+    }
+  });
+
+  it("缺少 tls.getCACertificates 的旧版运行时：通过无参 SecureContext + addCACert 保留运行时根信任，同时叠加自定义 CA（HTTPS + WSS）", async () => {
+    const cjsTls = createRequire(import.meta.url)("tls") as typeof tls & {
+      getCACertificates?: (type?: "default" | "system" | "bundled" | "extra") => readonly string[];
+      createSecureContext: (options?: tls.SecureContextOptions) => tls.SecureContext & {
+        context: { addCACert: (cert: string | Buffer) => void };
+      };
+    };
+    const origGetCa = cjsTls.getCACertificates;
+    const origCreateSc = cjsTls.createSecureContext;
+    const ssSrv = createTestServer(TEST_SELF_SIGNED_CERT_PEM, TEST_SELF_SIGNED_KEY_PEM);
+    const ssPort = await listen(ssSrv.server);
+
+    // 确认 TEST_ROOT_CA_PEM 不在 tls.rootCertificates 里，只能靠模拟「运行时默认库」注入
+    expect(tls.rootCertificates.some((c) => c.trim() === TEST_ROOT_CA_PEM.trim())).toBe(false);
+
+    cjsTls.getCACertificates = undefined;
+    cjsTls.createSecureContext = (options) => {
+      const sc = origCreateSc.call(cjsTls, options);
+      if (!options?.ca) {
+        sc.context.addCACert(TEST_ROOT_CA_PEM);
+      }
+      return sc;
+    };
+
+    const provider = new DshTlsCaProvider({ caCertPath: selfSignedPath });
+    const rogueCheckProvider = new DshTlsCaProvider({ caCertPath: otherCaPath });
+    const runtimeUrl = `https://127.0.0.1:${port}`;
+    const customUrl = `https://127.0.0.1:${ssPort}`;
+
+    const runtimeClient = new DshClient({
+      baseUrl: runtimeUrl,
+      auth: new DshCookieAuth({ baseUrl: runtimeUrl, readCredentialsFile: async () => CREDS_YAML }),
+      tls: provider,
+      timeoutMs: 2000,
+    });
+    const customClient = new DshClient({
+      baseUrl: customUrl,
+      auth: new DshCookieAuth({ baseUrl: customUrl, readCredentialsFile: async () => CREDS_YAML }),
+      tls: provider,
+      timeoutMs: 2000,
+    });
+    const unverifiedClient = new DshClient({
+      baseUrl: customUrl,
+      auth: new DshCookieAuth({ baseUrl: customUrl, readCredentialsFile: async () => CREDS_YAML }),
+      tls: rogueCheckProvider,
+      timeoutMs: 2000,
+      transportOptions: { backoffBaseMs: 500, backoffMaxMs: 500 },
+    });
+
+    try {
+      const resolved = await provider.resolveForUrl(runtimeUrl);
+      expect(resolved.secureContext).toBeDefined();
+
+      // 1) 仅存在于运行时默认库的根 CA（TEST_ROOT_CA_PEM）与显式自定义 CA（TEST_SELF_SIGNED_CERT_PEM）在 HTTPS 与 WSS 下均连通
+      expect((await runtimeClient.list()).ok).toBe(true);
+      const framesRuntime: unknown[] = [];
+      for await (const frame of await runtimeClient.openStream("$events", {})) framesRuntime.push(frame);
+      expect(framesRuntime).toEqual([{ type: "ready", clientId: "tls-c1" }]);
+
+      expect((await customClient.list()).ok).toBe(true);
+      const framesCustom: unknown[] = [];
+      for await (const frame of await customClient.openStream("$events", {})) framesCustom.push(frame);
+      expect(framesCustom).toEqual([{ type: "ready", clientId: "tls-c1" }]);
+
+      // 2) 未被任一信任库包含的站点依然严格校验失败（HTTPS + WSS 均拒）
+      await expect(unverifiedClient.list()).rejects.toMatchObject({ name: "TransportFailure" });
+      const rogueIter = unverifiedClient.mux.open("$events", {})[Symbol.asyncIterator]();
+      await expect(rogueIter.next()).rejects.toMatchObject({ name: "RemoteStreamCarrierError" });
+    } finally {
+      cjsTls.getCACertificates = origGetCa;
+      cjsTls.createSecureContext = origCreateSc;
+      runtimeClient.mux.stop();
+      customClient.mux.stop();
+      unverifiedClient.mux.stop();
+      provider.dispose();
+      rogueCheckProvider.dispose();
+      await closeServer(ssSrv.server, ssSrv.wss);
     }
   });
 });

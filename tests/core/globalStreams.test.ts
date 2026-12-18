@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { WebSocketServer, type WebSocket } from "ws";
 import { GlobalStreams } from "../../src/core/globalStreams";
-import type { DshClient } from "../../src/transport/client";
+import { DshClient } from "../../src/transport/client";
 import type { SessionStore } from "../../src/core/store";
 import type { ApprovalCenter } from "../../src/core/approvalCenter";
 import type { RemoteEventDownlinkFrame, SessionControlFrame } from "../../src/transport/types";
@@ -164,5 +165,84 @@ describe("GlobalStreams", () => {
     expect(errors).toHaveLength(0); // 正常断线不得上报
     streams.stop();
     streams2.stop();
+  });
+
+  it("配合真实 DshClient/RemoteMuxTransport：rebindBaseUrl 时旧全局流干净终止（零非预期报错），新连接自动重开并接收新帧", async () => {
+    const serverSockets: WebSocket[] = [];
+    const openedByConn: Array<{ socket: WebSocket; endpoint: string; streamId: string }> = [];
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0, path: "/api/remote.mux" });
+    await new Promise<void>((r) => wss.once("listening", r));
+    const port = (wss.address() as { port: number }).port;
+    wss.on("connection", (ws) => {
+      serverSockets.push(ws);
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString()) as { type: string; streamId: string; endpoint?: string };
+        if (msg.type === "open" && msg.endpoint) {
+          openedByConn.push({ socket: ws, endpoint: msg.endpoint, streamId: msg.streamId });
+        }
+      });
+    });
+
+    const readyIds: string[] = [];
+    const baselines: unknown[] = [];
+    const unexpected: unknown[] = [];
+    let streams!: GlobalStreams;
+    const client = new DshClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+      cookieHeader: async () => "cookie-1",
+      transportOptions: {
+        backoffBaseMs: 15,
+        backoffMaxMs: 30,
+        onState: (state) => {
+          if (state === "connected") streams?.startAll();
+        },
+      },
+    });
+    const store = { applyControlFrame: (f: SessionControlFrame) => baselines.push(f) } as unknown as SessionStore;
+    const approvals = {
+      ingest: (f: RemoteEventDownlinkFrame) => {
+        if (f.type === "ready") readyIds.push(f.clientId);
+      },
+    } as unknown as ApprovalCenter;
+    streams = new GlobalStreams(client, store, approvals, { onUnexpectedError: (e) => unexpected.push(e) });
+
+    try {
+      client.mux.start();
+      await vi.waitFor(() => expect(openedByConn.length).toBeGreaterThanOrEqual(2), { timeout: 3000 });
+      const ev1 = openedByConn.find((o) => o.socket === serverSockets[0] && o.endpoint === "$events")!;
+      const ctl1 = openedByConn.find((o) => o.socket === serverSockets[0] && o.endpoint === "session/control")!;
+      ev1.socket.send(JSON.stringify({ type: "item", streamId: ev1.streamId, value: { type: "ready", clientId: "cid-1", host: { home: "h" } } }));
+      ctl1.socket.send(JSON.stringify({ type: "item", streamId: ctl1.streamId, value: { type: "baseline", value: {} } }));
+      await vi.waitFor(() => {
+        expect(readyIds).toEqual(["cid-1"]);
+        expect(baselines).toHaveLength(1);
+      }, { timeout: 3000 });
+
+      // 同地址热重绑（模拟 CA 或端口切换）：旧流不得阻塞，也不得报 unexpected error
+      const beforeRebindSockets = serverSockets.length;
+      client.rebindBaseUrl(`http://127.0.0.1:${port}`, async () => "cookie-2");
+
+      await vi.waitFor(() => expect(serverSockets.length).toBeGreaterThan(beforeRebindSockets), { timeout: 3000 });
+      const s2 = serverSockets.at(-1)!;
+      await vi.waitFor(() => {
+        expect(openedByConn.some((o) => o.socket === s2 && o.endpoint === "$events")).toBe(true);
+        expect(openedByConn.some((o) => o.socket === s2 && o.endpoint === "session/control")).toBe(true);
+      }, { timeout: 3000 });
+      const ev2 = openedByConn.find((o) => o.socket === s2 && o.endpoint === "$events")!;
+      const ctl2 = openedByConn.find((o) => o.socket === s2 && o.endpoint === "session/control")!;
+      ev2.socket.send(JSON.stringify({ type: "item", streamId: ev2.streamId, value: { type: "ready", clientId: "cid-2", host: { home: "h" } } }));
+      ctl2.socket.send(JSON.stringify({ type: "item", streamId: ctl2.streamId, value: { type: "baseline", value: {} } }));
+
+      await vi.waitFor(() => {
+        expect(readyIds).toEqual(["cid-1", "cid-2"]);
+        expect(baselines).toHaveLength(2);
+      }, { timeout: 3000 });
+      expect(unexpected).toEqual([]);
+    } finally {
+      streams.stop();
+      client.mux.stop();
+      for (const clientWs of wss.clients) clientWs.terminate();
+      await new Promise<void>((r) => wss.close(() => r()));
+    }
   });
 });

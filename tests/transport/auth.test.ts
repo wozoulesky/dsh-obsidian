@@ -123,6 +123,8 @@ describe("签名向量（官方 encodeCookie 算法对拍）", () => {
     expect(authorityOf("http://127.0.0.1")).toBe("127.0.0.1");
     expect(() => authorityOf("not-a-url")).toThrow(DshAuthError);
     expect(() => authorityOf("ftp://x")).toThrow(DshAuthError);
+    expect(() => authorityOf("https://127.0.0.1:3080?")).toThrow(DshAuthError);
+    expect(() => authorityOf("https://127.0.0.1:3080#")).toThrow(DshAuthError);
   });
 });
 
