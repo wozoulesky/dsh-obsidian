@@ -344,35 +344,32 @@ export class DshInputBox {
       return kept;
     }
     if (rawLiveText.length === 0) {
-      if (this.pendingImages.length > 0) {
-        for (const seg of segments) {
-          seg.text = "";
-          seg.hasTextSlot = false;
-        }
-        const kept = segments.filter((s) => s.images.length > 0);
-        this.composerSegments = kept;
-        this.renderedSegmentText = "";
-        return kept;
+      const firstSlotIdx = segments.findIndex((s) => s.hasTextSlot);
+      const keepSlotIdx = firstSlotIdx >= 0 ? firstSlotIdx : 0;
+      for (let i = 0; i < segments.length; i++) {
+        segments[i].text = "";
+        segments[i].hasTextSlot = i === keepSlotIdx;
       }
-      // 整段文本被全部删空：保留首个段落槽位以维持后续原位重输的原 order，直到真正发送/关窗再按空内容忽略
-      const placeholder: ComposerSegment[] = [
-        {
-          order: segments[0].order,
-          text: "",
-          images: [],
-          hasTextSlot: true,
-        },
-      ];
-      this.composerSegments = placeholder;
+      const kept = segments.filter((s) => s.hasTextSlot || s.images.length > 0);
+      this.composerSegments = kept;
       this.renderedSegmentText = "";
-      return placeholder;
+      return kept;
     }
     const slotIndices = segments
       .map((_s, idx) => idx)
       .filter((idx) => segments[idx].hasTextSlot);
     if (slotIndices.length === 0) {
-      segments[segments.length - 1].text = rawLiveText;
-      segments[segments.length - 1].hasTextSlot = true;
+      if (segments.length === 1) {
+        segments[0].text = rawLiveText;
+        segments[0].hasTextSlot = true;
+      } else {
+        segments.push({
+          order: this.draftStore.reserveOrder(),
+          text: rawLiveText,
+          images: [],
+          hasTextSlot: true,
+        });
+      }
       const kept = segments.filter((s) => s.hasTextSlot || s.text.length > 0 || s.images.length > 0);
       this.composerSegments = kept;
       this.renderedSegmentText = rawLiveText;
@@ -716,25 +713,37 @@ export class DshInputBox {
     }
 
     if (restoredBatches.length > 0) {
-      const hasVisibleComposerContent =
-        this.textarea.value.trim().length > 0 || this.pendingImages.length > 0;
-      const currentSegments: ComposerSegment[] = hasVisibleComposerContent
-        ? this.composerSegments.length > 0
-          ? this.reconcileComposerSegments().map((s) => ({
+      const rawCurrentText = this.textarea.value;
+      let currentSegments: ComposerSegment[] = [];
+      if (this.composerSegments.length > 0) {
+        if (rawCurrentText.length > 0) {
+          currentSegments = this.reconcileComposerSegments().map((s) => ({
+            order: s.order,
+            text: s.text,
+            images: [...s.images],
+            hasTextSlot: s.hasTextSlot,
+          }));
+        } else if (this.pendingImages.length > 0) {
+          currentSegments = this.reconcileComposerSegments()
+            .filter((s) => s.images.length > 0)
+            .map((s) => ({
               order: s.order,
-              text: s.text,
+              text: "",
               images: [...s.images],
-              hasTextSlot: s.hasTextSlot,
-            }))
-          : [
-              {
-                order: this.draftStore.reserveOrder(),
-                text: this.textarea.value,
-                images: [...this.pendingImages],
-                hasTextSlot: this.textarea.value.trim().length > 0,
-              },
-            ]
-        : [];
+              hasTextSlot: false,
+            }));
+        }
+      } else if (rawCurrentText.trim().length > 0 || this.pendingImages.length > 0) {
+        const normalizedText = rawCurrentText.trim().length > 0 ? rawCurrentText : "";
+        currentSegments = [
+          {
+            order: this.draftStore.reserveOrder(),
+            text: normalizedText,
+            images: [...this.pendingImages],
+            hasTextSlot: normalizedText.length > 0,
+          },
+        ];
+      }
       const incomingSegments: ComposerSegment[] = restoredBatches.map((b) => ({
         order: b.order,
         text: b.text,

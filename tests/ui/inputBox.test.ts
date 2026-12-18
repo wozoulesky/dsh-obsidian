@@ -1855,6 +1855,158 @@ describe("图片附件（TASK-030）", () => {
         box.dispose();
         runtime.unsentDrafts?.dispose();
       }
+
+      // K4. A、C 均删空正文仅保留分隔换行 "\n" 时先恢复 B，随后再分别于原首尾槽位回填 "新A"、"新C" → 保持 新A→B→新C
+      {
+        let resolveA!: (ok: boolean) => void;
+        let resolveB!: (ok: boolean) => void;
+        let resolveC!: (ok: boolean) => void;
+        let call = 0;
+        const { box, container, runtime, textarea } = attachSetup(undefined, () =>
+          new Promise<boolean>((resolve) => {
+            const idx = call++;
+            if (idx === 0) resolveA = resolve;
+            else if (idx === 1) resolveB = resolve;
+            else resolveC = resolve;
+          })
+        );
+
+        textarea.type("消息A");
+        textarea.pressEnter();
+        textarea.type("消息B");
+        textarea.pressEnter();
+        textarea.type("消息C");
+        textarea.pressEnter();
+
+        resolveA(false);
+        resolveC(false);
+        await flush();
+        container.children[2].children[1].dispatch("click");
+
+        textarea.selectionStart = 0;
+        textarea.selectionEnd = 3;
+        textarea.dispatch("beforeinput");
+        textarea.value = "\n消息C";
+        textarea.selectionStart = 0;
+        textarea.selectionEnd = 0;
+        textarea.dispatch("input");
+
+        textarea.selectionStart = 1;
+        textarea.selectionEnd = 4;
+        textarea.dispatch("beforeinput");
+        textarea.value = "\n";
+        textarea.selectionStart = 1;
+        textarea.selectionEnd = 1;
+        textarea.dispatch("input");
+
+        // B 在两段均空（仅保留 "\n" 边界）时失败并先点恢复
+        resolveB(false);
+        await flush();
+        container.children[2].children[1].dispatch("click");
+        expect(textarea.value).toBe("\n消息B\n");
+
+        // 用户于 B 之前的首个空槽位输入 "新A"，于 B 之后的末个空槽位输入 "新C"
+        textarea.selectionStart = 0;
+        textarea.selectionEnd = 0;
+        textarea.dispatch("beforeinput");
+        textarea.value = "新A\n消息B\n";
+        textarea.selectionStart = 2;
+        textarea.selectionEnd = 2;
+        textarea.dispatch("input");
+
+        textarea.selectionStart = 7;
+        textarea.selectionEnd = 7;
+        textarea.dispatch("beforeinput");
+        textarea.value = "新A\n消息B\n新C";
+        textarea.selectionStart = 9;
+        textarea.selectionEnd = 9;
+        textarea.dispatch("input");
+
+        box.dispose();
+        expect(runtime.unsentDrafts?.batches).toEqual([
+          { text: "新A", images: [] },
+          { text: "消息B", images: [] },
+          { text: "新C", images: [] },
+        ]);
+        runtime.unsentDrafts?.dispose();
+      }
+
+      // K5. 混合文字+图片与纯图片多批次恢复：删空有字批次正文后重输，文字绝不串配到相邻纯图批次，且顺序保持 A→B→C
+      for (const textOwner of ["first", "second"] as const) {
+        let resolveA!: (ok: boolean) => void;
+        let resolveB!: (ok: boolean) => void;
+        let resolveC!: (ok: boolean) => void;
+        let call = 0;
+        const { box, container, runtime, textarea, attachBtn, chips } = attachSetup(undefined, () =>
+          new Promise<boolean>((resolve) => {
+            const idx = call++;
+            if (idx === 0) resolveA = resolve;
+            else if (idx === 1) resolveB = resolve;
+            else resolveC = resolve;
+          })
+        );
+
+        pickMock
+          .mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 5 } })
+          .mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "B", byteLength: 5 } })
+          .mockResolvedValueOnce({ ok: true, image: { path: "c.png", mediaType: "image/png", data: "C", byteLength: 5 } });
+
+        attachBtn.dispatch("click");
+        await flush();
+        if (textOwner === "first") textarea.type("旧A");
+        textarea.pressEnter();
+
+        attachBtn.dispatch("click");
+        await flush();
+        textarea.type("消息B");
+        textarea.pressEnter();
+
+        attachBtn.dispatch("click");
+        await flush();
+        if (textOwner === "second") textarea.type("旧C");
+        textarea.pressEnter();
+
+        resolveA(false);
+        resolveC(false);
+        await flush();
+
+        container.children[2].children[1].dispatch("click");
+        expect(textarea.value).toBe(textOwner === "first" ? "旧A" : "旧C");
+        expect(chips.children.map((c) => c.children[0].text)).toEqual([
+          expect.stringContaining("a.png"),
+          expect.stringContaining("c.png"),
+        ]);
+
+        // 删空原文后重输，并恢复 B
+        textarea.type("");
+        textarea.type(textOwner === "first" ? "新A" : "新C");
+        resolveB(false);
+        await flush();
+        container.children[2].children[1].dispatch("click");
+
+        expect(textarea.value).toBe(textOwner === "first" ? "新A\n消息B" : "消息B\n新C");
+        expect(chips.children.map((c) => c.children[0].text)).toEqual([
+          expect.stringContaining("a.png"),
+          expect.stringContaining("b.png"),
+          expect.stringContaining("c.png"),
+        ]);
+
+        box.dispose();
+        expect(runtime.unsentDrafts?.batches).toEqual(
+          textOwner === "first"
+            ? [
+                { text: "新A", images: [expect.objectContaining({ path: "a.png" })] },
+                { text: "消息B", images: [expect.objectContaining({ path: "b.png" })] },
+                { text: "", images: [expect.objectContaining({ path: "c.png" })] },
+              ]
+            : [
+                { text: "", images: [expect.objectContaining({ path: "a.png" })] },
+                { text: "消息B", images: [expect.objectContaining({ path: "b.png" })] },
+                { text: "新C", images: [expect.objectContaining({ path: "c.png" })] },
+              ]
+        );
+        runtime.unsentDrafts?.dispose();
+      }
     }
   });
 
