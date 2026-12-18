@@ -86,9 +86,11 @@ describe("isValidHttpUrl & canDiscoverLocalHttpUrl", () => {
 
   it("canDiscoverLocalHttpUrl 仅允许合法的明文 http:// 回环地址，绝不放行 https:// 回环", () => {
     expect(canDiscoverLocalHttpUrl("http://127.0.0.1:3080")).toBe(true);
+    expect(canDiscoverLocalHttpUrl("http://127.0.0.1:3080/")).toBe(true);
     expect(canDiscoverLocalHttpUrl("http://localhost:3080")).toBe(true);
     expect(canDiscoverLocalHttpUrl("http://[::1]:3080")).toBe(true);
 
+    expect(canDiscoverLocalHttpUrl("http://localhost:3080/a")).toBe(false);
     expect(canDiscoverLocalHttpUrl("https://127.0.0.1:3080")).toBe(false);
     expect(canDiscoverLocalHttpUrl("https://localhost:3080")).toBe(false);
     expect(canDiscoverLocalHttpUrl("https://[::1]:3080")).toBe(false);

@@ -116,17 +116,23 @@ export class SessionManager {
     return this.capabilityEpoch;
   }
 
+  /** 使已缓存的斜杠命令清单与在途拉取序号整体失效（物理重连或配置重绑时调用）。 */
+  invalidateCommands(): void {
+    this.commandLoadSeq += 1;
+    this.commands.clear();
+    this.latestCommandSeq.clear();
+  }
+
   /** 重置服务端能力记忆位（换绑 DSH 地址或升级服务端后调用，使下次 follow 重新协商）；同时使在途列表刷新与命令缓存失效。 */
   resetCapabilities(): void {
     this.assistantStreamSupported = null;
     this.activateSupported = null;
     this.refreshEpoch += 1;
     this.capabilityEpoch += 1;
-    this.commands.clear();
-    this.latestCommandSeq.clear();
+    this.invalidateCommands();
   }
 
-  /** 跨服务端切换时重置会话列表、当前会话与视图缓存，避免新服务显示旧服务残留会话。 */
+  /** 跨服务端切换时重置会话列表、当前会话、持久化内联会话 ID 与视图缓存，避免新服务复用旧服务残留会话。 */
   resetForServerSwitch(): void {
     this.resetCapabilities();
     this.openEpoch += 1;
@@ -134,6 +140,10 @@ export class SessionManager {
     this.currentId = undefined;
     this.items = [];
     this.byId.clear();
+    if (this.deps.settings.values.inlineEditSessionId) {
+      this.deps.settings.values.inlineEditSessionId = "";
+      void this.deps.settings.save().catch(() => undefined);
+    }
     this.deps.store.clearAll();
   }
 

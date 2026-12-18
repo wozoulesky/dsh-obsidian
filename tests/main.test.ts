@@ -1281,7 +1281,7 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     }
   });
 
-  it("跨服切换清空 currentId、store 视图与待决审批；同服仅改 CA 或同凭据动态端口保留当前会话", async () => {
+  it("跨服切换（含手动本机换端口、同域不同路径与经非法地址切换）清空会话/审批/内联ID；仅自动发现迁移与同服改 CA 保留会话", async () => {
     const dir = mkdtempSync(join(tmpdir(), "dsh-main-server-switch-"));
     const credsPath = join(dir, ".credentials.yaml");
     const caPath1 = join(dir, "ca1.pem");
@@ -1301,6 +1301,7 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
         dshUrl: "http://127.0.0.1:3080",
         dshCredentialsPath: credsPath,
         dshCaCertPath: caPath1,
+        inlineEditSessionId: "inline-a",
       };
       await plugin.onload();
       await flush();
@@ -1317,37 +1318,54 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       expect(plugin.runtime.store.getView("s1")).toBeDefined();
       expect(plugin.runtime.approvals.pendingApprovals).toHaveLength(1);
 
-      // 1) 同服本机动态端口变更（同凭据）：保留 currentId、视图与待决审批
-      plugin.settings.values.dshUrl = "http://127.0.0.1:4090";
-      await plugin.syncConnectionConfig();
+      // 1) 自动发现触发的本机根路径动态端口迁移（applyBaseUrl autoDiscovered=true）：保留会话、审批与 inlineEditSessionId
+      await plugin.applyBaseUrl("http://127.0.0.1:4090", plugin.runtime.i18n, { autoDiscovered: true });
       expect(plugin.runtime.manager.currentId).toBe("s1");
       expect(plugin.runtime.store.getView("s1")).toBeDefined();
       expect(plugin.runtime.approvals.pendingApprovals).toHaveLength(1);
+      expect(plugin.settings.values.inlineEditSessionId).toBe("inline-a");
 
-      // 2) 跨服切换（http -> remote https）：清空 currentId、store 视图与待决审批
-      plugin.settings.values.dshUrl = "https://100.64.0.10:8443";
+      // 2) 手动在设置里切换另一本机端口（syncConnectionConfig）：必须按跨服处理并清空会话、审批与 inlineEditSessionId
+      plugin.settings.values.dshUrl = "http://127.0.0.1:4095";
       await plugin.syncConnectionConfig();
       expect(plugin.runtime.manager.currentId).toBeUndefined();
       expect(plugin.runtime.manager.sessions).toEqual([]);
       expect(plugin.runtime.store.getView("s1")).toBeUndefined();
       expect(plugin.runtime.approvals.pendingApprovals).toEqual([]);
+      expect(plugin.settings.values.inlineEditSessionId).toBe("");
 
-      // 3) 远程服 B 上仅改 CA 证书：属于同服重连，保留 s2 与视图
+      // 3) 同主机端口但 URL 子路径变化（/a -> /b）：按跨服处理，清空旧会话
+      plugin.settings.values.dshUrl = "http://localhost:3080/a";
+      await plugin.syncConnectionConfig();
+      await plugin.runtime.manager.openSession("s-sub-a");
+      plugin.settings.values.inlineEditSessionId = "inline-sub-a";
+      plugin.settings.values.dshUrl = "http://localhost:3080/b";
+      await plugin.syncConnectionConfig();
+      expect(plugin.runtime.manager.currentId).toBeUndefined();
+      expect(plugin.runtime.store.getView("s-sub-a")).toBeUndefined();
+      expect(plugin.settings.values.inlineEditSessionId).toBe("");
+
+      // 4) 远程服 B 上仅改 CA 证书：属于同服重连，保留 s2 与视图
+      plugin.settings.values.dshUrl = "https://100.64.0.10:8443";
+      await plugin.syncConnectionConfig();
       await plugin.runtime.manager.openSession("s2");
+      plugin.settings.values.inlineEditSessionId = "inline-b";
       plugin.settings.values.dshCaCertPath = caPath2;
       await plugin.syncConnectionConfig();
       expect(plugin.runtime.manager.currentId).toBe("s2");
       expect(plugin.runtime.store.getView("s2")).toBeDefined();
+      expect(plugin.settings.values.inlineEditSessionId).toBe("inline-b");
 
-      // 4) Server B -> 非法地址过渡 -> Server C：仍识别为跨服切换，清空 s2 与视图
+      // 5) Server B -> 非法地址过渡 -> Server C：仍识别为跨服切换，清空 s2 与 inlineEditSessionId
       plugin.settings.values.dshUrl = "100.64.0.10:8443";
       await plugin.syncConnectionConfig();
       plugin.settings.values.dshUrl = "https://100.64.0.20:8443";
       await plugin.syncConnectionConfig();
       expect(plugin.runtime.manager.currentId).toBeUndefined();
       expect(plugin.runtime.store.getView("s2")).toBeUndefined();
+      expect(plugin.settings.values.inlineEditSessionId).toBe("");
 
-      // 5) Server C -> 非法地址过渡 -> 改回 Server C：属于同服恢复，保留 s3 与视图
+      // 6) Server C -> 非法地址过渡 -> 改回 Server C：属于同服恢复，保留 s3 与视图
       await plugin.runtime.manager.openSession("s3");
       plugin.settings.values.dshUrl = "not-a-url";
       await plugin.syncConnectionConfig();
@@ -1361,19 +1379,32 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     }
   });
 
-  it("onState connected 重连同步返回 not-found 时触发会话列表刷新并通知连接监听者", async () => {
+  it("onState connected 使命令失效并重连同步：后台 inline 会话永久挂起时不得阻塞主会话 not-found 恢复", async () => {
     const plugin = new DshPlugin(null as never, null as never);
     try {
       vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
+      state.initialSettings = { dshUrl: "http://127.0.0.1:3080", inlineEditSessionId: "inline-hang" };
       await plugin.onload();
       await flush();
 
       await plugin.runtime.manager.openSession("gone-s1");
+      plugin.runtime.store.applyFollowSnapshot("inline-hang", {
+        type: "snapshot",
+        header: { version: 1, id: "inline-hang", createdAt: 1 },
+        cursor: 0,
+        records: [],
+        hasMore: false,
+        projections: { asOfSeq: 1, values: {} },
+      });
       refreshSpy.mockClear();
-      const resyncSpy = vi.spyOn(plugin.runtime.manager, "resyncSession").mockImplementationOnce(async () => {
-        plugin.runtime.manager.currentId = undefined;
-        plugin.runtime.store.dropView("gone-s1");
-        return "not-found";
+      const invalidateCmdSpy = vi.spyOn(plugin.runtime.manager, "invalidateCommands");
+      const resyncSpy = vi.spyOn(plugin.runtime.manager, "resyncSession").mockImplementation(async (id) => {
+        if (id === "gone-s1") {
+          plugin.runtime.manager.currentId = undefined;
+          plugin.runtime.store.dropView("gone-s1");
+          return "not-found";
+        }
+        return new Promise<"ok">(() => {});
       });
       const onConn = vi.fn();
       plugin.runtime.onConnectionChange(onConn);
@@ -1382,7 +1413,9 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       await flush();
       await flush();
 
+      expect(invalidateCmdSpy).toHaveBeenCalledTimes(1);
       expect(resyncSpy).toHaveBeenCalledWith("gone-s1");
+      expect(resyncSpy).toHaveBeenCalledWith("inline-hang");
       expect(refreshSpy).toHaveBeenCalledTimes(1);
       expect(onConn.mock.calls.length).toBeGreaterThanOrEqual(2);
     } finally {

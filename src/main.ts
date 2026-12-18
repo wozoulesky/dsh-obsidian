@@ -71,9 +71,10 @@ export default class DshPlugin extends Plugin {
   private activeConnectionSignature = "";
   /** 连接配置/入口切换代际（含无效配置与手动修改），用于废止在途诊断与自动发现。 */
   private connectionConfigEpoch = 0;
-  /** 最近一次生效的合法服务端入口与凭据路径（用于区分同服重连与跨服切换）。 */
+  /** 最近一次生效的合法服务端入口、凭据路径与 DSH_HOME（用于区分同服重连与跨服切换）。 */
   private lastValidServerUrl = "";
   private lastValidCredentialsPath = "";
+  private lastValidDshHome = "";
 
   getConnectionConfigEpoch(): number {
     return this.connectionConfigEpoch;
@@ -150,37 +151,38 @@ export default class DshPlugin extends Plugin {
               // 连上了：清零换端口自愈的全部状态（下次断线要能重新自愈）
               onConnected(this.refindState);
               // 物理连接就绪：重开两条全局流（首次连接与每次重连统一走这里；
-              // $events 重开会拿新 clientId，approvals 由 ready 帧重新绑定）
+              // $events 重开会拿新 clientId，approvals 由 ready 帧重新绑定），并使旧斜杠命令缓存失效
               this.globalStreams?.startAll();
-              // 重连后 resync current 会话与内联编辑会话（沿用旧逻辑：view 存在的才重建）；同服找不到会话则刷新列表由视图切到可用会话
-              void (async () => {
-                const resyncEpoch = this.connectionConfigEpoch;
-                const targets = new Set<string>();
-                if (runtime.manager.currentId) targets.add(runtime.manager.currentId);
-                const inlineId = this.settings.values.inlineEditSessionId;
-                if (inlineId && runtime.store.getView(inlineId)) targets.add(inlineId);
-                if (targets.size === 0) return;
-                const outcomes = await Promise.all(
-                  Array.from(targets, (id) =>
-                    runtime.manager.resyncSession(id).catch((err) => {
-                      console.error("[dsh-bridge] 重连同步失败:", err);
-                      return "failed" as const;
-                    })
-                  )
-                );
-                if (
-                  outcomes.includes("not-found") &&
-                  !this.disposed &&
-                  this.connectionConfigEpoch === resyncEpoch &&
-                  runtime.muxState === "connected" &&
-                  !runtime.manager.currentId
-                ) {
-                  await runtime.manager.refresh().catch((err) => console.error("[dsh-bridge] 重连后刷新会话列表失败:", err));
-                  if (!this.disposed && this.connectionConfigEpoch === resyncEpoch) {
-                    this.notifyConnectionListeners();
+              runtime.manager.invalidateCommands();
+              // 重连后独立同步 foreground currentId 与 background inlineEditSessionId，互不阻塞；同服找不到 currentId 时刷新列表
+              const resyncEpoch = this.connectionConfigEpoch;
+              const currentId = runtime.manager.currentId;
+              if (currentId) {
+                void (async () => {
+                  const outcome = await runtime.manager.resyncSession(currentId).catch((err) => {
+                    console.error("[dsh-bridge] 重连同步失败:", err);
+                    return "failed" as const;
+                  });
+                  if (
+                    outcome === "not-found" &&
+                    !this.disposed &&
+                    this.connectionConfigEpoch === resyncEpoch &&
+                    runtime.muxState === "connected" &&
+                    !runtime.manager.currentId
+                  ) {
+                    await runtime.manager.refresh().catch((err) => console.error("[dsh-bridge] 重连后刷新会话列表失败:", err));
+                    if (!this.disposed && this.connectionConfigEpoch === resyncEpoch) {
+                      this.notifyConnectionListeners();
+                    }
                   }
-                }
-              })();
+                })();
+              }
+              const inlineId = this.settings.values.inlineEditSessionId;
+              if (inlineId && inlineId !== currentId && runtime.store.getView(inlineId)) {
+                void runtime.manager.resyncSession(inlineId).catch((err) => {
+                  console.error("[dsh-bridge] 内联会话重连同步失败:", err);
+                });
+              }
             }
             this.notifyConnectionListeners();
           },
@@ -231,6 +233,7 @@ export default class DshPlugin extends Plugin {
         : this.invalidConnectionSignature(configuredUrl);
       this.lastValidServerUrl = validConfiguredUrl ? configuredUrl : "";
       this.lastValidCredentialsPath = validConfiguredUrl ? (this.settings.values.dshCredentialsPath || "") : "";
+      this.lastValidDshHome = validConfiguredUrl ? (readDshHomeEnv() ?? "") : "";
 
       this.syncProtectedSessions();
       this.disposers.push(store.onChange(() => this.syncProtectedSessions()));
@@ -371,23 +374,26 @@ export default class DshPlugin extends Plugin {
     return provider;
   }
 
-  /** 判断下一连接入口是否与上一合法入口属于同一 DSH 服务端（同 URL，或同凭据的本机明文动态端口）。 */
-  private isSameServerScope(nextUrl: string): boolean {
+  /** 判断下一连接入口是否与上一合法入口属于同一 DSH 服务端（同 URL 与凭据环境，或自动发现触发的本机根路径动态端口迁移）。 */
+  private isSameServerScope(nextUrl: string, opts?: { autoDiscovered?: boolean }): boolean {
     if (!this.lastValidServerUrl) return false;
-    const prevCreds = this.lastValidCredentialsPath;
     const nextCreds = this.settings.values.dshCredentialsPath || "";
+    const nextDshHome = readDshHomeEnv() ?? "";
+    if (this.lastValidCredentialsPath !== nextCreds || this.lastValidDshHome !== nextDshHome) {
+      return false;
+    }
     if (sameUrl(this.lastValidServerUrl, nextUrl)) return true;
     return (
+      opts?.autoDiscovered === true &&
       canDiscoverLocalHttpUrl(this.lastValidServerUrl) &&
-      canDiscoverLocalHttpUrl(nextUrl) &&
-      prevCreds === nextCreds
+      canDiscoverLocalHttpUrl(nextUrl)
     );
   }
 
   /** 按同服重连 vs 跨服切换分流清理服务端能力/会话/待决审批状态，并记录最新合法入口。 */
-  private syncReboundState(nextUrl: string): void {
+  private syncReboundState(nextUrl: string, opts?: { autoDiscovered?: boolean }): void {
     if (!this.runtime) return;
-    if (this.isSameServerScope(nextUrl)) {
+    if (this.isSameServerScope(nextUrl, opts)) {
       this.runtime.manager.resetCapabilities();
     } else {
       this.runtime.approvals.clear();
@@ -396,6 +402,7 @@ export default class DshPlugin extends Plugin {
     }
     this.lastValidServerUrl = nextUrl;
     this.lastValidCredentialsPath = this.settings.values.dshCredentialsPath || "";
+    this.lastValidDshHome = readDshHomeEnv() ?? "";
   }
 
   /**
@@ -666,7 +673,7 @@ export default class DshPlugin extends Plugin {
       if (!this.canAutoSwitchFrom(snapshot)) return;
       if (this.runtime.muxState === "connected") return;
       if (found !== null) {
-        await this.applyBaseUrl(found, this.runtime.i18n, { notify: true, previous: configuredUrl });
+        await this.applyBaseUrl(found, this.runtime.i18n, { notify: true, previous: configuredUrl, autoDiscovered: true });
       }
     } catch (err) {
       console.error("[dsh-bridge] 启动后台探测失败:", err);
@@ -677,7 +684,11 @@ export default class DshPlugin extends Plugin {
   }
 
   /** 原地热切换到新 DSH 入口：换绑凭据与传输层、清零服务端能力位、落盘并刷新 UI 与会话列表。 */
-  async applyBaseUrl(newUrl: string, i18n: I18n, opts?: { notify?: boolean; previous?: string }): Promise<void> {
+  async applyBaseUrl(
+    newUrl: string,
+    i18n: I18n,
+    opts?: { notify?: boolean; previous?: string; autoDiscovered?: boolean }
+  ): Promise<void> {
     if (this.disposed || !this.runtime) return;
     const runtime = this.runtime;
     const previous = opts?.previous ?? runtime.client.baseUrlForTest;
@@ -689,7 +700,7 @@ export default class DshPlugin extends Plugin {
     this.settings.values.dshUrl = newUrl;
     this.activeConnectionSignature = this.connectionSignature(this.settings.dshUrl);
     this.connectionConfigEpoch += 1;
-    this.syncReboundState(newUrl);
+    this.syncReboundState(newUrl, { autoDiscovered: opts?.autoDiscovered });
     await this.settings.save().catch(() => {
       // 落盘失败不影响本次会话：内存与已切换的连接都已是新地址
     });
@@ -756,7 +767,7 @@ export default class DshPlugin extends Plugin {
         if (interruptedAfterFind !== null) return interruptedAfterFind;
         if (!this.canAutoSwitchFrom(snapshot)) return false;
         if (found !== null) {
-          await this.applyBaseUrl(found, runtime.i18n, { notify: true, previous: currentUrl });
+          await this.applyBaseUrl(found, runtime.i18n, { notify: true, previous: currentUrl, autoDiscovered: true });
           return true;
         }
         return false;
@@ -829,7 +840,7 @@ export default class DshPlugin extends Plugin {
       }
       // 没找到（DSH 可能还在启动）→ 累计 misses，满阈值进入渐进退避冷却。
       if (!onDiscoveryResult(state, reachable !== null) || reachable === null) return;
-      await this.applyBaseUrl(reachable, i18n, { notify: true, previous: currentUrl });
+      await this.applyBaseUrl(reachable, i18n, { notify: true, previous: currentUrl, autoDiscovered: true });
     } catch (err) {
       console.error("[dsh-bridge] 重新发现 DSH 入口失败:", err);
     } finally {
@@ -857,7 +868,7 @@ export default class DshPlugin extends Plugin {
         return;
       }
       if (reachable !== null) {
-        await this.applyBaseUrl(reachable, i18n, { notify: true, previous: currentUrl });
+        await this.applyBaseUrl(reachable, i18n, { notify: true, previous: currentUrl, autoDiscovered: true });
       }
     } catch (err) {
       console.error("[dsh-bridge] 窗口聚焦重新发现 DSH 入口失败:", err);

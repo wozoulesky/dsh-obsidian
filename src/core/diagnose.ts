@@ -751,7 +751,8 @@ export function isLoopbackUrl(url: string): boolean {
 export function canDiscoverLocalHttpUrl(url: string): boolean {
   if (!isValidHttpUrl(url) || !isLoopbackUrl(url)) return false;
   try {
-    return new URL(url).protocol === "http:";
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" && parsed.pathname === "/";
   } catch {
     return false;
   }

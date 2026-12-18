@@ -243,6 +243,7 @@ function createChatViewHarness(opts: ChatViewHarnessOptions = {}) {
     loadOlder: vi.fn(async (_id: string) => false),
     loadCommands: vi.fn(async (_id: string): Promise<CommandDescriptor[]> => []),
     cachedCommands: vi.fn((): CommandDescriptor[] | null => null),
+    invalidateCommands: vi.fn(() => {}),
     newSession: vi.fn(async () => "s-new"),
     cancel: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
     modelCatalog: vi.fn(
@@ -1159,8 +1160,8 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
     await view.onClose();
   });
 
-  it("重连或同服 CA 重绑清空命令缓存后，恢复连接或配置变更自动重拉当前会话斜杠命令清单", async () => {
-    let cached: Array<{ name: string; description: string }> | null = null;
+  it("普通 WS 断线重连（含已有命令缓存与在途旧请求滞后失败）及同服 CA 重绑时自动失效并重拉斜杠命令", async () => {
+    let cached: CommandDescriptor[] | null = [{ name: "old-cmd", description: "old" }];
     const { view, runtime, manager, store, emitConnectionChange } = createChatViewHarness({
       sessions: [{ sessionId: "s1", updatedAt: 1 }],
       currentId: "s1",
@@ -1174,30 +1175,68 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
       hasMore: false,
       projections: { asOfSeq: 1, values: { title: "当前会话" } },
     });
+    let cmdSeq = 0;
+    let activeCmdSeq = 0;
     manager.cachedCommands.mockImplementation(() => cached);
-    manager.loadCommands.mockImplementation(async () => {
-      cached = [{ name: "compact", description: "compact" }];
-      return cached;
+    manager.invalidateCommands.mockImplementation(() => {
+      cmdSeq += 1;
+      cached = null;
     });
+
+    let rejectSlow!: (err: Error) => void;
+    manager.loadCommands
+      .mockImplementationOnce(async () => {
+        const mySeq = ++cmdSeq;
+        activeCmdSeq = mySeq;
+        const list = [{ name: "new-cmd", description: "after ws reconnect" }];
+        if (mySeq === activeCmdSeq) cached = list;
+        return list;
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise<CommandDescriptor[]>((_, reject) => {
+            rejectSlow = reject;
+          })
+      )
+      .mockImplementationOnce(async () => {
+        const mySeq = ++cmdSeq;
+        activeCmdSeq = mySeq;
+        const list = [{ name: "recovered-cmd", description: "fresh after in-flight failure" }];
+        if (mySeq === activeCmdSeq) cached = list;
+        return list;
+      });
     (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://100.64.0.10:8443";
     (manager as unknown as { connectionEpoch: number }).connectionEpoch = 0;
 
     await view.onOpen();
     expect(manager.loadCommands).not.toHaveBeenCalled();
 
-    // 1) 断线恢复为 connected：为 currentId 重拉命令清单
+    // 1) 普通 WS 恢复连接（connectionEpoch 不变，且重连前 cached 已有 old-cmd）：必须使旧缓存失效并重拉 new-cmd
     runtime.muxState = "connected";
     emitConnectionChange();
     await vi.advanceTimersByTimeAsync(200);
+    expect(manager.invalidateCommands).toHaveBeenCalledTimes(1);
     expect(manager.loadCommands).toHaveBeenCalledTimes(1);
-    expect(manager.loadCommands).toHaveBeenCalledWith("s1");
+    expect(cached?.map((c) => c.name)).toEqual(["new-cmd"]);
 
-    // 2) 已连接态仅重绑 CA（resetCapabilities 清空 commands 并递增 connectionEpoch）：再次重拉
-    cached = null;
+    // 2) 同服 CA 重绑（connectionEpoch 变更）发起第 2 次请求且尚在途挂起，此时再次 WS 断线重连：
+    //    不得因同 sessionId 去重跳过；第 3 次请求立即发出并落地 recovered-cmd，且第 2 次滞后失败不得阻断
     (manager as unknown as { connectionEpoch: number }).connectionEpoch = 1;
     emitConnectionChange();
-    await vi.advanceTimersByTimeAsync(200);
+    await vi.advanceTimersByTimeAsync(10);
     expect(manager.loadCommands).toHaveBeenCalledTimes(2);
+
+    runtime.muxState = "reconnecting";
+    emitConnectionChange();
+    runtime.muxState = "connected";
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(manager.loadCommands).toHaveBeenCalledTimes(3);
+    expect(cached?.map((c) => c.name)).toEqual(["recovered-cmd"]);
+
+    rejectSlow(new Error("stale request rejected"));
+    await vi.advanceTimersByTimeAsync(200);
+    expect(cached?.map((c) => c.name)).toEqual(["recovered-cmd"]);
 
     await view.onClose();
   });

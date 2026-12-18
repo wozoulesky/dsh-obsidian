@@ -319,6 +319,7 @@ export class DshChatView extends ItemView {
       this.loadingSession = false;
       this.scheduleFrame();
       this.renderHeader();
+      this.invalidateCommandsRequest();
       void this.loadCommands(sessionId); // 命令清单随会话加载（联想与路由都需要）
     } catch (err) {
       if (!this.closed && epoch === this.loadingSessionEpoch) {
@@ -348,6 +349,15 @@ export class DshChatView extends ItemView {
     const currentId = this.runtime.manager.currentId;
     if (!currentId || this.loadingSession) return;
     if (this.cachedCommands() !== null) return;
+    void this.loadCommands(currentId);
+  }
+
+  private reloadCurrentCommands(): void {
+    this.invalidateCommandsRequest();
+    (this.runtime.manager as { invalidateCommands?: () => void }).invalidateCommands?.();
+    this.input?.refreshSuggest();
+    const currentId = this.runtime.manager.currentId;
+    if (!currentId || this.loadingSession) return;
     void this.loadCommands(currentId);
   }
 
@@ -967,7 +977,7 @@ export class DshChatView extends ItemView {
       void this.syncSessionsOnConnect();
     }
     if (becameConnected) {
-      this.maybeReloadCommands();
+      this.reloadCurrentCommands();
     }
     this.renderConnectionBanner();
     this.renderEmptyState(this.view);
@@ -1020,13 +1030,17 @@ export class DshChatView extends ItemView {
     this.retryingConnect = true;
     this.syncRetryButtons();
     try {
+      const commandsSeqBefore = this.commandsReqSeq;
       const ok = await this.runtime.retryConnection();
       if (this.closed) return;
       this.syncConnectionTokenTransition();
       if (ok) {
         if (this.catalog === null) void this.loadModelCatalog();
-        this.maybeReloadCommands();
+        if (this.commandsReqSeq === commandsSeqBefore) {
+          this.reloadCurrentCommands();
+        }
         await this.syncSessionsOnConnect();
+        if (!this.closed) this.maybeReloadCommands();
       }
     } finally {
       this.retryingConnect = false;

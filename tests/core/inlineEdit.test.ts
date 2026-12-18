@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { classifyTurnState, extractLastAssistantText, renderInlineEditPrompt, sleep } from "../../src/core/inlineEdit";
+import { describe, expect, it, vi } from "vitest";
+import { classifyTurnState, extractLastAssistantText, InlineEditService, renderInlineEditPrompt, sleep } from "../../src/core/inlineEdit";
 import { createSessionView, foldEvent } from "../../src/core/eventFold";
+import { SessionStore } from "../../src/core/store";
+import type { SessionManager } from "../../src/core/sessionManager";
+import type { DshSettings } from "../../src/settings";
+import { DEFAULT_STRINGS } from "../../src/i18n";
 
 describe("renderInlineEditPrompt", () => {
   it("包含路径、选区与指令", () => {
@@ -127,6 +131,80 @@ describe("classifyTurnState", () => {
     expect(state.kind).toBe("ready");
     if (state.kind === "ready") {
       expect(extractLastAssistantText(state.view, 9)).toBe("简单输出即可。成功。");
+    }
+  });
+});
+
+describe("InlineEditService 跨服/连接代次隔离", () => {
+  it("exists 等待期间 connectionEpoch 变更并误判离线时，立即中止，绝不新建/复用会话或发送旧笔记 prompt", async () => {
+    const store = new SessionStore();
+    let releaseExists!: (v: boolean) => void;
+    const manager = {
+      connectionEpoch: 0,
+      exists: vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            releaseExists = resolve;
+          })
+      ),
+      resyncSession: vi.fn(async () => "ok" as const),
+      newSession: vi.fn(async () => "new-server-s"),
+      prompt: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
+    };
+    const settings = {
+      values: { inlineEditSessionId: "old-inline", inlineEditTimeoutSec: 30 },
+      save: vi.fn(async () => {}),
+    } as unknown as DshSettings;
+    const svc = new InlineEditService({
+      manager: manager as unknown as SessionManager,
+      store,
+      settings,
+    });
+
+    const editPromise = svc.edit("选区", "notes/secret.md", "润色");
+    await Promise.resolve();
+    expect(manager.exists).toHaveBeenCalledWith("old-inline");
+
+    manager.connectionEpoch = 1;
+    releaseExists(false);
+
+    await expect(editPromise).rejects.toThrow(DEFAULT_STRINGS["inline.connectionChanged"]);
+    expect(manager.newSession).not.toHaveBeenCalled();
+    expect(manager.prompt).not.toHaveBeenCalled();
+    expect(settings.values.inlineEditSessionId).toBe("old-inline");
+  });
+
+  it("waitForTurnEnd 轮询期间 connectionEpoch 变更时，下一次唤醒立即中止而非等满超时", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = new SessionStore();
+      const manager = {
+        connectionEpoch: 0,
+        exists: vi.fn(async () => true),
+        resyncSession: vi.fn(async () => "ok" as const),
+        newSession: vi.fn(async () => "s-new"),
+        prompt: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
+      };
+      const settings = {
+        values: { inlineEditSessionId: "s-inline", inlineEditTimeoutSec: 60 },
+        save: vi.fn(async () => {}),
+      } as unknown as DshSettings;
+      const svc = new InlineEditService({
+        manager: manager as unknown as SessionManager,
+        store,
+        settings,
+      });
+
+      const editPromise = svc.edit("选区", "notes/a.md", "润色");
+      const assertion = expect(editPromise).rejects.toThrow(DEFAULT_STRINGS["inline.connectionChanged"]);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(manager.prompt).toHaveBeenCalledTimes(1);
+
+      manager.connectionEpoch = 1;
+      await vi.advanceTimersByTimeAsync(500);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

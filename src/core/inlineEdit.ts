@@ -78,48 +78,74 @@ export class InlineEditService {
       : text;
   }
 
+  private currentEpoch(): number {
+    return this.deps.manager.connectionEpoch ?? 0;
+  }
+
+  private assertEpoch(expectedEpoch: number): void {
+    if (this.currentEpoch() !== expectedEpoch) {
+      throw new Error(this.tr("inline.connectionChanged"));
+    }
+  }
+
   async edit(selection: string, notePath: string, instruction: string): Promise<string> {
     if (this.busy) throw new Error(this.tr("inline.busy"));
     this.busy = true;
+    const epoch = this.currentEpoch();
     try {
-      const sessionId = await this.ensureSession();
+      const sessionId = await this.ensureSession(epoch);
+      this.assertEpoch(epoch);
       const view = this.deps.store.ensureView(sessionId);
       const sinceSeq = view.lastSeq;
       const prompt = renderInlineEditPrompt(notePath, selection, instruction);
       const res = await this.deps.manager.prompt(sessionId, prompt, "queue");
+      this.assertEpoch(epoch);
       if (!res.ok) throw new Error(res.error.message);
-      const done = await this.waitForTurnEnd(sessionId, sinceSeq, this.deps.settings.values.inlineEditTimeoutSec * 1000);
+      const done = await this.waitForTurnEnd(sessionId, sinceSeq, this.deps.settings.values.inlineEditTimeoutSec * 1000, epoch);
+      this.assertEpoch(epoch);
       return extractLastAssistantText(done, sinceSeq, this.deps.t);
     } finally {
       this.busy = false;
     }
   }
 
-  private async ensureSession(): Promise<string> {
+  private async ensureSession(epoch: number): Promise<string> {
+    this.assertEpoch(epoch);
     const stored = this.deps.settings.values.inlineEditSessionId;
     if (stored && (await this.deps.manager.exists(stored))) {
+      this.assertEpoch(epoch);
       // 新契约没有全会话广播：内联编辑专用会话的 follow 需主动开（0.1.4 靠 events.mux 兜底，0.1.2 已删除）。
       // resyncSession 不改变 currentId，只重建该会话视图并挂 follow 消费循环（事件源）。
-      await this.deps.manager.resyncSession(stored).catch(() => undefined); // 失败不阻塞：exists 已确认会话在
-      return stored;
+      const outcome = await this.deps.manager.resyncSession(stored).catch(() => "failed" as const);
+      this.assertEpoch(epoch);
+      if (outcome !== "not-found") {
+        return stored;
+      }
     }
+    this.assertEpoch(epoch);
     const id = await this.deps.manager.newSession();
+    this.assertEpoch(epoch);
     this.deps.settings.values.inlineEditSessionId = id;
     await this.deps.settings.save().catch(() => undefined); // 保存失败不阻塞（下次重建即可）
+    this.assertEpoch(epoch);
     await this.deps.manager.resyncSession(id).catch(() => undefined);
+    this.assertEpoch(epoch);
     return id;
   }
 
-  /** 轮询 store，直到该会话的新回合出现确定性结果；错误立即抛出，超时抛错。 */
-  private async waitForTurnEnd(sessionId: string, sinceSeq: number, timeoutMs: number): Promise<SessionView> {
+  /** 轮询 store，直到该会话的新回合出现确定性结果；错误立即抛出，连接变更/超时抛错。 */
+  private async waitForTurnEnd(sessionId: string, sinceSeq: number, timeoutMs: number, epoch: number): Promise<SessionView> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+      this.assertEpoch(epoch);
       const view = this.deps.store.getView(sessionId);
       const state = classifyTurnState(view, sinceSeq, this.deps.t);
       if (state.kind === "ready") return state.view;
       if (state.kind === "error") throw new Error(state.message);
       await sleep(500);
+      this.assertEpoch(epoch);
     }
+    this.assertEpoch(epoch);
     throw new Error(this.tr("inline.timeout", { seconds: Math.round(timeoutMs / 1000) }));
   }
 }

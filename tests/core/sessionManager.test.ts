@@ -1160,5 +1160,42 @@ describe("SessionManager.refresh 代次竞态防护", () => {
     queue[2]({ ok: true, value: [{ name: "stale-after-reset", description: "stale" }] });
     await p3;
     expect(manager.cachedCommands("s1")).toBeNull();
+
+    const p4 = manager.loadCommands("s1");
+    expect(queue).toHaveLength(4);
+    manager.invalidateCommands();
+    expect(manager.cachedCommands("s1")).toBeNull();
+    queue[3]({ ok: true, value: [{ name: "stale-after-invalidate", description: "stale" }] });
+    await p4;
+    expect(manager.cachedCommands("s1")).toBeNull();
+  });
+
+  it("resetForServerSwitch 清空持久化 inlineEditSessionId 并触发 settings.save", async () => {
+    const { manager, store } = makeManager(
+      {
+        openStream: async () => {
+          const s = makeStream<unknown>();
+          s.push(snapshot({ header: { version: 1, id: "s1", createdAt: 1 } }));
+          return s.iterator;
+        },
+      },
+      { inlineEditSessionId: "inline-old" }
+    );
+    const settingsObj = (manager as unknown as { deps: { settings: { values: { inlineEditSessionId?: string }; save: () => Promise<void> } } }).deps.settings;
+    let saves = 0;
+    settingsObj.save = async () => {
+      saves += 1;
+    };
+
+    await manager.openSession("s1");
+    expect(manager.currentId).toBe("s1");
+    expect(store.getView("s1")).toBeDefined();
+
+    manager.resetForServerSwitch();
+    expect(manager.currentId).toBeUndefined();
+    expect(manager.sessions).toEqual([]);
+    expect(store.getView("s1")).toBeUndefined();
+    expect(settingsObj.values.inlineEditSessionId).toBe("");
+    expect(saves).toBe(1);
   });
 });
