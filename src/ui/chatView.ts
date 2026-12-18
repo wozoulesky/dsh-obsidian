@@ -412,21 +412,41 @@ export class DshChatView extends ItemView {
       new Notice(this.runtime.i18n.t("chat.pleaseCreateSession"));
       return false;
     }
+    const connectionToken = this.currentConnectionToken();
     if (route.kind === "command") {
-      const outcome = await this.runCommandLine(sessionId, text, images);
+      const outcome = await this.runCommandLine(sessionId, text, images, connectionToken);
       if (outcome !== "not-a-command") return outcome === "ok";
-      // 未命中命令：继续按普通消息发送（例如 "/tmp/foo 看看" 这类正文）
+      if (this.closed || this.currentConnectionToken() !== connectionToken) {
+        if (!this.closed) {
+          new Notice(this.runtime.i18n.t("chat.connectionChanged"));
+        }
+        return false;
+      }
+      // 未命中命令且连接未变更：继续按普通消息发送（例如 "/tmp/foo 看看" 这类正文）
     }
-    return this.sendPrompt(sessionId, text, images);
+    return this.sendPrompt(sessionId, text, images, connectionToken);
   }
 
   /** 执行斜杠命令；返回 `not-a-command` 表示服务端不认识这行（调用方回退为普通 prompt）。 */
-  private async runCommandLine(sessionId: string, line: string, images: readonly ReadyImage[] = []): Promise<"ok" | "failed" | "not-a-command"> {
+  private async runCommandLine(
+    sessionId: string,
+    line: string,
+    images: readonly ReadyImage[] = [],
+    connectionToken: string = this.currentConnectionToken()
+  ): Promise<"ok" | "failed" | "not-a-command"> {
     const name = line.trim().split(/\s/u)[0] ?? line;
+    if (this.closed || this.currentConnectionToken() !== connectionToken) {
+      if (!this.closed) new Notice(this.runtime.i18n.t("chat.connectionChanged"));
+      return "failed";
+    }
     try {
       // 附件随命令提交：`/goal`、`/plan` 声明了 input.attachments（真机实测），
       // 不收附件的命令由 host 明确报错——插件不猜。
       const res = await this.runtime.manager.runCommand(sessionId, line, toCommandAttachments(images));
+      if (this.closed || this.currentConnectionToken() !== connectionToken) {
+        if (!this.closed) new Notice(this.runtime.i18n.t("chat.connectionChanged"));
+        return "failed";
+      }
       const outcome = classifyCommandResult(res);
       if (outcome === "fallback") return "not-a-command"; // 词法成立但名字未注册：按普通消息处理
       if (outcome === "failed") {
@@ -445,13 +465,24 @@ export class DshChatView extends ItemView {
       );
       return "ok";
     } catch (err) {
-      new Notice(formatDshActionError("chat.commandSendFailed", err, this.translate));
+      if (!this.closed) {
+        if (this.currentConnectionToken() !== connectionToken) {
+          new Notice(this.runtime.i18n.t("chat.connectionChanged"));
+        } else {
+          new Notice(formatDshActionError("chat.commandSendFailed", err, this.translate));
+        }
+      }
       return "failed";
     }
   }
 
   /** 普通 prompt：解析 @提及 → 组装 content（文本 + 图片）→ session/prompt。 */
-  private async sendPrompt(sessionId: string, text: string, images: readonly ReadyImage[]): Promise<boolean> {
+  private async sendPrompt(
+    sessionId: string,
+    text: string,
+    images: readonly ReadyImage[],
+    connectionToken: string = this.currentConnectionToken()
+  ): Promise<boolean> {
     const clearPendingPlan = (): void => {
       const view = this.view;
       if (view && view.plan.pending) {
@@ -459,18 +490,48 @@ export class DshChatView extends ItemView {
         this.scheduleFrame();
       }
     };
+    const isConnectionStale = (): boolean => this.closed || this.currentConnectionToken() !== connectionToken;
     try {
-      const resolved = await resolveMentions(text, (path) => this.readVaultFile(path), this.runtime.settings.values.mentionMaxChars);
+      const resolved = await resolveMentions(
+        text,
+        async (path) => {
+          if (isConnectionStale()) return null;
+          return this.readVaultFile(path);
+        },
+        this.runtime.settings.values.mentionMaxChars
+      );
+      if (isConnectionStale()) {
+        clearPendingPlan();
+        if (!this.closed) {
+          new Notice(this.runtime.i18n.t("chat.connectionChanged"));
+        }
+        return false;
+      }
       const content = buildPromptContent(resolved, images);
+      if (isConnectionStale()) {
+        clearPendingPlan();
+        if (!this.closed) {
+          new Notice(this.runtime.i18n.t("chat.connectionChanged"));
+        }
+        return false;
+      }
       const res = await this.runtime.manager.promptContent(sessionId, content, "queue");
       if (!res.ok) {
-        new Notice(this.formatRpcError("chat.sendFailed", res.error));
+        if (!this.closed) {
+          new Notice(this.formatRpcError("chat.sendFailed", res.error));
+        }
         clearPendingPlan(); // 服务端拒绝时本地 pending 标记要回滚，否则「计划模式切换中…」永久卡住
         return false;
       }
       return true;
     } catch (err) {
-      new Notice(formatDshActionError("chat.sendFailed", err, this.translate));
+      if (!this.closed) {
+        if (this.currentConnectionToken() !== connectionToken) {
+          new Notice(this.runtime.i18n.t("chat.connectionChanged"));
+        } else {
+          new Notice(formatDshActionError("chat.sendFailed", err, this.translate));
+        }
+      }
       clearPendingPlan();
       return false;
     }
@@ -478,14 +539,21 @@ export class DshChatView extends ItemView {
 
   /** /clear：建立全新会话（顶替当前会话，上下文清空，历史保留在 DSH 会话列表），并重置内联编辑专用会话。 */
   private async handleClear(): Promise<void> {
+    const connectionToken = this.currentConnectionToken();
     try {
       const id = await this.runtime.manager.newSession();
+      if (this.closed || this.currentConnectionToken() !== connectionToken) return;
       this.runtime.settings.values.inlineEditSessionId = "";
       await awaitSaveBounded(this.runtime.settings.save());
+      if (this.closed || this.currentConnectionToken() !== connectionToken) return;
       await this.openConversation(id);
-      if (!this.closed) new Notice(this.runtime.i18n.t("chat.clearDone"));
+      if (!this.closed && this.currentConnectionToken() === connectionToken) {
+        new Notice(this.runtime.i18n.t("chat.clearDone"));
+      }
     } catch (err) {
-      if (!this.closed) new Notice(formatDshActionError("chat.clearFailed", err, this.translate));
+      if (!this.closed && this.currentConnectionToken() === connectionToken) {
+        new Notice(formatDshActionError("chat.clearFailed", err, this.translate));
+      }
     }
   }
 
@@ -536,12 +604,13 @@ export class DshChatView extends ItemView {
     const newBtn = row.createEl("button", { text: this.runtime.i18n.t("chat.new"), attr: { type: "button" } });
     newBtn.addEventListener("click", () => {
       void (async () => {
+        const connectionToken = this.currentConnectionToken();
         try {
           const id = await this.runtime.manager.newSession();
-          if (this.closed) return;
+          if (this.closed || this.currentConnectionToken() !== connectionToken) return;
           await this.openConversation(id);
         } catch (err) {
-          if (!this.closed) {
+          if (!this.closed && this.currentConnectionToken() === connectionToken) {
             new Notice(formatDshActionError("chat.newSessionFailed", err, this.translate));
           }
         }
@@ -645,8 +714,12 @@ export class DshChatView extends ItemView {
     const managerEpoch = typeof managerExt.connectionEpoch === "number" ? managerExt.connectionEpoch : 0;
     const clientExt = this.runtime.client as { bindingEpoch?: number; baseUrlForTest?: string } | undefined;
     const clientEpoch = typeof clientExt?.bindingEpoch === "number" ? clientExt.bindingEpoch : 0;
-    const baseUrl = clientExt?.baseUrlForTest ?? this.runtime.settings?.dshUrl ?? "";
-    return `${pluginEpoch}:${managerEpoch}:${clientEpoch}:${baseUrl}`;
+    const clientBaseUrl = clientExt?.baseUrlForTest ?? "";
+    const settingsBaseUrl =
+      this.runtime.settings?.dshUrl ??
+      (this.runtime.settings?.values as { dshUrl?: string } | undefined)?.dshUrl ??
+      "";
+    return `${pluginEpoch}:${managerEpoch}:${clientEpoch}:${clientBaseUrl}:${settingsBaseUrl}`;
   }
 
   private invalidateSessionSync(): void {

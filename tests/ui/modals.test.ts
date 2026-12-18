@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApprovalModal, DshChatView, QuestionModal } from "../../src/ui/chatView";
-import { I18n } from "../../src/i18n";
+import { DEFAULT_STRINGS, I18n } from "../../src/i18n";
 import { SessionStore } from "../../src/core/store";
 import type { DshRuntime } from "../../src/main";
 import type { MuxState } from "../../src/transport/muxStream";
@@ -8,6 +8,7 @@ import type { PendingApproval, PendingQuestion } from "../../src/core/approvalCe
 import type { AskUserQuestionAnswerItem, CommandDescriptor, ModelCatalog, RpcResult } from "../../src/transport/types";
 import {
   MockElement,
+  TFile,
   WorkspaceLeaf,
   mockButtonOnClick,
   mockModals,
@@ -287,7 +288,8 @@ function createChatViewHarness(opts: ChatViewHarnessOptions = {}) {
       offref: vi.fn(),
       getFiles: vi.fn(() => []),
       getAllFolders: vi.fn(() => []),
-      getAbstractFileByPath: vi.fn(() => null),
+      getAbstractFileByPath: vi.fn((_path?: string) => null as unknown),
+      cachedRead: vi.fn(async (_file?: unknown) => "secret vault note"),
       adapter: { list: vi.fn(async () => ({ files: [], folders: [] })) },
     },
     workspace: {
@@ -347,6 +349,7 @@ function createChatViewHarness(opts: ChatViewHarnessOptions = {}) {
   return {
     view,
     runtime,
+    pluginApp,
     store,
     manager,
     approvals,
@@ -1281,6 +1284,68 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
     expect(manager.loadCommands).toHaveBeenCalledTimes(1);
     expect(manager.loadCommands).toHaveBeenCalledWith("s2");
     expect(select.value).toBe("s2");
+
+    await view.onClose();
+  });
+
+  it("发送含 @file: 消息或未注册斜杠命令回退普通消息期间若连接切换（connectionEpoch / baseUrl 变更），取消向新服务端发送笔记正文、提示用户并回填输入框草稿", async () => {
+    const { view, manager, runtime, pluginApp } = createChatViewHarness({
+      sessions: [{ sessionId: "s-server-a", updatedAt: 1 }],
+      currentId: "s-server-a",
+    });
+    (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://server-a:8443";
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 0;
+
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(50);
+
+    const textarea = (view.contentEl as unknown as MockElement).findAll("textarea")[0];
+    expect(textarea).toBeDefined();
+
+    // Case A: 普通消息读取 @file:notes/secret.md 挂起期间切换服务端 -> 不发送 promptContent，提示并回填草稿
+    let releaseRead!: (text: string) => void;
+    pluginApp.vault.getAbstractFileByPath.mockImplementation((path?: string) =>
+      path === "notes/secret.md" ? new TFile() : null
+    );
+    pluginApp.vault.cachedRead.mockImplementationOnce(
+      () => new Promise<string>((resolve) => (releaseRead = resolve))
+    );
+
+    mockNotices.length = 0;
+    textarea.value = "请总结 @file:notes/secret.md";
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(pluginApp.vault.cachedRead).toHaveBeenCalledTimes(1);
+
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 1;
+    (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://server-b:8443";
+    releaseRead("机密笔记正文");
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(manager.promptContent).not.toHaveBeenCalled();
+    expect(mockNotices).toContain(DEFAULT_STRINGS["chat.connectionChanged"]);
+    expect(textarea.value).toBe("请总结 @file:notes/secret.md");
+
+    // Case B: 斜杠命令在服务端判定期间切换服务端并回退为普通消息 -> 不读取文件、不发送 promptContent，提示并回填草稿
+    let releaseCmd!: (res: RpcResult<undefined>) => void;
+    manager.runCommand.mockImplementationOnce(
+      () => new Promise<RpcResult<undefined>>((resolve) => (releaseCmd = resolve))
+    );
+    mockNotices.length = 0;
+    pluginApp.vault.cachedRead.mockClear();
+    textarea.value = "/unknown @file:notes/secret.md";
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(manager.runCommand).toHaveBeenCalledTimes(1);
+
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 2;
+    releaseCmd({ ok: true, value: undefined });
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(pluginApp.vault.cachedRead).not.toHaveBeenCalled();
+    expect(manager.promptContent).not.toHaveBeenCalled();
+    expect(mockNotices).toContain(DEFAULT_STRINGS["chat.connectionChanged"]);
+    expect(textarea.value).toBe("/unknown @file:notes/secret.md");
 
     await view.onClose();
   });
