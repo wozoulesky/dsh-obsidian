@@ -3,7 +3,8 @@ import { classifyTurnState, extractLastAssistantText, InlineEditService, renderI
 import { createSessionView, foldEvent } from "../../src/core/eventFold";
 import { SessionStore } from "../../src/core/store";
 import { SessionManager } from "../../src/core/sessionManager";
-import type { DshClient } from "../../src/transport/client";
+import { DshClient, TransportFailure } from "../../src/transport/client";
+import type { RemoteMuxTransport } from "../../src/transport/muxStream";
 import type { SessionFollowFrame } from "../../src/transport/types";
 import type { DshSettings } from "../../src/settings";
 import { DEFAULT_STRINGS } from "../../src/i18n";
@@ -404,9 +405,9 @@ describe("InlineEditService 跨服/连接代次隔离", () => {
       await openA;
       expect(manager.currentId).toBe("s-a");
 
-      // 2) 用户切换打开 s-b（中止了 s-a 旧流，s-b 首帧仍在等待），同时触发内联编辑（使用 s-a）
+      // 2) 用户切换打开 s-b（s-b 首帧未提交前保留已提交 s-a 实时流），同时触发内联编辑（使用 s-a）
       const openB = manager.openSession("s-b");
-      expect(streamsBySession.get("s-a")![0].isClosed()).toBe(true);
+      expect(streamsBySession.get("s-a")![0].isClosed()).toBe(false);
 
       const editPromise = svc.edit("原文", "notes/a.md", "润色");
       await vi.waitFor(() => expect(streamsBySession.get("s-a")?.length).toBeGreaterThanOrEqual(2));
@@ -686,6 +687,167 @@ describe("InlineEditService 跨服/连接代次隔离", () => {
       streams[4].push({ type: "event", event: { type: "turn/end", seq: 4, time: 4, data: { turn: 2, reason: { kind: "completed" } } } });
       await vi.advanceTimersByTimeAsync(550);
       await expect(nextEdit).resolves.toBe("恢复后可再次编辑");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("newSession 在凭据/TLS 解析阶段挂起且超过 inlineEditTimeoutSec 时，按时超时、释放 busy、不写设置且迟到解析不再发 HTTP 请求", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let releaseCookie!: (cookie: string) => void;
+      const cookieHeader = vi.fn(
+        () =>
+          new Promise<string>((resolve) => {
+            releaseCookie = resolve;
+          })
+      );
+      const requestUrls: string[] = [];
+      const http = await import("http");
+      const server = http.createServer((req, res) => {
+        requestUrls.push(req.url ?? "");
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ type: "server-response", rpcId: "x", result: { ok: true, value: { sessionId: "late-s" } } }));
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      const port = (server.address() as { port: number }).port;
+      try {
+        const fakeStreamTransport = { open: vi.fn(), rebindBaseUrl: vi.fn(), reconnectAfterAuthRotation: vi.fn() } as unknown as RemoteMuxTransport;
+        const client = new DshClient({
+          baseUrl: `http://127.0.0.1:${port}`,
+          timeoutMs: 30_000,
+          cookieHeader,
+          streamTransport: fakeStreamTransport,
+        });
+        const store = new SessionStore();
+        const saveSpy = vi.fn(async () => {});
+        const settings = {
+          values: { historyPageSize: 20, inlineEditSessionId: "", inlineEditTimeoutSec: 1 },
+          save: saveSpy,
+        } as unknown as DshSettings;
+        const manager = new SessionManager({ client, store, vaultPath: "/vault", settings, t: (k) => k });
+        const svc = new InlineEditService({ manager, store, settings });
+
+        const editPromise = svc.edit("原文", "notes/auth-hang.md", "润色");
+        const expectTimeout = expect(editPromise).rejects.toThrow(DEFAULT_STRINGS["inline.timeout"].replace("{seconds}", "1"));
+        await vi.waitFor(() => expect(cookieHeader).toHaveBeenCalledTimes(1));
+
+        await vi.advanceTimersByTimeAsync(1100);
+        await expectTimeout;
+        expect(settings.values.inlineEditSessionId).toBe("");
+        expect(saveSpy).not.toHaveBeenCalled();
+
+        // 挂起的 cookieHeader 迟到返回后，绝不得继续发送 /api/session/create HTTP 请求
+        releaseCookie("late=cookie");
+        await vi.advanceTimersByTimeAsync(100);
+        expect(requestUrls).toEqual([]);
+
+        // 验证 busy 已释放：下一次编辑不会被 inline.busy 阻断（未卡在 busy）
+        cookieHeader.mockImplementationOnce(async () => {
+          throw new Error("auth failed fast");
+        });
+        await expect(svc.edit("原文", "notes/auth-hang.md", "再试")).rejects.toThrow(/auth failed fast/);
+      } finally {
+        await new Promise<void>((r) => server.close(() => r()));
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("prompt HTTP 请求挂起超过 inlineEditTimeoutSec 时，按时中止底层 HTTP 并释放 busy，绝不等待传输层 30s 默认超时", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const http = await import("http");
+      let serverPromptRequests = 0;
+      let serverAborts = 0;
+      const openSockets = new Set<import("net").Socket>();
+      const server = http.createServer((req, res) => {
+        if (req.url === "/api/session/prompt") {
+          serverPromptRequests += 1;
+          req.on("close", () => {
+            if (!res.writableEnded) serverAborts += 1;
+          });
+          // 刻意不结束响应，模拟服务端请求挂死
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+      server.on("connection", (sock) => {
+        openSockets.add(sock);
+        sock.on("close", () => openSockets.delete(sock));
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      const port = (server.address() as { port: number }).port;
+      try {
+        const makeSnapStream = () => ({
+          async *[Symbol.asyncIterator](): AsyncIterator<SessionFollowFrame> {
+            yield {
+              type: "snapshot",
+              header: { version: 1, id: "s-in", createdAt: 1 },
+              cursor: 1,
+              records: [],
+              hasMore: false,
+              projections: { asOfSeq: 1, values: {} },
+            };
+            await new Promise<void>(() => {});
+          },
+        });
+        const fakeStreamTransport = {
+          open: vi.fn((_ep: string, args: { request?: { maxMessages?: number } }) => {
+            if (args?.request?.maxMessages === 1) {
+              return {
+                async *[Symbol.asyncIterator](): AsyncIterator<SessionFollowFrame> {
+                  yield {
+                    type: "snapshot",
+                    header: { version: 1, id: "s-in", createdAt: 1 },
+                    cursor: 1,
+                    records: [],
+                    hasMore: false,
+                    projections: { asOfSeq: 1, values: {} },
+                  };
+                },
+              };
+            }
+            return makeSnapStream();
+          }),
+          rebindBaseUrl: vi.fn(),
+          reconnectAfterAuthRotation: vi.fn(),
+        } as unknown as RemoteMuxTransport;
+
+        const client = new DshClient({
+          baseUrl: `http://127.0.0.1:${port}`,
+          timeoutMs: 30_000,
+          cookieHeader: async () => "ok=1",
+          streamTransport: fakeStreamTransport,
+        });
+        const store = new SessionStore();
+        const settings = {
+          values: { historyPageSize: 20, inlineEditSessionId: "s-in", inlineEditTimeoutSec: 1 },
+          save: async () => {},
+        } as unknown as DshSettings;
+        const manager = new SessionManager({ client, store, vaultPath: "/vault", settings, t: (k) => k });
+        const svc = new InlineEditService({ manager, store, settings });
+
+        const editPromise = svc.edit("原文", "notes/prompt-hang.md", "润色");
+        const expectTimeout = expect(editPromise).rejects.toThrow(DEFAULT_STRINGS["inline.timeout"].replace("{seconds}", "1"));
+        await vi.waitFor(() => expect(serverPromptRequests).toBe(1));
+
+        await vi.advanceTimersByTimeAsync(1100);
+        await expectTimeout;
+        await vi.waitFor(() => expect(serverAborts).toBeGreaterThanOrEqual(1));
+
+        // 确认 busy 已释放：可立即触发下一次编辑，不会报 inline.busy
+        const secondEdit = svc.edit("新原文", "notes/prompt-hang.md", "润色2");
+        const expectSecondTimeout = expect(secondEdit).rejects.toThrow(DEFAULT_STRINGS["inline.timeout"].replace("{seconds}", "1"));
+        await vi.waitFor(() => expect(serverPromptRequests).toBe(2));
+        await vi.advanceTimersByTimeAsync(1100);
+        await expectSecondTimeout;
+      } finally {
+        for (const sock of openSockets) sock.destroy();
+        await new Promise<void>((r) => server.close(() => r()));
+      }
     } finally {
       vi.useRealTimers();
     }

@@ -136,7 +136,17 @@ export class SessionManager {
   resetForServerSwitch(): void {
     this.resetCapabilities();
     this.openEpoch += 1;
+    const prevOpen = this.activeOpen;
     this.activeOpen = null;
+    if (prevOpen) {
+      for (const listener of Array.from(prevOpen.listeners)) {
+        prevOpen.listeners.delete(listener);
+        listener({ epoch: prevOpen.epoch, sessionId: prevOpen.sessionId, succeeded: false });
+      }
+    }
+    for (const entry of this.inFlightResyncs.values()) {
+      entry.waitersAbort.abort();
+    }
     this.inFlightResyncs.clear();
     this.sessionFollowEpoch.clear();
     this.activeInlineSessionId = undefined;
@@ -210,10 +220,18 @@ export class SessionManager {
   }
 
   /** 创建 cwd=vault 的新会话。 */
-  async newSession(): Promise<string> {
-    const res = await this.client.create({ cwd: this.deps.vaultPath });
+  async newSession(opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<string> {
+    const res = opts
+      ? await this.client.create({ cwd: this.deps.vaultPath }, opts)
+      : await this.client.create({ cwd: this.deps.vaultPath });
     if (!res.ok) throw new Error(res.error.message);
-    await this.refresh().catch(() => undefined); // 创建已成功，列表刷新失败不阻塞
+    if (opts?.signal || opts?.timeoutMs !== undefined) {
+      if (!opts.signal?.aborted) {
+        void this.refresh().catch(() => undefined);
+      }
+    } else {
+      await this.refresh().catch(() => undefined); // 创建已成功，列表刷新失败不阻塞
+    }
     return res.value.sessionId;
   }
 
@@ -246,9 +264,9 @@ export class SessionManager {
 
   private openEpoch = 0;
   private activeOpen: {
-    epoch: number;
-    sessionId: string;
-    promise: Promise<{ epoch: number; sessionId: string; succeeded: boolean }>;
+    readonly epoch: number;
+    readonly sessionId: string;
+    readonly listeners: Set<(res: { epoch: number; sessionId: string; succeeded: boolean }) => void>;
   } | null = null;
   private activeInlineSessionId: string | undefined;
   /** 每个会话的活跃 follow 句柄（AbortController）；切换/重开/resync 时 abort 旧代。 */
@@ -261,6 +279,7 @@ export class SessionManager {
     {
       readonly capabilityEpoch: number;
       readonly controller: AbortController;
+      readonly waitersAbort: AbortController;
       inline: boolean;
       waiters: number;
       readonly promise: Promise<"ok" | "not-found" | "failed">;
@@ -275,6 +294,10 @@ export class SessionManager {
 
   get pendingOpenSessionId(): string | undefined {
     return this.activeOpen?.sessionId;
+  }
+
+  get pendingOpenWaiterCount(): number {
+    return this.activeOpen?.listeners.size ?? 0;
   }
 
   hasActiveFollow(sessionId: string | undefined): boolean {
@@ -297,15 +320,46 @@ export class SessionManager {
     }
   }
 
-  /** 等待当前在途的 openSession 收敛（若无在途打开则立即返回 hadPending=false）。 */
-  async waitForPendingOpen(): Promise<{ hadPending: boolean; succeeded: boolean }> {
+  private awaitPendingOpenOnce(
+    target: NonNullable<SessionManager["activeOpen"]>,
+    signal?: AbortSignal
+  ): Promise<
+    | { aborted: true }
+    | { aborted: false; result: { epoch: number; sessionId: string; succeeded: boolean } }
+  > {
+    if (signal?.aborted) {
+      return Promise.resolve({ aborted: true });
+    }
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        target.listeners.delete(onDone);
+        resolve({ aborted: true });
+      };
+      const onDone = (result: { epoch: number; sessionId: string; succeeded: boolean }) => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve({ aborted: false, result });
+      };
+      target.listeners.add(onDone);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  /** 等待当前在途的 openSession 收敛（若无在途打开则立即返回 hadPending=false；signal 中止时立即移除监听并返回 aborted=true）。 */
+  async waitForPendingOpen(
+    signal?: AbortSignal
+  ): Promise<{ hadPending: boolean; succeeded: boolean; aborted?: boolean }> {
     type PendingOpen = NonNullable<SessionManager["activeOpen"]>;
     let current: PendingOpen | null = this.activeOpen;
     if (!current) return { hadPending: false, succeeded: false };
+    if (signal?.aborted) return { hadPending: true, succeeded: false, aborted: true };
     let last = { epoch: 0, sessionId: "", succeeded: false };
     while (current) {
       const awaited: PendingOpen = current;
-      last = await awaited.promise;
+      const step = await this.awaitPendingOpenOnce(awaited, signal);
+      if (step.aborted) {
+        return { hadPending: true, succeeded: false, aborted: true };
+      }
+      last = step.result;
       const next: PendingOpen | null = this.activeOpen;
       if (!next || next === awaited) break;
       current = next;
@@ -329,12 +383,14 @@ export class SessionManager {
     }
   }
 
-  /** 切换当前会话：中止除在途内联编辑外的前台 follow（防泄漏，同时保护并行内联编辑接收结果）。 */
+  /** 切换当前会话：在 nextSessionId 首帧提交前保留已提交 currentId 与在途内联编辑流，仅回收未提交的旧在途打开或孤儿流。 */
   private abortForegroundFollows(nextSessionId: string): void {
     for (const [id, controller] of Array.from(this.followControllers.entries())) {
       if (
         id !== nextSessionId &&
-        (id === this.activeInlineSessionId || this.inFlightResyncs.get(id)?.inline === true)
+        (id === this.currentId ||
+          id === this.activeInlineSessionId ||
+          this.inFlightResyncs.get(id)?.inline === true)
       ) {
         continue;
       }
@@ -370,6 +426,10 @@ export class SessionManager {
       };
       const stream = await this.client.openStream<SessionFollowFrame>("session/follow", { request }, signal);
       const iterator = stream[Symbol.asyncIterator]();
+      if (signal.aborted) {
+        await iterator.return?.().catch(() => undefined);
+        return { iterator, first: { done: true, value: undefined as never } };
+      }
       return { iterator, first: await iterator.next() };
     };
 
@@ -404,11 +464,9 @@ export class SessionManager {
   async openSession(sessionId: string): Promise<void> {
     const epoch = ++this.openEpoch;
     const followEpoch = this.nextSessionFollowEpoch(sessionId);
-    let resolveOpen!: (res: { epoch: number; sessionId: string; succeeded: boolean }) => void;
-    const openDone = new Promise<{ epoch: number; sessionId: string; succeeded: boolean }>((r) => {
-      resolveOpen = r;
-    });
-    this.activeOpen = { epoch, sessionId, promise: openDone };
+    const listeners = new Set<(res: { epoch: number; sessionId: string; succeeded: boolean }) => void>();
+    const pendingOpen = { epoch, sessionId, listeners };
+    this.activeOpen = pendingOpen;
     this.abortForegroundFollows(sessionId);
     const controller = new AbortController();
     this.followControllers.set(sessionId, controller);
@@ -444,7 +502,12 @@ export class SessionManager {
       }
       const prevCurrentId = this.currentId;
       this.currentId = sessionId;
-      if (prevCurrentId && prevCurrentId !== sessionId && prevCurrentId !== this.activeInlineSessionId) {
+      if (
+        prevCurrentId &&
+        prevCurrentId !== sessionId &&
+        prevCurrentId !== this.activeInlineSessionId &&
+        this.inFlightResyncs.get(prevCurrentId)?.inline !== true
+      ) {
         this.abortFollow(prevCurrentId);
       }
       this.deps.store.applyFollowSnapshot(sessionId, frame);
@@ -452,7 +515,7 @@ export class SessionManager {
       succeeded = true;
     } catch (err) {
       this.releaseFollowController(sessionId, controller);
-      if (this.activeOpen?.epoch === epoch) {
+      if (this.activeOpen === pendingOpen) {
         this.activeOpen = null;
       }
       if (
@@ -465,10 +528,14 @@ export class SessionManager {
       }
       if (epoch === this.openEpoch) throw err; // 本代仍是最新：错误抛给调用方（chatView Notice）
     } finally {
-      if (this.activeOpen?.epoch === epoch) {
+      if (this.activeOpen === pendingOpen) {
         this.activeOpen = null;
       }
-      resolveOpen({ epoch, sessionId, succeeded });
+      const openResult = { epoch, sessionId, succeeded };
+      for (const listener of Array.from(listeners)) {
+        listeners.delete(listener);
+        listener(openResult);
+      }
     }
   }
 
@@ -510,6 +577,7 @@ export class SessionManager {
     entry: {
       readonly capabilityEpoch: number;
       readonly controller: AbortController;
+      readonly waitersAbort: AbortController;
       inline: boolean;
       waiters: number;
       readonly promise: Promise<"ok" | "not-found" | "failed">;
@@ -530,6 +598,7 @@ export class SessionManager {
         if (this.inFlightResyncs.get(sessionId) === entry) {
           this.inFlightResyncs.delete(sessionId);
         }
+        entry.waitersAbort.abort();
         this.releaseFollowController(sessionId, entry.controller);
       }
     };
@@ -579,8 +648,8 @@ export class SessionManager {
     signal?: AbortSignal
   ): Promise<"ok" | "not-found" | "failed"> {
     if (signal?.aborted) return "failed";
-    const pending = await this.waitForPendingOpen();
-    if (signal?.aborted) return "failed";
+    const pending = await this.waitForPendingOpen(signal);
+    if (pending.aborted || signal?.aborted) return "failed";
     if (this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
       return "ok";
     }
@@ -645,6 +714,7 @@ export class SessionManager {
     const entry = {
       capabilityEpoch: this.capabilityEpoch,
       controller,
+      waitersAbort: new AbortController(),
       inline: entryInline,
       waiters: 0,
       promise: sharedPromise,
@@ -664,9 +734,14 @@ export class SessionManager {
         ) {
           this.releaseFollowController(sessionId, controller);
           void iterator.return?.().catch(() => undefined);
-          if (effectiveInline && this.activeOpen?.sessionId === sessionId) {
-            const pending = await this.waitForPendingOpen();
-            if (this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
+          if (
+            entry.waiters > 0 &&
+            !entry.waitersAbort.signal.aborted &&
+            effectiveInline &&
+            this.activeOpen?.sessionId === sessionId
+          ) {
+            const pending = await this.waitForPendingOpen(entry.waitersAbort.signal);
+            if (!pending.aborted && this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
               outcome = "ok";
               return outcome;
             }
@@ -690,9 +765,15 @@ export class SessionManager {
         const wasAborted = controller.signal.aborted;
         this.releaseFollowController(sessionId, controller);
         const effectiveInline = isEffectiveInline();
-        if (wasAborted && effectiveInline && this.activeOpen?.sessionId === sessionId) {
-          const pending = await this.waitForPendingOpen();
-          if (this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
+        if (
+          wasAborted &&
+          entry.waiters > 0 &&
+          !entry.waitersAbort.signal.aborted &&
+          effectiveInline &&
+          this.activeOpen?.sessionId === sessionId
+        ) {
+          const pending = await this.waitForPendingOpen(entry.waitersAbort.signal);
+          if (!pending.aborted && this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
             outcome = "ok";
             return outcome;
           }
@@ -771,8 +852,13 @@ export class SessionManager {
     return res.value.hasMore;
   }
 
-  async prompt(sessionId: string, text: string, mode: "queue" | "steer" = "queue"): Promise<RpcResult<PromptResult>> {
-    return this.promptContent(sessionId, [{ type: "text", text }], mode);
+  async prompt(
+    sessionId: string,
+    text: string,
+    mode: "queue" | "steer" = "queue",
+    opts?: { timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<RpcResult<PromptResult>> {
+    return this.promptContent(sessionId, [{ type: "text", text }], mode, opts);
   }
 
   /**
@@ -784,7 +870,8 @@ export class SessionManager {
   async promptContent(
     sessionId: string,
     content: readonly PromptContentPart[],
-    mode: "queue" | "steer" = "queue"
+    mode: "queue" | "steer" = "queue",
+    opts?: { timeoutMs?: number; signal?: AbortSignal }
   ): Promise<RpcResult<PromptResult>> {
     if (content.length === 0) {
       return {
@@ -792,7 +879,8 @@ export class SessionManager {
         error: { code: SESSION_ERROR_CODES.invalidContent, message: "Nothing to send" },
       };
     }
-    return this.client.prompt({ sessionId, mode, content: [...content] });
+    const payload = { sessionId, mode, content: [...content] };
+    return opts ? this.client.prompt(payload, opts) : this.client.prompt(payload);
   }
 
   async cancel(sessionId: string): Promise<RpcResult<{ accepted: true }>> {

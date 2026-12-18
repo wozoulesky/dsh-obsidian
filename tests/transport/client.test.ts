@@ -661,6 +661,44 @@ describe("DshClient 错误路径", () => {
     const text = await postJson(`${baseUrl}/api/echo/ok`, JSON.stringify({ type: "client-request", rpcId: "r", method: "echo/ok", payload: { args: {} } }), 2000);
     expect(JSON.parse(text)).toMatchObject({ type: "server-response", rpcId: "r" });
   });
+
+  it("DshClient.call 在 cookieHeader / TLS 预解析阶段即受 timeoutMs 与 signal 约束，超时或中止后不再发 HTTP 请求", async () => {
+    const startCount = observed.length;
+    let releaseAuth!: (cookie: string) => void;
+    const hangingClient = makeClient({
+      timeoutMs: 120,
+      cookieHeader: () => new Promise<string>((r) => (releaseAuth = r)),
+    });
+    await expect(hangingClient.call("echo/ok", {})).rejects.toMatchObject({
+      name: "TransportFailure",
+      code: "transport/timeout",
+    });
+    releaseAuth("late-cookie");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(observed.length).toBe(startCount);
+
+    let releaseTls!: () => void;
+    const abortCtrl = new AbortController();
+    const tlsClient = new DshClient({
+      baseUrl,
+      timeoutMs: 5000,
+      cookieHeader: async () => FIXED_COOKIE,
+      tls: async () => {
+        await new Promise<void>((r) => (releaseTls = r));
+        return {};
+      },
+    });
+    const callPromise = tlsClient.call("echo/ok", {}, { signal: abortCtrl.signal });
+    await vi.waitFor(() => expect(typeof releaseTls).toBe("function"));
+    abortCtrl.abort();
+    await expect(callPromise).rejects.toMatchObject({
+      name: "TransportFailure",
+      code: "transport/connection-failed",
+    });
+    releaseTls();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(observed.length).toBe(startCount);
+  });
 });
 
 interface PromptRequestOnWire {

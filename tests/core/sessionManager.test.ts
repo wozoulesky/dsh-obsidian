@@ -29,6 +29,10 @@ function makeStream<T>() {
         const take = () => {
           const item = queue.shift();
           if (!item) {
+            if (returned) {
+              resolve({ done: true, value: undefined as never });
+              return;
+            }
             waiters.push(take);
             return;
           }
@@ -1364,20 +1368,89 @@ describe("SessionManager.refresh 代次竞态防护", () => {
       expect(manager.hasActiveFollow("s-a")).toBe(false);
       expect(manager.hasActiveFollow("s-b")).toBe(true);
 
-      // 3c) 非内联模式下切换失败：abortForegroundFollows 已中止旧 currentId 流，失败后自动 resyncSession('s-a') 恢复
-      const openA2 = manager.openSession("s-a");
-      streamsA[1].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+      // 3c) 非内联模式下切换期间（B 首帧未提交前）保留已提交 currentId('s-a') 的实时流，后手切换可中止挂起的未提交打开；
+      //     若 s-a 流在等待期间意外中断且 B 失败，则仍自动 resyncSession('s-a') 恢复
+      const streamC = makeStream<SessionFollowFrame>();
+      const streamHang = makeStream<SessionFollowFrame>();
+      const { manager: mgr2, store: store2 } = makeManager({
+        openStream: async (_ep, args, signal) => {
+          const sid = (args as { request?: { address?: { sessionId?: string } } })?.request?.address?.sessionId;
+          const target =
+            sid === "s-a"
+              ? (() => {
+                  const st = makeStream<SessionFollowFrame>();
+                  streamsA.push(st);
+                  return st;
+                })()
+              : sid === "s-c"
+                ? streamC
+                : sid === "s-hang"
+                  ? streamHang
+                  : failStreams[1]!;
+          signal?.addEventListener("abort", () => void target.iterator.return?.(), { once: true });
+          return target.iterator;
+        },
+      });
+      const baseCount = streamsA.length;
+      const openA2 = mgr2.openSession("s-a");
+      streamsA[baseCount].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
       await openA2;
-      const openFailNonInline = manager.openSession("s-fail");
-      expect(manager.hasActiveFollow("s-a")).toBe(false);
-      streamFail2.end();
+
+      const openHang = mgr2.openSession("s-hang");
+      // B 未提交前：currentId 仍是 s-a，s-a 实时流保持活跃并能继续折叠事件
+      expect(mgr2.currentId).toBe("s-a");
+      expect(mgr2.hasActiveFollow("s-a")).toBe(true);
+      streamsA[baseCount].push(eventFrame(15));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(store2.getView("s-a")?.lastSeq).toBe(15);
+
+      // 切换至 s-c 抢占未提交的 s-hang：s-hang 流立即被中止，s-a 在 s-c 提交后才被回收
+      const openC = mgr2.openSession("s-c");
+      expect(mgr2.hasActiveFollow("s-hang")).toBe(false);
+      await Promise.resolve();
+      expect(streamHang.isReturned()).toBe(true);
+      expect(mgr2.hasActiveFollow("s-a")).toBe(true);
+      streamC.push(snapshot({ header: { version: 1, id: "s-c", createdAt: 3 } }));
+      await openC;
+      await openHang;
+      expect(mgr2.currentId).toBe("s-c");
+      expect(mgr2.hasActiveFollow("s-a")).toBe(false);
+      expect(mgr2.hasActiveFollow("s-c")).toBe(true);
+
+      // 若 s-a 实时流在切换 s-fail 等待期间恰好掉线且 s-fail 失败：仍自动触发 resyncSession('s-a') 恢复
+      const openA3 = mgr2.openSession("s-a");
+      streamsA[baseCount + 1].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+      await openA3;
+      const openFailNonInline = mgr2.openSession("s-fail");
+      streamsA[baseCount + 1].fail(new Error("transient s-a drop"));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(mgr2.hasActiveFollow("s-a")).toBe(false);
+      failStreams[1]!.end();
       await expect(openFailNonInline).rejects.toThrow(/ended before the first frame/);
-      expect(manager.currentId).toBe("s-a");
-      expect(streamsA.length).toBeGreaterThanOrEqual(3);
-      streamsA[2].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(manager.hasActiveFollow("s-a")).toBe(true);
+      expect(mgr2.currentId).toBe("s-a");
+      expect(streamsA.length).toBeGreaterThanOrEqual(baseCount + 3);
+      streamsA[baseCount + 2].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(mgr2.hasActiveFollow("s-a")).toBe(true);
+
+      // 3d) waitForPendingOpen / waitOpenThenResync 支持 AbortSignal 立即退订，挂起 openSession 不累积等待监听
+      const streamHangForever = makeStream<SessionFollowFrame>();
+      const { manager: mgr3 } = makeManager({
+        openStream: async () => streamHangForever.iterator,
+      });
+      void mgr3.openSession("s-hang-forever");
+      expect(mgr3.pendingOpenSessionId).toBe("s-hang-forever");
+      for (let i = 0; i < 5; i++) {
+        const ac = new AbortController();
+        const p = mgr3.resyncSession("s-hang-forever", { inline: true, signal: ac.signal });
+        expect(mgr3.pendingOpenWaiterCount).toBe(1);
+        ac.abort();
+        await expect(p).resolves.toBe("failed");
+        expect(mgr3.pendingOpenWaiterCount).toBe(0);
+      }
+      mgr3.resetForServerSwitch();
+      expect(mgr3.pendingOpenWaiterCount).toBe(0);
     }
   });
 });

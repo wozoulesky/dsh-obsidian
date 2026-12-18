@@ -97,17 +97,33 @@ export function postJson(
   body: string,
   timeoutMs: number,
   headers?: PostJsonHeaders,
-  tlsOptions?: ResolvedTlsOptions
+  tlsOptions?: ResolvedTlsOptions,
+  signal?: AbortSignal
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     let settled = false;
     let deadline: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
+    const cleanup = () => {
+      if (deadline) {
+        clearTimer(deadline); // 任何结束/失败路径都要清掉硬超时定时器与 abort 监听，避免泄漏
+        deadline = null;
+      }
+      if (onAbort && signal) {
+        signal.removeEventListener("abort", onAbort);
+        onAbort = null;
+      }
+    };
     const fail = (err: TransportFailure) => {
       if (settled) return;
       settled = true;
-      if (deadline) clearTimer(deadline); // 任何失败路径都要清掉硬超时定时器，避免泄漏
+      cleanup();
       reject(err);
     };
+    if (signal?.aborted) {
+      fail(new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, `request aborted for ${url}`));
+      return;
+    }
     try {
       const u = new URL(url);
       const isHttps = u.protocol === "https:";
@@ -141,7 +157,7 @@ export function postJson(
         res.on("end", () => {
           if (settled) return;
           settled = true;
-          if (deadline) clearTimer(deadline);
+          cleanup();
           const text = Buffer.concat(chunks).toString("utf8");
           if (res.statusCode !== undefined && res.statusCode >= 200 && res.statusCode < 300) {
             resolve(text);
@@ -168,6 +184,14 @@ export function postJson(
             : new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, formatSocketError(err), err)
         )
       );
+      if (signal) {
+        onAbort = () => {
+          const abortErr = new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, `request aborted for ${url}`);
+          req.destroy(abortErr);
+          fail(abortErr);
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
       req.write(body);
       req.end();
     } catch (err) {
@@ -347,7 +371,11 @@ export class DshClient {
     return this.binding.epoch !== binding.epoch || binding.shouldAbort?.() === true;
   }
 
-  async call<T>(method: string, args: Record<string, unknown>, overrides?: { forceRpcId?: string }): Promise<RpcResult<T>> {
+  async call<T>(
+    method: string,
+    args: Record<string, unknown>,
+    overrides?: { forceRpcId?: string; timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<RpcResult<T>> {
     const binding = this.binding;
     const isSuperseded = (): boolean => this.isBindingSuperseded(binding);
     const throwSuperseded = (msg: string): never => {
@@ -355,7 +383,48 @@ export class DshClient {
     };
     const rpcId = overrides?.forceRpcId ?? mintId();
     const request: ClientRequest = { type: "client-request", rpcId, method, payload: { args } };
-    const timeoutMs = binding.timeoutMs;
+    const totalTimeoutMs = overrides?.timeoutMs ?? binding.timeoutMs;
+    const callDeadline = Date.now() + totalTimeoutMs;
+    const externalSignal = overrides?.signal;
+    if (externalSignal?.aborted) {
+      throw new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, "DSH request aborted before start");
+    }
+    const callController = new AbortController();
+    let timedOut = false;
+    let callTimer: ReturnType<typeof setTimer> | undefined;
+    let onCallAbort: (() => void) | undefined;
+    const onExternalAbort = () => {
+      callController.abort();
+    };
+    externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+    const makeTimeoutError = () =>
+      new TransportFailure(TRANSPORT_ERROR_CODES.timeout, `timeout after ${totalTimeoutMs}ms`);
+    const abortRace = new Promise<never>((_resolve, reject) => {
+      onCallAbort = () => {
+        reject(
+          timedOut
+            ? makeTimeoutError()
+            : new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, "DSH request aborted")
+        );
+      };
+      if (callController.signal.aborted) {
+        onCallAbort();
+        return;
+      }
+      callController.signal.addEventListener("abort", onCallAbort, { once: true });
+      callTimer = setTimer(() => {
+        timedOut = true;
+        callController.abort();
+      }, Math.max(0, totalTimeoutMs));
+    });
+    void abortRace.catch(() => undefined);
+    const raceAbort = <R>(p: Promise<R>): Promise<R> => Promise.race([p, abortRace]);
+    const assertNotAborted = () => {
+      if (!callController.signal.aborted) return;
+      throw timedOut
+        ? makeTimeoutError()
+        : new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, "DSH request aborted");
+    };
     const resolveHeaders = async (): Promise<PostJsonHeaders> => {
       try {
         return await this.authHeaderFor(binding);
@@ -366,37 +435,58 @@ export class DshClient {
           : new DshAuthError(AUTH_ERROR_CODES.unexpected, err instanceof Error ? err.message : String(err), err);
       }
     };
-    if (isSuperseded()) throwSuperseded("DSH connection rebound before request was sent");
-    const url = this.buildRpcUrlFor(binding.baseUrl, method);
-    let headers = await resolveHeaders();
-    if (isSuperseded()) throwSuperseded("DSH connection rebound before request was sent");
-    const body = JSON.stringify(request);
-    const tlsOptions = await this.resolveTlsFor(binding, url);
-    if (isSuperseded()) throwSuperseded("DSH connection rebound before request was sent");
     let text: string;
     try {
-      text = await postJson(url, body, timeoutMs, headers, tlsOptions);
-    } catch (err) {
-      if (!isSuperseded() && binding.auth && isUnauthorizedFailure(err)) {
-        const rejected = typeof headers.cookie === "string" ? headers.cookie : undefined;
-        const outcome = binding.auth.invalidateOnUnauthorized(rejected);
-        if (outcome === "rotated" || outcome === "already-rotated") {
-          if (outcome === "rotated" && !isSuperseded()) {
-            this.stream?.reconnectAfterAuthRotation();
+      if (isSuperseded()) throwSuperseded("DSH connection rebound before request was sent");
+      const url = this.buildRpcUrlFor(binding.baseUrl, method);
+      let headers = await raceAbort(resolveHeaders());
+      assertNotAborted();
+      if (isSuperseded()) throwSuperseded("DSH connection rebound before request was sent");
+      const body = JSON.stringify(request);
+      const tlsOptions = await raceAbort(this.resolveTlsFor(binding, url));
+      assertNotAborted();
+      if (isSuperseded()) throwSuperseded("DSH connection rebound before request was sent");
+      const sendPost = async (hdrs: PostJsonHeaders, tlsOpts: ResolvedTlsOptions): Promise<string> => {
+        const rem = callDeadline - Date.now();
+        if (rem <= 0 || timedOut) throw makeTimeoutError();
+        assertNotAborted();
+        try {
+          return await raceAbort(postJson(url, body, rem, hdrs, tlsOpts, callController.signal));
+        } catch (postErr) {
+          if (timedOut) throw makeTimeoutError();
+          throw postErr;
+        }
+      };
+      try {
+        text = await sendPost(headers, tlsOptions);
+      } catch (err) {
+        if (!callController.signal.aborted && !isSuperseded() && binding.auth && isUnauthorizedFailure(err)) {
+          const rejected = typeof headers.cookie === "string" ? headers.cookie : undefined;
+          const outcome = binding.auth.invalidateOnUnauthorized(rejected);
+          if (outcome === "rotated" || outcome === "already-rotated") {
+            if (outcome === "rotated" && !isSuperseded()) {
+              this.stream?.reconnectAfterAuthRotation();
+            }
+            headers = await raceAbort(resolveHeaders());
+            assertNotAborted();
+            if (isSuperseded()) throwSuperseded("DSH connection rebound before retry was sent");
+            const retryTlsOptions = await raceAbort(this.resolveTlsFor(binding, url));
+            assertNotAborted();
+            if (isSuperseded()) throwSuperseded("DSH connection rebound before retry was sent");
+            text = await sendPost(headers, retryTlsOptions);
+          } else {
+            throw err;
           }
-          headers = await resolveHeaders();
-          if (isSuperseded()) throwSuperseded("DSH connection rebound before retry was sent");
-          const retryTlsOptions = await this.resolveTlsFor(binding, url);
-          if (isSuperseded()) throwSuperseded("DSH connection rebound before retry was sent");
-          text = await postJson(url, body, timeoutMs, headers, retryTlsOptions);
         } else {
           throw err;
         }
-      } else {
-        throw err;
       }
+      if (isSuperseded()) throwSuperseded("DSH connection rebound after response arrived");
+    } finally {
+      if (callTimer !== undefined) clearTimer(callTimer);
+      if (onCallAbort) callController.signal.removeEventListener("abort", onCallAbort);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
     }
-    if (isSuperseded()) throwSuperseded("DSH connection rebound after response arrived");
     let full: unknown;
     try {
       full = JSON.parse(text);
@@ -453,14 +543,20 @@ export class DshClient {
     return this.call<SessionListResult>("session/list", { _request: {} });
   }
 
-  create(payload: SessionCreatePayload): Promise<RpcResult<SessionCreateResult>> {
-    return this.call<SessionCreateResult>("session/create", { request: payload });
+  create(
+    payload: SessionCreatePayload,
+    opts?: { timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<RpcResult<SessionCreateResult>> {
+    return this.call<SessionCreateResult>("session/create", { request: payload }, opts);
   }
 
   /** prompt：客户端自铸 requestId（UUID），必填；缺省时 mintId 补上。 */
-  prompt(payload: PromptRequestInput): Promise<RpcResult<PromptResult>> {
+  prompt(
+    payload: PromptRequestInput,
+    opts?: { timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<RpcResult<PromptResult>> {
     const request: PromptPayload = { ...payload, requestId: payload.requestId ?? mintId() };
-    return this.call<PromptResult>("session/prompt", { request });
+    return this.call<PromptResult>("session/prompt", { request }, opts);
   }
 
   /** 分页历史（新契约）：address 为 {kind:"session", sessionId}，throughSeq 必填（-1 = 到尾）。 */
