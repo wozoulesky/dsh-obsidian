@@ -187,29 +187,45 @@ export class DshSettings {
   }
 }
 
+export type BoundedSaveOutcome =
+  | { status: "saved" }
+  | { status: "pending" }
+  | { status: "failed"; error: unknown };
+
 /**
- * 等待一次设置落盘最多 `maxWaitMs` 毫秒（异常不向外抛）：
- * - 健康磁盘（毫秒级）在落盘完成后返回；
- * - 若前序 `host.saveData` 长期或永久挂起，超时后放行内存主流程，后台 `writeChain` 仍严格按序保留最新快照。
+ * 等待一次设置落盘最多 `maxWaitMs` 毫秒（异常封装在返回值中，不产生未捕获拒绝）：
+ * - 落盘在窗口内成功 → `{ status: "saved" }`；
+ * - 落盘在窗口内明确抛错 → `{ status: "failed", error }`（调用方可据此提示失败并回滚）；
+ * - 前序 `host.saveData` 长期挂起超时 → `{ status: "pending" }`（放行内存主流程，后台 `writeChain` 继续串行写最新快照）。
  */
-export async function awaitSaveBounded(savePromise: Promise<unknown>, maxWaitMs = 100): Promise<void> {
-  const safe = savePromise.then(
-    () => undefined,
-    () => undefined
+export async function awaitSaveBounded(
+  savePromise: Promise<unknown>,
+  maxWaitMs = 100
+): Promise<BoundedSaveOutcome> {
+  let settledOutcome: BoundedSaveOutcome | null = null;
+  const tracked = savePromise.then(
+    (): BoundedSaveOutcome => {
+      settledOutcome = { status: "saved" };
+      return settledOutcome;
+    },
+    (error: unknown): BoundedSaveOutcome => {
+      settledOutcome = { status: "failed", error };
+      return settledOutcome;
+    }
   );
   if (maxWaitMs <= 0) {
     await Promise.resolve();
-    return;
+    return settledOutcome ?? { status: "pending" };
   }
-  await new Promise<void>((resolve) => {
+  return new Promise<BoundedSaveOutcome>((resolve) => {
     let done = false;
-    const finish = () => {
+    const finish = (outcome: BoundedSaveOutcome) => {
       if (done) return;
       done = true;
       clearTimer(timer);
-      resolve();
+      resolve(outcome);
     };
-    const timer = setTimer(finish, maxWaitMs);
-    void safe.then(finish);
+    const timer = setTimer(() => finish(settledOutcome ?? { status: "pending" }), maxWaitMs);
+    void tracked.then(finish);
   });
 }

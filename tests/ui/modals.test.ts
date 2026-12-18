@@ -1399,6 +1399,30 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
     expect(mockNotices.some((msg) => msg.includes("清空会话失败"))).toBe(true);
     expect(textarea.value).toBe("/clear");
 
+    // 同一连接下 /clear 写盘明确失败时，不得假报成功：回滚 inlineEditSessionId、不切会话、返还 /clear 并提示失败
+    mockNotices.length = 0;
+    manager.openSession.mockClear();
+    runtime.settings.values.inlineEditSessionId = "s-inline-old";
+    (runtime.settings.save as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("disk failed"));
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(manager.openSession).not.toHaveBeenCalled();
+    expect(mockNotices.some((msg) => msg.includes("清空会话失败") && msg.includes("disk failed"))).toBe(true);
+    expect(mockNotices).not.toContain(DEFAULT_STRINGS["chat.clearDone"]);
+    expect(runtime.settings.values.inlineEditSessionId).toBe("s-inline-old");
+    expect(textarea.value).toBe("/clear");
+
+    // 若前序写盘挂起超时（>100ms 而非抛错），仍放行切会话并提示清空完成（后台 writeChain 继续写最新快照）
+    mockNotices.length = 0;
+    manager.openSession.mockClear();
+    runtime.settings.values.inlineEditSessionId = "s-inline-old";
+    (runtime.settings.save as ReturnType<typeof vi.fn>).mockImplementationOnce(() => new Promise<void>(() => {}));
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(manager.openSession).toHaveBeenCalled();
+    expect(mockNotices).toContain(DEFAULT_STRINGS["chat.clearDone"]);
+    expect(runtime.settings.values.inlineEditSessionId).toBe("");
+
     // 头部「新建」按钮在新建途中遇连接切换也应给出取消提示
     let releaseHeaderNew!: (id: string) => void;
     manager.newSession.mockImplementationOnce(

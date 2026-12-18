@@ -736,7 +736,10 @@ export default class DshPlugin extends Plugin {
     this.activeConnectionSignature = this.connectionSignature(this.settings.dshUrl);
     this.connectionConfigEpoch += 1;
     this.syncReboundState(newUrl, { autoDiscovered: opts?.autoDiscovered });
-    await awaitSaveBounded(this.settings.save());
+    const saveOutcome = await awaitSaveBounded(this.settings.save());
+    if (saveOutcome.status === "failed") {
+      console.error("[dsh-bridge] 自动切换地址后保存设置失败:", saveOutcome.error);
+    }
     if (this.disposed) return;
     this.notifyConnectionListeners();
     if (opts?.notify) {

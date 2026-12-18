@@ -38,9 +38,11 @@ export class DshInputBox {
   private addBtn?: HTMLButtonElement;
   /** 已渲染的 chip 数量：为 0 且无待清理项时完全不碰 DOM（也避免无谓的 empty()）。 */
   private renderedChips = 0;
-  /** 发送失败时输入框已被用户键入新内容占用：暂存未发送草稿并提供一键恢复条，既不覆盖新输入也不丢旧草稿。 */
-  private stashedDraft: string | null = null;
+  /** 发送失败时输入框或附件栏已被新草稿占用：原子暂存未发送文本与图片批次，既不覆盖/污染新草稿也不丢旧内容与附件。 */
+  private stashedText: string | null = null;
+  private stashedImages: ReadyImage[] = [];
   private draftBarEl: HTMLElement | null = null;
+  private disposed = false;
   /** IME 组合输入中（compositionstart → true，compositionend → false）：此期间 Enter 归输入法。 */
   private composing = false;
 
@@ -86,6 +88,7 @@ export class DshInputBox {
 
   /** view 关闭时调用：取消挂起的联想查询、注销 vault 订阅并释放提及缓存与弹层。 */
   dispose(): void {
+    this.disposed = true;
     if (this.suggestTimer !== null) {
       clearTimer(this.suggestTimer);
       this.suggestTimer = null;
@@ -96,7 +99,8 @@ export class DshInputBox {
     this.mentionIndex.invalidate();
     this.pendingImages = [];
     this.renderChips(); // 同步清掉 chip（视图销毁前不留悬空 UI）
-    this.stashedDraft = null;
+    this.stashedText = null;
+    this.stashedImages = [];
     this.renderStashedDraft();
     this.closeSuggest();
   }
@@ -105,22 +109,65 @@ export class DshInputBox {
     this.textarea.focus();
   }
 
-  /** 当前暂存的未发送草稿（无则为 null）。 */
-  get unsentDraft(): string | null {
-    return this.stashedDraft;
+  private hasStashedDraft(): boolean {
+    return (this.stashedText !== null && this.stashedText.length > 0) || this.stashedImages.length > 0;
   }
 
-  /** 将暂存的未发送草稿合并回输入框（前置在当前新输入之前），并清除恢复条。 */
+  /** 当前暂存的未发送草稿文本（仅暂存图片时为空串，无任何暂存项时为 null）。 */
+  get unsentDraft(): string | null {
+    if (this.stashedText !== null && this.stashedText.length > 0) return this.stashedText;
+    return this.stashedImages.length > 0 ? "" : null;
+  }
+
+  /** 当前暂存的未发送草稿图片批次。 */
+  get unsentImages(): readonly ReadyImage[] {
+    return this.stashedImages;
+  }
+
+  /** 将暂存的未发送文本与图片合并回输入框（图片按当前 imageLimits 准入，溢出项继续保留在暂存区并提示）。 */
   restoreUnsentDraft(): void {
-    if (this.stashedDraft === null) return;
-    const draft = this.stashedDraft;
-    this.stashedDraft = null;
+    if (!this.hasStashedDraft()) return;
+    const draftText = this.stashedText ?? "";
+    const draftImages = this.stashedImages;
+    this.stashedText = null;
+    this.stashedImages = [];
+
+    if (draftText.length > 0) {
+      const current = this.textarea.value;
+      const merged = current.length > 0 ? `${draftText}\n${current}` : draftText;
+      this.textarea.value = merged;
+      this.textarea.selectionStart = merged.length;
+      this.textarea.setSelectionRange?.(merged.length, merged.length);
+    }
+
+    if (draftImages.length > 0) {
+      const limits = this.getView()?.imageLimits ?? FALLBACK_IMAGE_LIMITS;
+      const existing = [...this.pendingImages];
+      const acceptedDraft: ReadyImage[] = [];
+      const overflow: ReadyImage[] = [];
+      let firstRejection: ImageRejection | null = null;
+      for (const img of draftImages) {
+        const rejection = validateImage([...existing, ...acceptedDraft], img, limits);
+        if (rejection === null) {
+          acceptedDraft.push(img);
+        } else {
+          if (firstRejection === null) firstRejection = rejection;
+          overflow.push(img);
+        }
+      }
+      if (acceptedDraft.length > 0) {
+        this.pendingImages = [...acceptedDraft, ...existing];
+        this.renderChips();
+      }
+      if (overflow.length > 0) {
+        this.stashedImages = overflow;
+        if (firstRejection !== null) {
+          new Notice(this.rejectionText(firstRejection, limits));
+        }
+      }
+    }
+
     this.renderStashedDraft();
-    const current = this.textarea.value;
-    const merged = current.length > 0 ? `${draft}\n${current}` : draft;
-    this.textarea.value = merged;
-    this.textarea.selectionStart = merged.length;
-    this.textarea.setSelectionRange?.(merged.length, merged.length);
     this.textarea.focus();
   }
 
@@ -133,7 +180,7 @@ export class DshInputBox {
   refreshLanguage(): void {
     this.textarea.placeholder = this.runtime.i18n.t("input.placeholder");
     this.addBtn?.setText(this.runtime.i18n.t("input.attachImage"));
-    if (this.stashedDraft !== null) this.renderStashedDraft();
+    if (this.hasStashedDraft()) this.renderStashedDraft();
     this.refreshSuggest();
   }
 
@@ -238,25 +285,22 @@ export class DshInputBox {
       const text = rawText.trim();
       const sentImages = [...this.pendingImages];
       if (text.length === 0 && sentImages.length === 0) return;
+      // 提交瞬间独立认领本批文本与图片，避免重叠发送重复带图或彼此误清附件
       this.textarea.value = "";
-      this.closeSuggest();
-      const ok = await this.onSend(text, sentImages);
-      if (ok) {
-        // 仅清理本次实际提交的图片：在途期间用户新选的图片不得被误清
-        const sentSet = new Set(sentImages);
-        this.pendingImages = this.pendingImages.filter((img) => !sentSet.has(img));
+      if (sentImages.length > 0) {
+        this.pendingImages = [];
         this.renderChips();
-      } else if (rawText.length > 0) {
-        if (this.textarea.value.length === 0) {
-          // 仅在输入框仍为空时直接回填
-          this.textarea.value = rawText;
-          this.textarea.selectionStart = rawText.length;
-          this.textarea.setSelectionRange?.(rawText.length, rawText.length);
-        } else {
-          // 发送期间用户已键入新内容：不覆盖当前输入，将旧草稿暂存到可恢复草稿条，避免数据丢失
-          this.stashedDraft = this.stashedDraft !== null ? `${this.stashedDraft}\n${rawText}` : rawText;
-          this.renderStashedDraft();
-        }
+      }
+      this.closeSuggest();
+      let ok = false;
+      try {
+        ok = await this.onSend(text, sentImages);
+      } catch (err) {
+        console.error("[dsh-bridge] 发送回调异常:", err);
+        ok = false;
+      }
+      if (!this.disposed && !ok) {
+        this.recoverFailedSubmission(rawText, sentImages);
       }
       return;
     }
@@ -341,12 +385,47 @@ export class DshInputBox {
     this.textarea.focus();
   }
 
+  private recoverFailedSubmission(rawText: string, sentImages: ReadyImage[]): void {
+    const inputOccupied = this.textarea.value.length > 0 || this.pendingImages.length > 0;
+    if (!inputOccupied) {
+      if (rawText.length > 0) {
+        this.textarea.value = rawText;
+        this.textarea.selectionStart = rawText.length;
+        this.textarea.setSelectionRange?.(rawText.length, rawText.length);
+      }
+      if (sentImages.length > 0) {
+        this.pendingImages = [...sentImages];
+        this.renderChips();
+      }
+      return;
+    }
+    if (rawText.trim().length > 0) {
+      this.stashedText =
+        this.stashedText !== null && this.stashedText.length > 0
+          ? `${this.stashedText}\n${rawText}`
+          : rawText;
+    }
+    if (sentImages.length > 0) {
+      for (const img of sentImages) {
+        if (!this.stashedImages.includes(img)) {
+          this.stashedImages.push(img);
+        }
+      }
+    }
+    this.renderStashedDraft();
+  }
+
   private renderStashedDraft(): void {
     this.draftBarEl?.remove();
     this.draftBarEl = null;
-    if (this.stashedDraft === null) return;
-    const compact = this.stashedDraft.replace(/\s+/gu, " ").trim();
-    const preview = compact.length > 48 ? `${compact.slice(0, 48)}…` : compact;
+    if (!this.hasStashedDraft()) return;
+    const compact = (this.stashedText ?? "").replace(/\s+/gu, " ").trim();
+    const textPart = compact.length > 48 ? `${compact.slice(0, 48)}…` : compact;
+    const imgPart =
+      this.stashedImages.length > 0
+        ? this.runtime.i18n.t("chat.imageCount", { count: this.stashedImages.length })
+        : "";
+    const preview = textPart && imgPart ? `${textPart} (${imgPart})` : textPart || imgPart;
     const bar = this.container.createDiv({ cls: "dsh-unsent-draft-bar" });
     bar.createSpan({
       cls: "dsh-unsent-draft-text",
@@ -366,7 +445,8 @@ export class DshInputBox {
       attr: { type: "button" },
     });
     dismissBtn.addEventListener("click", () => {
-      this.stashedDraft = null;
+      this.stashedText = null;
+      this.stashedImages = [];
       this.renderStashedDraft();
     });
     this.draftBarEl = bar;

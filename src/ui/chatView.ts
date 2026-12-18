@@ -558,14 +558,28 @@ export class DshChatView extends ItemView {
       const id = await this.runtime.manager.newSession();
       if (this.closed) return false;
       if (this.currentConnectionToken() !== connectionToken) return cancelOnConnectionChange();
+      const prevInlineEditSessionId = this.runtime.settings.values.inlineEditSessionId;
       this.runtime.settings.values.inlineEditSessionId = "";
-      await awaitSaveBounded(this.runtime.settings.save());
+      const saveOutcome = await awaitSaveBounded(this.runtime.settings.save());
       if (this.closed) return false;
       if (this.currentConnectionToken() !== connectionToken) return cancelOnConnectionChange();
+      if (saveOutcome.status === "failed") {
+        if (this.runtime.settings.values.inlineEditSessionId === "") {
+          this.runtime.settings.values.inlineEditSessionId = prevInlineEditSessionId;
+        }
+        new Notice(formatDshActionError("chat.clearFailed", saveOutcome.error, this.translate));
+        return false;
+      }
       const opened = await this.openConversation(id);
       if (this.closed) return false;
       if (this.currentConnectionToken() !== connectionToken) return cancelOnConnectionChange();
-      if (!opened) return false;
+      if (!opened) {
+        if (prevInlineEditSessionId && this.runtime.settings.values.inlineEditSessionId === "") {
+          this.runtime.settings.values.inlineEditSessionId = prevInlineEditSessionId;
+          void awaitSaveBounded(this.runtime.settings.save());
+        }
+        return false;
+      }
       new Notice(this.runtime.i18n.t("chat.clearDone"));
       return true;
     } catch (err) {

@@ -11,7 +11,7 @@
  * 用假计时器（vi.useFakeTimers）驱动，避免真实 setTimeout 的抖动。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_SETTINGS, DshSettings } from "../src/settings";
+import { awaitSaveBounded, DEFAULT_SETTINGS, DshSettings } from "../src/settings";
 
 function makeSettings(loaded: Record<string, unknown> = {}) {
   const writes: unknown[] = [];
@@ -196,5 +196,32 @@ describe("DshSettings.saveDebounced / flush / save", () => {
     expect(writes).toHaveLength(2);
     expect(writes[0]).toMatchObject({ dshUrl: "http://old:3080", inlineEditSessionId: "s-old" });
     expect(writes[1]).toMatchObject({ dshUrl: "https://new:8443", inlineEditSessionId: "" });
+  });
+});
+
+describe("awaitSaveBounded", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("区分窗口内成功（saved）、明确失败（failed）与超时后转后台（pending）", async () => {
+    vi.useFakeTimers();
+
+    await expect(awaitSaveBounded(Promise.resolve(), 100)).resolves.toEqual({ status: "saved" });
+
+    const boom = new Error("disk read-only");
+    await expect(awaitSaveBounded(Promise.reject(boom), 100)).resolves.toEqual({ status: "failed", error: boom });
+
+    let rejectLate!: (err: unknown) => void;
+    const hung = new Promise<void>((_, reject) => {
+      rejectLate = reject;
+    });
+    const pendingPromise = awaitSaveBounded(hung, 50);
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(pendingPromise).resolves.toEqual({ status: "pending" });
+
+    // 迟到的拒绝应被静默吸收，不得触发未捕获拒绝
+    rejectLate(new Error("late failure"));
+    await Promise.resolve();
   });
 });

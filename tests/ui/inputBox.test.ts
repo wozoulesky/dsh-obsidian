@@ -541,18 +541,143 @@ describe("图片附件（TASK-030）", () => {
     await flush();
     textarea.type("第一批");
     textarea.pressEnter();
+    expect(chips.children).toHaveLength(0); // 提交瞬间即独立认领并清空当前待发区
 
     // 在途发送尚未返回前，用户又附加了 b.png
     pickMock.mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "BBBB", byteLength: 4 } });
     attachBtn.dispatch("click");
     await flush();
-    expect(chips.children).toHaveLength(2);
+    expect(chips.children).toHaveLength(1);
 
     resolveSend(true);
     await flush();
     expect(sent[0].images).toEqual([expect.objectContaining({ path: "a.png" })]);
     expect(chips.children).toHaveLength(1);
     expect(chips.children[0].children[0].text).toContain("b.png");
+  });
+
+  it("重叠发送矩阵：各在途批次独占图片、失败批次按空闲/占用状态完整恢复文字与附件", async () => {
+    // 1. 第一条带图 a.png 在途时发第二条无图 msg2：msg2 不得重复携带 a.png；第一条成功第二条失败后只恢复 msg2
+    {
+      const resolvers: Array<(ok: boolean) => void> = [];
+      const sent: Array<{ text: string; images: unknown[] }> = [];
+      const { textarea, chips, attachBtn } = attachSetup(undefined, (text, images) => {
+        sent.push({ text, images });
+        return new Promise<boolean>((resolve) => {
+          resolvers.push(resolve);
+        });
+      });
+
+      pickMock.mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 1 } });
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("msg1");
+      textarea.pressEnter();
+
+      textarea.type("msg2");
+      textarea.pressEnter();
+
+      expect(sent[0]).toEqual({ text: "msg1", images: [expect.objectContaining({ path: "a.png" })] });
+      expect(sent[1]).toEqual({ text: "msg2", images: [] });
+
+      resolvers[0](true);
+      resolvers[1](false);
+      await flush();
+      expect(textarea.value).toBe("msg2");
+      expect(chips.children).toHaveLength(0);
+    }
+
+    // 2. msg1(a.png) 与 msg2(b.png) 并发，msg1 成功而 msg2 失败：仅恢复 msg2 与 b.png
+    {
+      const resolvers: Array<(ok: boolean) => void> = [];
+      const sent: Array<{ text: string; images: unknown[] }> = [];
+      const { textarea, chips, attachBtn } = attachSetup(undefined, (text, images) => {
+        sent.push({ text, images });
+        return new Promise<boolean>((resolve) => {
+          resolvers.push(resolve);
+        });
+      });
+
+      pickMock.mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 1 } });
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("msg1");
+      textarea.pressEnter();
+
+      pickMock.mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "B", byteLength: 1 } });
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("msg2");
+      textarea.pressEnter();
+
+      expect(sent[0].images).toEqual([expect.objectContaining({ path: "a.png" })]);
+      expect(sent[1].images).toEqual([expect.objectContaining({ path: "b.png" })]);
+
+      resolvers[0](true);
+      resolvers[1](false);
+      await flush();
+      expect(textarea.value).toBe("msg2");
+      expect(chips.children).toHaveLength(1);
+      expect(chips.children[0].children[0].text).toContain("b.png");
+    }
+
+    // 3. msg1(a.png) 在途期间用户键入新草稿，msg1 失败后 a.png 不串味并随恢复条一并还原
+    {
+      let resolveSend!: (ok: boolean) => void;
+      const { box, container, textarea, chips, attachBtn } = attachSetup(
+        undefined,
+        () => new Promise<boolean>((resolve) => (resolveSend = resolve))
+      );
+
+      pickMock.mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 1 } });
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("msg1");
+      textarea.pressEnter();
+
+      textarea.type("草稿2");
+      resolveSend(false);
+      await flush();
+
+      expect(textarea.value).toBe("草稿2");
+      expect(chips.children).toHaveLength(0);
+      expect(box.unsentDraft).toBe("msg1");
+      expect(box.unsentImages).toEqual([expect.objectContaining({ path: "a.png" })]);
+
+      container.children[2].children[1].dispatch("click");
+      expect(textarea.value).toBe("msg1\n草稿2");
+      expect(chips.children).toHaveLength(1);
+      expect(chips.children[0].children[0].text).toContain("a.png");
+      expect(box.unsentDraft).toBeNull();
+      expect(box.unsentImages).toHaveLength(0);
+    }
+
+    // 4. 纯图片发送失败时用户已输入新文字：图片进暂存条，恢复时保留新文字并还原图片 chip
+    {
+      let resolveSend!: (ok: boolean) => void;
+      const { box, container, textarea, chips, attachBtn } = attachSetup(
+        undefined,
+        () => new Promise<boolean>((resolve) => (resolveSend = resolve))
+      );
+
+      pickMock.mockResolvedValueOnce({ ok: true, image: { path: "only.png", mediaType: "image/png", data: "O", byteLength: 1 } });
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.pressEnter();
+
+      textarea.type("新文字");
+      resolveSend(false);
+      await flush();
+
+      expect(textarea.value).toBe("新文字");
+      expect(box.unsentDraft).toBe("");
+      expect(box.unsentImages).toEqual([expect.objectContaining({ path: "only.png" })]);
+
+      container.children[2].children[1].dispatch("click");
+      expect(textarea.value).toBe("新文字");
+      expect(chips.children).toHaveLength(1);
+      expect(chips.children[0].children[0].text).toContain("only.png");
+    }
   });
 
   it("只有图片没有文本也能发送（正文为空串，由 content 组装层决定不发空文本块）", async () => {
