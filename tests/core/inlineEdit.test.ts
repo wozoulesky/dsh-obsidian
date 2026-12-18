@@ -483,4 +483,96 @@ describe("InlineEditService 跨服/连接代次隔离", () => {
       vi.useRealTimers();
     }
   });
+
+  it("waitForTurnEnd 掉流恢复首次遇空流失败后，下一轮询继续重建并成功接收编辑结果", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const makeStream = () => {
+        const q: Array<IteratorResult<SessionFollowFrame>> = [];
+        const w: Array<() => void> = [];
+        let closed = false;
+        let failed: unknown = null;
+        return {
+          push: (f: SessionFollowFrame) => {
+            if (closed) return;
+            q.push({ done: false, value: f });
+            for (const r of w.splice(0)) r();
+          },
+          end: () => {
+            closed = true;
+            for (const r of w.splice(0)) r();
+          },
+          fail: (e: unknown) => {
+            failed = e;
+            for (const r of w.splice(0)) r();
+          },
+          iterable: {
+            [Symbol.asyncIterator]: (): AsyncIterator<SessionFollowFrame> => ({
+              next: () =>
+                new Promise((resolve, reject) => {
+                  const take = () => {
+                    if (q.length > 0) return resolve(q.shift()!);
+                    if (failed) return reject(failed);
+                    if (closed) return resolve({ done: true, value: undefined as never });
+                    w.push(take);
+                  };
+                  take();
+                }),
+              return: async () => {
+                closed = true;
+                for (const r of w.splice(0)) r();
+                return { done: true, value: undefined as never };
+              },
+            }),
+          },
+        };
+      };
+
+      const streams: Array<ReturnType<typeof makeStream>> = [];
+      const client = {
+        openStream: async () => {
+          const s = makeStream();
+          streams.push(s);
+          return s.iterable;
+        },
+        prompt: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
+      } as unknown as DshClient;
+      const store = new SessionStore();
+      const settings = { values: { historyPageSize: 20, inlineEditSessionId: "s-in", inlineEditTimeoutSec: 30 }, save: async () => {} } as unknown as DshSettings;
+      const manager = new SessionManager({ client, store, vaultPath: "/vault", settings, t: (k) => k });
+      const svc = new InlineEditService({ manager, store, settings });
+
+      const editPromise = svc.edit("原文", "notes/r.md", "润色");
+      await vi.waitFor(() => expect(streams).toHaveLength(1));
+      streams[0].push({ type: "snapshot", header: { version: 1, id: "s-in", createdAt: 1 }, cursor: 1, records: [], hasMore: false, projections: { asOfSeq: 1, values: {} } });
+      await vi.waitFor(() => expect(streams).toHaveLength(2));
+      streams[1].push({ type: "snapshot", header: { version: 1, id: "s-in", createdAt: 1 }, cursor: 1, records: [], hasMore: false, projections: { asOfSeq: 1, values: {} } });
+      await vi.waitFor(() => expect((client.prompt as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1));
+
+      // 第 2 条流断线，且第 1 次恢复拿到空流（end）-> hasActiveFollow 变 false
+      streams[1].fail(new Error("transient drop"));
+      await vi.waitFor(() => expect(streams).toHaveLength(3));
+      streams[2].end();
+
+      // 下一轮询重建第 4 条流并下发完成结果
+      await vi.advanceTimersByTimeAsync(600);
+      await vi.waitFor(() => expect(streams).toHaveLength(4));
+      streams[3].push({
+        type: "snapshot",
+        header: { version: 1, id: "s-in", createdAt: 1 },
+        cursor: 4,
+        records: [
+          { type: "event", event: { type: "turn/start", seq: 2, time: 2, data: { turn: 1 } } },
+          { type: "event", event: { type: "assistant/message", seq: 3, time: 3, data: { turn: 1, step: 1, message: { id: "m-rec", role: "assistant", content: [{ type: "text", text: "重建后成功" }], source: { kind: "model", provider: "p", model: "m" } } } } },
+          { type: "event", event: { type: "turn/end", seq: 4, time: 4, data: { turn: 1, reason: { kind: "completed" } } } },
+        ],
+        hasMore: false,
+        projections: { asOfSeq: 4, values: {} },
+      });
+
+      await expect(editPromise).resolves.toBe("重建后成功");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -1254,4 +1254,89 @@ describe("SessionManager.refresh 代次竞态防护", () => {
     expect(store.getView("s-b")?.title).toBe("会话 B2");
     expect(store.getView("s-inline")?.title).toBe("内联");
   });
+
+  it("并发 resyncSession 合并（含前景升级为内联）、无效首帧清理 followControllers 及先结束内联后切换完成时回收", async () => {
+    // 1) 同会话并发 resyncSession（inline + non-inline）：仅开一条底层流，互不取消，双双返回 ok
+    {
+      const streams: Array<ReturnType<typeof makeStream<SessionFollowFrame>>> = [];
+      const { manager } = makeManager({
+        openStream: async () => {
+          const s = makeStream<SessionFollowFrame>();
+          streams.push(s);
+          return s.iterator;
+        },
+      });
+      manager.currentId = "s-a";
+      const rInline = manager.resyncSession("s-a", { inline: true });
+      const rFg = manager.resyncSession("s-a");
+      expect(streams).toHaveLength(1);
+
+      streams[0].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+      await expect(Promise.all([rInline, rFg])).resolves.toEqual(["ok", "ok"]);
+      expect(manager.hasActiveFollow("s-a")).toBe(true);
+
+      // 反向顺序：普通 resync 先发、内联 resync 随后加入并升级标记，即使此时开始 openSession('s-b') 也不误中止 s-a
+      const rFg2 = manager.resyncSession("s-a");
+      const rInline2 = manager.resyncSession("s-a", { inline: true });
+      expect(streams).toHaveLength(2);
+      const openB = manager.openSession("s-b");
+      expect(streams).toHaveLength(3);
+
+      streams[1].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 2 } }));
+      await expect(Promise.all([rFg2, rInline2])).resolves.toEqual(["ok", "ok"]);
+      streams[2].push(snapshot({ header: { version: 1, id: "s-b", createdAt: 3 } }));
+      await openB;
+    }
+
+    // 2) 首帧为空或非 snapshot 时返回 failed 且清理句柄（hasActiveFollow 必须为 false）
+    {
+      const ended = makeStream<SessionFollowFrame>();
+      const wrongFrame = makeStream<SessionFollowFrame>();
+      let n = 0;
+      const { manager } = makeManager({
+        openStream: async () => {
+          n += 1;
+          return (n === 1 ? ended : wrongFrame).iterator;
+        },
+      });
+      const pEnd = manager.resyncSession("s-bad");
+      ended.end();
+      await expect(pEnd).resolves.toBe("failed");
+      expect(manager.hasActiveFollow("s-bad")).toBe(false);
+
+      const pWrong = manager.resyncSession("s-bad");
+      wrongFrame.push(eventFrame(1));
+      await expect(pWrong).resolves.toBe("failed");
+      expect(manager.hasActiveFollow("s-bad")).toBe(false);
+    }
+
+    // 3) 内联编辑在 openSession('s-b') 完成前提前结束：立即回收 A 流，B 随后正常接管
+    {
+      const streamA = makeStream<SessionFollowFrame>();
+      const streamB = makeStream<SessionFollowFrame>();
+      const { manager } = makeManager({
+        openStream: async (_ep, args) => {
+          const sid = (args as { request?: { address?: { sessionId?: string } } })?.request?.address?.sessionId;
+          return (sid === "s-a" ? streamA : streamB).iterator;
+        },
+      });
+      const openA = manager.openSession("s-a");
+      streamA.push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+      await openA;
+
+      manager.setActiveInlineSession("s-a");
+      const openB = manager.openSession("s-b");
+      expect(manager.hasActiveFollow("s-a")).toBe(true);
+
+      // 编辑在 s-b 尚在等待首帧时先结束：A 不是目标前台 s-b，必须立即回收
+      manager.setActiveInlineSession(undefined);
+      expect(manager.hasActiveFollow("s-a")).toBe(false);
+
+      streamB.push(snapshot({ header: { version: 1, id: "s-b", createdAt: 2 } }));
+      await openB;
+      expect(manager.currentId).toBe("s-b");
+      expect(manager.hasActiveFollow("s-a")).toBe(false);
+      expect(manager.hasActiveFollow("s-b")).toBe(true);
+    }
+  });
 });

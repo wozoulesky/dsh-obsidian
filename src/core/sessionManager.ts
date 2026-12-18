@@ -137,6 +137,7 @@ export class SessionManager {
     this.resetCapabilities();
     this.openEpoch += 1;
     this.activeOpen = null;
+    this.inFlightResyncs.clear();
     this.sessionFollowEpoch.clear();
     this.activeInlineSessionId = undefined;
     this.abortAllFollows();
@@ -250,6 +251,16 @@ export class SessionManager {
   private followControllers = new Map<string, AbortController>();
   /** 每个会话独立的 follow 代次：防止滞后 resync 与新 openSession / 新 resync 互相覆盖。 */
   private sessionFollowEpoch = new Map<string, number>();
+  /** 同会话同能力代次下的在途重同步任务，避免并发重同步互相中止。 */
+  private inFlightResyncs = new Map<
+    string,
+    {
+      readonly capabilityEpoch: number;
+      readonly controller: AbortController;
+      inline: boolean;
+      readonly promise: Promise<"ok" | "not-found" | "failed">;
+    }
+  >();
 
   private nextSessionFollowEpoch(sessionId: string): number {
     const next = (this.sessionFollowEpoch.get(sessionId) ?? 0) + 1;
@@ -262,19 +273,17 @@ export class SessionManager {
   }
 
   hasActiveFollow(sessionId: string | undefined): boolean {
-    return sessionId !== undefined && this.followControllers.has(sessionId);
+    if (sessionId === undefined) return false;
+    const controller = this.followControllers.get(sessionId);
+    return controller !== undefined && !controller.signal.aborted;
   }
 
-  /** 标记当前正在执行内联编辑的会话，避免切换前台会话时误断其结果事件流；结束时若非前台会话则回收后台流。 */
+  /** 标记当前正在执行内联编辑的会话，避免切换前台会话时误断其结果事件流；结束时若非新/旧目标前台会话则立即回收后台流。 */
   setActiveInlineSession(sessionId: string | undefined): void {
     const prev = this.activeInlineSessionId;
     this.activeInlineSessionId = sessionId;
-    if (
-      prev &&
-      prev !== sessionId &&
-      prev !== this.currentId &&
-      prev !== this.activeOpen?.sessionId
-    ) {
+    const targetForeground = this.activeOpen ? this.activeOpen.sessionId : this.currentId;
+    if (prev && prev !== sessionId && prev !== targetForeground) {
       this.abortFollow(prev);
     }
   }
@@ -295,23 +304,32 @@ export class SessionManager {
     return { hadPending: true, succeeded: last.succeeded };
   }
 
+  /** 中止并按控制器身份清理对应会话 follow 句柄，防止失效控制器残留在映射中。 */
+  private releaseFollowController(sessionId: string, controller: AbortController): void {
+    controller.abort();
+    if (this.followControllers.get(sessionId) === controller) {
+      this.followControllers.delete(sessionId);
+    }
+  }
+
   /** 中止指定会话的活跃 follow。 */
   private abortFollow(sessionId: string): void {
     const old = this.followControllers.get(sessionId);
     if (old) {
-      old.abort();
-      this.followControllers.delete(sessionId);
+      this.releaseFollowController(sessionId, old);
     }
   }
 
   /** 切换当前会话：中止除在途内联编辑外的前台 follow（防泄漏，同时保护并行内联编辑接收结果）。 */
   private abortForegroundFollows(nextSessionId: string): void {
     for (const [id, controller] of Array.from(this.followControllers.entries())) {
-      if (id === this.activeInlineSessionId && id !== nextSessionId) {
+      if (
+        id !== nextSessionId &&
+        (id === this.activeInlineSessionId || this.inFlightResyncs.get(id)?.inline === true)
+      ) {
         continue;
       }
-      controller.abort();
-      this.followControllers.delete(id);
+      this.releaseFollowController(id, controller);
     }
   }
 
@@ -389,17 +407,18 @@ export class SessionManager {
     try {
       const { iterator, first } = await this.openFollowSeeded(sessionId, controller.signal, { activate: true });
       if (epoch !== this.openEpoch || this.sessionFollowEpoch.get(sessionId) !== followEpoch) {
-        controller.abort();
+        this.releaseFollowController(sessionId, controller);
         void iterator.return?.().catch(() => undefined); // 驱动物理层 cancel（终审 M-4 收口）
         return; // 竞态守卫：期间已切换到其他会话或服务端切换
       }
       this.deps.store.dropView(sessionId); // 重建干净视图再播种
       if (controller.signal.aborted) {
-        controller.abort();
+        this.releaseFollowController(sessionId, controller);
         void iterator.return?.().catch(() => undefined); // 丢弃路径收口：驱动 cancel，避免 inbox 残留至断线
         return;
       }
       if (first.done) {
+        void iterator.return?.().catch(() => undefined);
         throw new SessionError(
           SESSION_ERROR_CODES.followEndedBeforeFirstFrame,
           "DSH follow stream ended before the first frame"
@@ -408,21 +427,22 @@ export class SessionManager {
       const frame = first.value;
       if (frame.type !== "snapshot") {
         // 协议违约：首帧必须是 snapshot（服务端保证），否则后续折叠无基线
-        controller.abort();
+        void iterator.return?.().catch(() => undefined);
         throw new SessionError(
           SESSION_ERROR_CODES.followFirstFrameNotSnapshot,
           "DSH follow stream first frame is not a snapshot"
         );
       }
+      const prevCurrentId = this.currentId;
       this.currentId = sessionId;
+      if (prevCurrentId && prevCurrentId !== sessionId && prevCurrentId !== this.activeInlineSessionId) {
+        this.abortFollow(prevCurrentId);
+      }
       this.deps.store.applyFollowSnapshot(sessionId, frame);
       this.consumeFollow(sessionId, controller, iterator);
       succeeded = true;
     } catch (err) {
-      controller.abort();
-      if (this.followControllers.get(sessionId) === controller) {
-        this.followControllers.delete(sessionId);
-      }
+      this.releaseFollowController(sessionId, controller);
       if (epoch === this.openEpoch) throw err; // 本代仍是最新：错误抛给调用方（chatView Notice）
     } finally {
       if (this.activeOpen?.epoch === epoch) {
@@ -465,87 +485,160 @@ export class SessionManager {
     })();
   }
 
-  /** 重连后重新拉取尾页并重建视图（用于 current 会话与内联编辑会话）；不取消在途 openSession，同服找不到时清理失效状态。 */
-  async resyncSession(sessionId: string, opts?: { inline?: boolean }): Promise<"ok" | "not-found" | "failed"> {
-    const inlineId = this.deps.settings.values.inlineEditSessionId;
-    const isInlineSession =
-      opts?.inline === true ||
-      this.activeInlineSessionId === sessionId ||
-      (Boolean(inlineId) && sessionId === inlineId && (this.currentId !== sessionId || this.activeOpen !== null));
+  /** 同会话并发重同步入口的同步检查：若已有有效在途重同步则返回合并 Promise，无则同步返回 null 以便零微任务窗口抢占登记。 */
+  private findJoinableResync(
+    sessionId: string,
+    isInline: boolean
+  ): Promise<"ok" | "not-found" | "failed"> | null {
+    const existing = this.inFlightResyncs.get(sessionId);
+    if (!existing || existing.capabilityEpoch !== this.capabilityEpoch || existing.controller.signal.aborted) {
+      return null;
+    }
+    if (isInline) {
+      existing.inline = true;
+    }
+    return existing.promise.then((shared) => {
+      if (shared !== "failed") return shared;
+      return this.hasActiveFollow(sessionId) ? "ok" : "failed";
+    });
+  }
+
+  private async waitOpenThenResync(
+    sessionId: string,
+    computeIsInline: () => boolean
+  ): Promise<"ok" | "not-found" | "failed"> {
+    const pending = await this.waitForPendingOpen();
+    if (this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
+      return "ok";
+    }
+    const raced = this.findJoinableResync(sessionId, computeIsInline());
+    if (raced) return raced;
+    return this.startSingleResync(sessionId, computeIsInline);
+  }
+
+  /** 重连后重新拉取尾页并重建视图（用于 current 会话与内联编辑会话）；合并同会话并发重同步并清理失败句柄。 */
+  resyncSession(sessionId: string, opts?: { inline?: boolean }): Promise<"ok" | "not-found" | "failed"> {
+    const computeIsInline = (): boolean => {
+      const inlineId = this.deps.settings.values.inlineEditSessionId;
+      return (
+        opts?.inline === true ||
+        this.activeInlineSessionId === sessionId ||
+        (Boolean(inlineId) && sessionId === inlineId && (this.currentId !== sessionId || this.activeOpen !== null))
+      );
+    };
+    const joinPromise = this.findJoinableResync(sessionId, computeIsInline());
+    if (joinPromise) {
+      return joinPromise;
+    }
     if (this.activeOpen?.sessionId === sessionId) {
-      if (!isInlineSession) {
-        return "failed";
+      if (!computeIsInline()) {
+        return Promise.resolve("failed");
       }
-      const pending = await this.waitForPendingOpen();
-      if (this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
-        return "ok";
-      }
+      return this.waitOpenThenResync(sessionId, computeIsInline);
     }
-    if (!isInlineSession && (this.activeOpen !== null || (this.currentId !== undefined && this.currentId !== sessionId))) {
-      return "failed";
+    return this.startSingleResync(sessionId, computeIsInline);
+  }
+
+  private startSingleResync(
+    sessionId: string,
+    computeIsInline: () => boolean
+  ): Promise<"ok" | "not-found" | "failed"> {
+    const entryInline = computeIsInline();
+    if (!entryInline && (this.activeOpen !== null || (this.currentId !== undefined && this.currentId !== sessionId))) {
+      return Promise.resolve("failed");
     }
+
     const followEpoch = this.nextSessionFollowEpoch(sessionId);
     this.abortFollow(sessionId);
     // 重连前正在流式、且已有内容的文本（用于判定它是否被服务端丢弃）
     const streamedText = this.streamingTextOf(sessionId);
     const controller = new AbortController();
     this.followControllers.set(sessionId, controller);
-    try {
-      const { iterator, first } = await this.openFollowSeeded(sessionId, controller.signal, { activate: true });
-      if (
-        controller.signal.aborted ||
-        this.sessionFollowEpoch.get(sessionId) !== followEpoch ||
-        (!isInlineSession && (this.activeOpen !== null || (this.currentId !== undefined && this.currentId !== sessionId)))
-      ) {
-        controller.abort();
-        void iterator.return?.().catch(() => undefined);
-        if (isInlineSession && this.activeOpen?.sessionId === sessionId) {
-          const pending = await this.waitForPendingOpen();
-          if (this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
-            return "ok";
+
+    let resolveShared!: (res: "ok" | "not-found" | "failed") => void;
+    const sharedPromise = new Promise<"ok" | "not-found" | "failed">((r) => {
+      resolveShared = r;
+    });
+    const entry = {
+      capabilityEpoch: this.capabilityEpoch,
+      controller,
+      inline: entryInline,
+      promise: sharedPromise,
+    };
+    this.inFlightResyncs.set(sessionId, entry);
+    const isEffectiveInline = (): boolean => entry.inline || computeIsInline();
+
+    return (async () => {
+      let outcome: "ok" | "not-found" | "failed" = "failed";
+      try {
+        const { iterator, first } = await this.openFollowSeeded(sessionId, controller.signal, { activate: true });
+        const effectiveInline = isEffectiveInline();
+        if (
+          controller.signal.aborted ||
+          this.sessionFollowEpoch.get(sessionId) !== followEpoch ||
+          (!effectiveInline && (this.activeOpen !== null || (this.currentId !== undefined && this.currentId !== sessionId)))
+        ) {
+          this.releaseFollowController(sessionId, controller);
+          void iterator.return?.().catch(() => undefined);
+          if (effectiveInline && this.activeOpen?.sessionId === sessionId) {
+            const pending = await this.waitForPendingOpen();
+            if (this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
+              outcome = "ok";
+              return outcome;
+            }
           }
+          outcome = "failed";
+          return outcome;
         }
-        return "failed";
-      }
-      if (first.done || first.value.type !== "snapshot") {
-        controller.abort();
-        return "failed"; // 服务端暂不可用/协议异常时静默放弃，下一次重连会重试（视图未被改动，内容不丢）
-      }
-      this.deps.store.dropView(sessionId);
-      this.deps.store.applyFollowSnapshot(sessionId, first.value);
-      this.notifyIfStreamedTextLost(sessionId, streamedText);
-      this.consumeFollow(sessionId, controller, iterator);
-      return "ok";
-    } catch (err) {
-      const wasAborted = controller.signal.aborted;
-      controller.abort();
-      if (this.followControllers.get(sessionId) === controller) {
-        this.followControllers.delete(sessionId);
-      }
-      if (wasAborted && isInlineSession && this.activeOpen?.sessionId === sessionId) {
-        const pending = await this.waitForPendingOpen();
-        if (this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
-          return "ok";
-        }
-      }
-      if (
-        !wasAborted &&
-        this.sessionFollowEpoch.get(sessionId) === followEpoch &&
-        err instanceof RemoteStreamError &&
-        err.code === "session/not-found"
-      ) {
-        if (this.currentId === sessionId) {
-          this.currentId = undefined;
-        }
-        if (this.deps.settings.values.inlineEditSessionId === sessionId) {
-          this.deps.settings.values.inlineEditSessionId = "";
-          void this.deps.settings.save().catch(() => undefined);
+        if (first.done || first.value.type !== "snapshot") {
+          this.releaseFollowController(sessionId, controller);
+          void iterator.return?.().catch(() => undefined);
+          outcome = "failed"; // 服务端暂不可用/协议异常时清除失败句柄并静默放弃，允许下一次恢复重试
+          return outcome;
         }
         this.deps.store.dropView(sessionId);
-        return "not-found";
+        this.deps.store.applyFollowSnapshot(sessionId, first.value);
+        this.notifyIfStreamedTextLost(sessionId, streamedText);
+        this.consumeFollow(sessionId, controller, iterator);
+        outcome = "ok";
+        return outcome;
+      } catch (err) {
+        const wasAborted = controller.signal.aborted;
+        this.releaseFollowController(sessionId, controller);
+        const effectiveInline = isEffectiveInline();
+        if (wasAborted && effectiveInline && this.activeOpen?.sessionId === sessionId) {
+          const pending = await this.waitForPendingOpen();
+          if (this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
+            outcome = "ok";
+            return outcome;
+          }
+        }
+        if (
+          !wasAborted &&
+          this.sessionFollowEpoch.get(sessionId) === followEpoch &&
+          err instanceof RemoteStreamError &&
+          err.code === "session/not-found"
+        ) {
+          if (this.currentId === sessionId) {
+            this.currentId = undefined;
+          }
+          if (this.deps.settings.values.inlineEditSessionId === sessionId) {
+            this.deps.settings.values.inlineEditSessionId = "";
+            void this.deps.settings.save().catch(() => undefined);
+          }
+          this.deps.store.dropView(sessionId);
+          outcome = "not-found";
+          return outcome;
+        }
+        outcome = "failed";
+        return outcome;
+      } finally {
+        if (this.inFlightResyncs.get(sessionId) === entry) {
+          this.inFlightResyncs.delete(sessionId);
+        }
+        resolveShared(outcome);
       }
-      return "failed";
-    }
+    })();
   }
 
   /** 当前是否有一个正在流式、且已产出文本的 assistant 节点；返回其文本（无则空串）。 */

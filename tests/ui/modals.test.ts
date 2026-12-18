@@ -1273,6 +1273,15 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
     expect(manager.currentId).toBe("s1");
     expect(select.value).toBe("s1");
 
+    // 正常切换使 currentId === "s2" 后，必须加载 "s2" 的命令清单
+    select.value = "s2";
+    select.dispatch("change");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(manager.currentId).toBe("s2");
+    expect(manager.loadCommands).toHaveBeenCalledTimes(1);
+    expect(manager.loadCommands).toHaveBeenCalledWith("s2");
+    expect(select.value).toBe("s2");
+
     await view.onClose();
   });
 });

@@ -1618,7 +1618,8 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     }
   });
 
-  it("inlineEditSessionId 与旧 currentId 重合时：openSession('s-b') 与重连交错完成后仍补齐原内联会话重同步", async () => {
+  it("inlineEditSessionId 与旧 currentId 重合时：openSession('s-b') 与重连交错完成后仍补齐原内联会话流并收到编辑结果", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const plugin = new DshPlugin(null as never, null as never);
     try {
       vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
@@ -1631,28 +1632,61 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
 
       let releaseSB!: () => void;
       const sbGate = new Promise<void>((r) => (releaseSB = r));
-      vi.spyOn(plugin.runtime.client, "openStream").mockImplementationOnce(async () => ({
-        async *[Symbol.asyncIterator]() {
-          await sbGate;
-          yield {
-            type: "snapshot",
-            header: { version: 1, id: "s-b", createdAt: 2 },
-            cursor: 0,
-            records: [],
-            hasMore: false,
-            projections: { asOfSeq: 1, values: { title: "会话 B" } },
+      let restoredFollowWaiter: ((frame: unknown) => void) | null = null;
+      const origOpenStream = plugin.runtime.client.openStream.bind(plugin.runtime.client);
+      vi.spyOn(plugin.runtime.client, "prompt").mockResolvedValue({ ok: true, value: { accepted: true } });
+      vi.spyOn(plugin.runtime.client, "openStream").mockImplementation(async (ep, args, signal) => {
+        if (ep !== "session/follow") {
+          return origOpenStream(ep, args, signal);
+        }
+        const sid = (args as { request?: { address?: { sessionId?: string } } })?.request?.address?.sessionId;
+        if (sid === "s-b") {
+          return {
+            async *[Symbol.asyncIterator]() {
+              await sbGate;
+              yield {
+                type: "snapshot",
+                header: { version: 1, id: "s-b", createdAt: 2 },
+                cursor: 0,
+                records: [],
+                hasMore: false,
+                projections: { asOfSeq: 1, values: { title: "会话 B" } },
+              };
+              await new Promise<void>(() => {});
+            },
           };
-          await new Promise<void>(() => {});
-        },
-      }));
+        }
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: "snapshot",
+              header: { version: 1, id: "s-a", createdAt: 1 },
+              cursor: 0,
+              records: [],
+              hasMore: false,
+              projections: { asOfSeq: 1, values: { title: "会话 A" } },
+            };
+            while (!signal?.aborted) {
+              const frame = await new Promise<unknown>((resolve) => {
+                restoredFollowWaiter = resolve;
+                signal?.addEventListener("abort", () => resolve(null), { once: true });
+              });
+              if (signal?.aborted || frame === null) return;
+              yield frame;
+            }
+          },
+        };
+      });
       const resyncSpy = vi.spyOn(plugin.runtime.manager, "resyncSession");
 
+      // 1) 启动 s-b 打开（中止了旧 A 前台流），同时开启 s-a 的内联编辑（保持 activeInlineSessionId='s-a' 且 A 流重建），再触发重连
       const openB = plugin.runtime.manager.openSession("s-b");
       await flush();
+      const editPromise = plugin.runtime.inlineEdit.edit("原文", "notes/x.md", "润色");
+      await vi.waitFor(() => expect(plugin.runtime.manager.hasActiveFollow("s-a")).toBe(true));
+
       state.muxInstances[0].onState?.("connected");
       await flush();
-      // 刚连上时 inlineId === currentId("s-a")，不抢跑；也不取消 s-b
-      expect(resyncSpy).not.toHaveBeenCalled();
 
       releaseSB();
       await openB;
@@ -1660,9 +1694,38 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       await flush();
 
       expect(plugin.runtime.manager.currentId).toBe("s-b");
-      expect(resyncSpy).toHaveBeenCalledTimes(1);
       expect(resyncSpy).toHaveBeenCalledWith("s-a", { inline: true });
+      await vi.waitFor(() => expect(plugin.runtime.manager.hasActiveFollow("s-a")).toBe(true));
+      await vi.waitFor(() => expect(restoredFollowWaiter).not.toBeNull());
+
+      // 2) s-b 成为 currentId 后，A 的恢复内联流仍存活并收到完整编辑事件 -> edit() 成功返回
+      const pushInline = (frame: unknown) => {
+        const w = restoredFollowWaiter;
+        restoredFollowWaiter = null;
+        w?.(frame);
+      };
+      pushInline({ type: "event", event: { type: "turn/start", seq: 2, time: 2, data: { turn: 1 } } });
+      await vi.waitFor(() => expect(restoredFollowWaiter).not.toBeNull());
+      pushInline({
+        type: "event",
+        event: {
+          type: "assistant/message",
+          seq: 3,
+          time: 3,
+          data: {
+            turn: 1,
+            step: 1,
+            message: { id: "m-main-inline", role: "assistant", content: [{ type: "text", text: "重连恢复结果" }], source: { kind: "model", provider: "p", model: "m" } },
+          },
+        },
+      });
+      await vi.waitFor(() => expect(restoredFollowWaiter).not.toBeNull());
+      pushInline({ type: "event", event: { type: "turn/end", seq: 4, time: 4, data: { turn: 1, reason: { kind: "completed" } } } });
+
+      await vi.advanceTimersByTimeAsync(600);
+      await expect(editPromise).resolves.toBe("重连恢复结果");
     } finally {
+      vi.useRealTimers();
       plugin.onunload();
     }
   });
