@@ -1,5 +1,13 @@
 import { filterCommandSuggestions, matchSuggestToken, mergeCommandSuggestions } from "./prompts";
-import { FALLBACK_IMAGE_LIMITS, formatBytes, validateImage, type ImageRejection, type ReadyImage } from "./imageAttach";
+import {
+  FALLBACK_IMAGE_LIMITS,
+  formatBytes,
+  formatImageRejection,
+  validateImage,
+  validateImageBatch,
+  type ImageRejection,
+  type ReadyImage,
+} from "./imageAttach";
 import { pickVaultImage } from "./imagePicker";
 import { MentionIndex } from "./mentionIndex";
 import { Notice } from "obsidian";
@@ -116,21 +124,6 @@ export class DshInputBox {
     return this.getView()?.imageLimits ?? FALLBACK_IMAGE_LIMITS;
   }
 
-  /** 按顺序模拟将整批图片加入 existing，全部通过返回 null，任一超限返回首个拒绝原因。 */
-  private validateImageBatch(
-    existing: readonly ReadyImage[],
-    batch: readonly ReadyImage[],
-    limits: ImageAttachmentLimits
-  ): ImageRejection | null {
-    const simulated = [...existing];
-    for (const img of batch) {
-      const rejection = validateImage(simulated, img, limits);
-      if (rejection !== null) return rejection;
-      simulated.push(img);
-    }
-    return null;
-  }
-
   private hasStashedDraft(): boolean {
     return this.stashedBatches.length > 0;
   }
@@ -169,7 +162,7 @@ export class DshInputBox {
       }
       const rejection =
         batch.images.length > 0
-          ? this.validateImageBatch(workingImages, batch.images, limits)
+          ? validateImageBatch(workingImages, batch.images, limits)
           : null;
       if (rejection !== null) {
         blockedRejection = rejection;
@@ -201,7 +194,7 @@ export class DshInputBox {
     this.stashedBatches = remainingBatches;
     this.renderStashedDraft();
     if (blockedRejection !== null) {
-      new Notice(this.rejectionText(blockedRejection, limits));
+      new Notice(formatImageRejection(blockedRejection, limits, (k, p) => this.runtime.i18n.t(k, p)));
     }
     this.textarea.focus();
   }
@@ -242,24 +235,11 @@ export class DshInputBox {
     const limits = this.currentImageLimits();
     const rejection = validateImage(this.pendingImages, result.image, limits);
     if (rejection !== null) {
-      new Notice(this.rejectionText(rejection, limits));
+      new Notice(formatImageRejection(rejection, limits, (k, p) => this.runtime.i18n.t(k, p)));
       return;
     }
     this.pendingImages.push(result.image);
     this.renderChips();
-  }
-
-  private rejectionText(rejection: ImageRejection, limits: ImageAttachmentLimits): string {
-    switch (rejection) {
-      case "tooMany":
-        return this.runtime.i18n.t("input.imageTooMany", { count: limits.maxImagesPerMessage });
-      case "tooLarge":
-        return this.runtime.i18n.t("input.imageTooLarge", { size: formatBytes(limits.maxImageBytes) });
-      case "totalTooLarge":
-        return this.runtime.i18n.t("input.imageTotalTooLarge", { size: formatBytes(limits.maxMessageImageBytes) });
-      default:
-        return this.runtime.i18n.t("input.imageUnsupportedType", { types: limits.mediaTypes.join(", ") });
-    }
   }
 
   /** 重绘 chip（数量未变且无残留时不碰 DOM）。 */
@@ -322,9 +302,9 @@ export class DshInputBox {
       if (text.length === 0 && sentImages.length === 0) return;
       if (sentImages.length > 0) {
         const limits = this.currentImageLimits();
-        const rejection = this.validateImageBatch([], sentImages, limits);
+        const rejection = validateImageBatch([], sentImages, limits);
         if (rejection !== null) {
-          new Notice(this.rejectionText(rejection, limits));
+          new Notice(formatImageRejection(rejection, limits, (k, p) => this.runtime.i18n.t(k, p)));
           return;
         }
       }
@@ -360,7 +340,11 @@ export class DshInputBox {
     view.plan.pending = true; // 本地乐观标记；服务端 rc.6 不推送 plan 状态帧，不能依赖投影回执
     const ok = await this.onSend(target ? "/plan" : "/plan off", []);
     if (ok) {
-      this.onPlanToggle(target); // 发送成功即显示切换结果，避免「切换中」永久卡住
+      view.plan.active = target;
+      view.plan.pending = false;
+      if (this.getView() === view) {
+        this.onPlanToggle(target); // 仅仍在当前会话时刷新该会话界面，避免跨会话串台
+      }
     } else {
       view.plan.pending = false; // 失败回滚（onSend 内已提示）
     }
@@ -433,7 +417,7 @@ export class DshInputBox {
     const limits = this.currentImageLimits();
     const directRejection =
       !inputOccupied && sentImages.length > 0
-        ? this.validateImageBatch([], sentImages, limits)
+        ? validateImageBatch([], sentImages, limits)
         : null;
 
     if (!inputOccupied && directRejection === null) {
@@ -456,9 +440,6 @@ export class DshInputBox {
         images: [...sentImages],
       });
       this.renderStashedDraft();
-    }
-    if (directRejection !== null) {
-      new Notice(this.rejectionText(directRejection, limits));
     }
   }
 

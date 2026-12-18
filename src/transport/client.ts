@@ -481,7 +481,6 @@ export class DshClient {
           throw err;
         }
       }
-      if (isSuperseded()) throwSuperseded("DSH connection rebound after response arrived");
     } finally {
       if (callTimer !== undefined) clearTimer(callTimer);
       if (onCallAbort) callController.signal.removeEventListener("abort", onCallAbort);

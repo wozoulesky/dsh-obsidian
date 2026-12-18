@@ -93,6 +93,39 @@ export function validateImage(
   return null;
 }
 
+/** 按顺序校验整批图片是否全部满足 `imageLimits`；全部通过返回 null，否则返回首个拒绝原因。 */
+export function validateImageBatch(
+  existing: readonly ImageSize[],
+  batch: readonly ImageSize[],
+  limits: ImageAttachmentLimits
+): ImageRejection | null {
+  const simulated: ImageSize[] = [...existing];
+  for (const image of batch) {
+    const rejection = validateImage(simulated, image, limits);
+    if (rejection !== null) return rejection;
+    simulated.push(image);
+  }
+  return null;
+}
+
+/** 将图片准入拒绝原因格式化为用户可见的本地化提示文案。 */
+export function formatImageRejection(
+  rejection: ImageRejection,
+  limits: ImageAttachmentLimits,
+  t: (key: string, params?: Record<string, string | number>) => string
+): string {
+  switch (rejection) {
+    case "tooMany":
+      return t("input.imageTooMany", { count: limits.maxImagesPerMessage });
+    case "tooLarge":
+      return t("input.imageTooLarge", { size: formatBytes(limits.maxImageBytes) });
+    case "totalTooLarge":
+      return t("input.imageTotalTooLarge", { size: formatBytes(limits.maxMessageImageBytes) });
+    default:
+      return t("input.imageUnsupportedType", { types: limits.mediaTypes.join(", ") });
+  }
+}
+
 /** 原始字节 → base64（不含 data URL 前缀；线上 `data` 字段就是这个形态）。 */
 export function encodeBase64(bytes: ArrayBuffer): string {
   return Buffer.from(bytes).toString("base64");

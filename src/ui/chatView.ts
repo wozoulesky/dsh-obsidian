@@ -15,7 +15,14 @@ import {
   syncEffortSelect,
   syncModelSelect,
 } from "./modelSelect";
-import { buildPromptContent, toCommandAttachments, type ReadyImage } from "./imageAttach";
+import {
+  buildPromptContent,
+  FALLBACK_IMAGE_LIMITS,
+  formatImageRejection,
+  toCommandAttachments,
+  validateImageBatch,
+  type ReadyImage,
+} from "./imageAttach";
 import { formatDshActionError } from "../core/diagnose";
 import { describeConnectionBanner, describeEmptyState } from "./emptyState";
 import { classifyCommandResult } from "../core/commands";
@@ -29,7 +36,7 @@ import type { DshRuntime } from "../main";
 import type { MuxState } from "../transport/muxStream";
 import type { SessionView, ViewNode } from "../core/eventFold";
 import type { PendingApproval, PendingQuestion } from "../core/approvalCenter";
-import type { AskUserQuestionAnswerItem, CommandDescriptor, GoalProjection, ModelCatalog } from "../transport/types";
+import type { AskUserQuestionAnswerItem, CommandDescriptor, GoalProjection, ImageAttachmentLimits, ModelCatalog } from "../transport/types";
 
 export const VIEW_TYPE_DSH_CHAT = "dsh-chat";
 
@@ -434,6 +441,10 @@ export class DshChatView extends ItemView {
     return this.sendPrompt(sessionId, text, images, connectionToken);
   }
 
+  private targetSessionImageLimits(sessionId: string): ImageAttachmentLimits {
+    return this.runtime.store.getView(sessionId)?.imageLimits ?? FALLBACK_IMAGE_LIMITS;
+  }
+
   /** 执行斜杠命令；返回 `not-a-command` 表示服务端不认识这行（调用方回退为普通 prompt）。 */
   private async runCommandLine(
     sessionId: string,
@@ -446,30 +457,42 @@ export class DshChatView extends ItemView {
       if (!this.closed) new Notice(this.runtime.i18n.t("chat.connectionChanged"));
       return "failed";
     }
+    if (images.length > 0) {
+      const limits = this.targetSessionImageLimits(sessionId);
+      const rejection = validateImageBatch([], images, limits);
+      if (rejection !== null) {
+        if (!this.closed) new Notice(formatImageRejection(rejection, limits, this.translate));
+        return "failed";
+      }
+    }
     try {
       // 附件随命令提交：`/goal`、`/plan` 声明了 input.attachments（真机实测），
       // 不收附件的命令由 host 明确报错——插件不猜。
       const res = await this.runtime.manager.runCommand(sessionId, line, toCommandAttachments(images));
-      if (this.closed || this.currentConnectionToken() !== connectionToken) {
-        if (!this.closed) new Notice(this.runtime.i18n.t("chat.connectionChanged"));
-        return "failed";
-      }
       const outcome = classifyCommandResult(res);
-      if (outcome === "fallback") return "not-a-command"; // 词法成立但名字未注册：按普通消息处理
+      if (outcome === "fallback") {
+        // 服务端未命中任何命令：若期间连接已变，send() 会阻断回退到新连接 prompt
+        return "not-a-command";
+      }
       if (outcome === "failed") {
-        if (!res.ok) new Notice(this.formatRpcError("chat.commandSendFailed", res.error));
-        else if (res.value !== undefined && res.value.result.kind === "error") {
-          // 命令存在但执行失败：提示失败原因，**不**把命令行当正文重发
-          new Notice(this.runtime.i18n.t("chat.commandFailed", { name, text: res.value.result.text }));
+        if (!this.closed) {
+          if (!res.ok) new Notice(this.formatRpcError("chat.commandSendFailed", res.error));
+          else if (res.value !== undefined && res.value.result.kind === "error") {
+            // 命令存在但执行失败：提示失败原因，**不**把命令行当正文重发
+            new Notice(this.runtime.i18n.t("chat.commandFailed", { name, text: res.value.result.text }));
+          }
         }
         return "failed";
       }
+      // 服务端已确定执行该命令并传回成功响应：即便期间连接重绑也应确认已执行，避免恢复草稿导致重复执行
       const resultText = res.ok && res.value !== undefined ? res.value.result.text : undefined;
-      new Notice(
-        resultText === undefined
-          ? this.runtime.i18n.t("chat.commandDone", { name })
-          : this.runtime.i18n.t("chat.commandDoneWithText", { name, text: truncate(resultText, 200) })
-      );
+      if (!this.closed) {
+        new Notice(
+          resultText === undefined
+            ? this.runtime.i18n.t("chat.commandDone", { name })
+            : this.runtime.i18n.t("chat.commandDoneWithText", { name, text: truncate(resultText, 200) })
+        );
+      }
       return "ok";
     } catch (err) {
       if (!this.closed) {
@@ -514,14 +537,19 @@ export class DshChatView extends ItemView {
         }
         return false;
       }
-      const content = buildPromptContent(resolved, images);
-      if (isConnectionStale()) {
-        clearPendingPlan();
-        if (!this.closed) {
-          new Notice(this.runtime.i18n.t("chat.connectionChanged"));
+      // 异步解析 @提及 期间目标会话的 imageLimits 投影可能变严：实际发包前再针对目标会话复核一次
+      if (images.length > 0) {
+        const limits = this.targetSessionImageLimits(sessionId);
+        const rejection = validateImageBatch([], images, limits);
+        if (rejection !== null) {
+          clearPendingPlan();
+          if (!this.closed) {
+            new Notice(formatImageRejection(rejection, limits, this.translate));
+          }
+          return false;
         }
-        return false;
       }
+      const content = buildPromptContent(resolved, images);
       const res = await this.runtime.manager.promptContent(sessionId, content, "queue");
       if (!res.ok) {
         if (!this.closed) {

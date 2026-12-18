@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApprovalModal, DshChatView, QuestionModal } from "../../src/ui/chatView";
 import { DEFAULT_STRINGS, I18n } from "../../src/i18n";
 import { SessionStore } from "../../src/core/store";
+import { FALLBACK_IMAGE_LIMITS, type ReadyImage } from "../../src/ui/imageAttach";
 import type { DshRuntime } from "../../src/main";
 import type { MuxState } from "../../src/transport/muxStream";
 import type { PendingApproval, PendingQuestion } from "../../src/core/approvalCenter";
@@ -1289,7 +1290,7 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
   });
 
   it("发送含 @file: 消息或未注册斜杠命令回退普通消息期间若连接切换（connectionEpoch / baseUrl 变更），取消向新服务端发送笔记正文、提示用户并回填输入框草稿", async () => {
-    const { view, manager, runtime, pluginApp } = createChatViewHarness({
+    const { view, manager, runtime, pluginApp, store } = createChatViewHarness({
       sessions: [{ sessionId: "s-server-a", updatedAt: 1 }],
       currentId: "s-server-a",
     });
@@ -1443,6 +1444,99 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
 
     expect(manager.openSession).not.toHaveBeenCalled();
     expect(mockNotices).toContain(DEFAULT_STRINGS["chat.actionCancelledByConnectionChange"]);
+
+    // Case E: 已提交且服务端已返回成功结果时遇到连接切换（如 /goal 或 prompt 响应返回前刚重绑），
+    // 不得假报失败并恢复草稿导致用户重试重复执行；但“未命中命令(fallback)”仍必须阻断向新连接发 prompt
+    let releaseGoal!: (res: RpcResult<{ result: { kind: "success"; text: string } }>) => void;
+    manager.runCommand.mockImplementationOnce(
+      () => new Promise<RpcResult<{ result: { kind: "success"; text: string } }>>((resolve) => (releaseGoal = resolve))
+    );
+    mockNotices.length = 0;
+    textarea.value = "/goal 完成测试";
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(10);
+
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 6;
+    releaseGoal({ ok: true, value: { result: { kind: "success", text: "created" } } });
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(textarea.value).toBe("");
+    expect((view.contentEl as unknown as MockElement).findByClass("dsh-unsent-draft-bar")).toHaveLength(0);
+    expect(mockNotices).not.toContain(DEFAULT_STRINGS["chat.connectionChanged"]);
+    expect(mockNotices.some((msg) => msg.includes("/goal") && msg.includes("已执行"))).toBe(true);
+
+    let releasePrompt!: (res: RpcResult<{ accepted: true }>) => void;
+    manager.promptContent.mockImplementationOnce(
+      () => new Promise<RpcResult<{ accepted: true }>>((resolve) => (releasePrompt = resolve))
+    );
+    mockNotices.length = 0;
+    textarea.value = "已执行的普通消息";
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(10);
+
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 7;
+    releasePrompt({ ok: true, value: { accepted: true } });
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(textarea.value).toBe("");
+    expect((view.contentEl as unknown as MockElement).findByClass("dsh-unsent-draft-bar")).toHaveLength(0);
+    expect(mockNotices).not.toContain(DEFAULT_STRINGS["chat.connectionChanged"]);
+
+    // Case F: Enter 提交时通过 imageLimits 校验，但在异步读取 @file: 期间目标会话的 imageLimits 变严（2→1），
+    // 实际发包前必须针对目标会话最新限制拦截，不调用 promptContent、只提示一次，并完整保留文本与全部图片
+    const targetSessionId = manager.currentId!;
+    store.applyFollowSnapshot(targetSessionId, {
+      type: "snapshot",
+      header: { version: 1, id: targetSessionId, createdAt: 1 },
+      cursor: 1,
+      records: [],
+      hasMore: false,
+      projections: {
+        asOfSeq: 1,
+        values: {
+          title: "图片限制测试",
+          imageLimits: { ...FALLBACK_IMAGE_LIMITS, maxImagesPerMessage: 2 },
+        },
+      },
+    });
+    const inputInternal = (
+      view as unknown as { input: { pendingImages: ReadyImage[]; renderChips(): void; unsentDraft: string | null; unsentImages: readonly ReadyImage[] } }
+    ).input;
+    const imgA: ReadyImage = { path: "a.png", mediaType: "image/png", data: "AAAA", byteLength: 10 };
+    const imgB: ReadyImage = { path: "b.png", mediaType: "image/png", data: "BBBB", byteLength: 10 };
+    inputInternal.pendingImages = [imgA, imgB];
+    inputInternal.renderChips();
+
+    let releaseImageNote!: (text: string) => void;
+    pluginApp.vault.cachedRead.mockImplementationOnce(
+      () => new Promise<string>((resolve) => (releaseImageNote = resolve))
+    );
+    manager.promptContent.mockClear();
+    mockNotices.length = 0;
+
+    textarea.value = "请看图 @file:notes/secret.md";
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(manager.promptContent).not.toHaveBeenCalled();
+
+    // 异步读文件期间目标会话限制收紧为最多 1 张
+    store.applyControlFrame({
+      type: "projection",
+      sessionId: targetSessionId,
+      seq: 2,
+      key: "imageLimits",
+      value: { ...FALLBACK_IMAGE_LIMITS, maxImagesPerMessage: 1 },
+    });
+    releaseImageNote("笔记内容");
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(manager.promptContent).not.toHaveBeenCalled();
+    const limitNotices = mockNotices.filter((msg) => msg === "一次最多发送 1 张图片");
+    expect(limitNotices).toHaveLength(1);
+    expect(textarea.value).toBe("");
+    expect(inputInternal.pendingImages).toHaveLength(0);
+    expect(inputInternal.unsentDraft).toBe("请看图 @file:notes/secret.md");
+    expect(inputInternal.unsentImages).toEqual([imgA, imgB]);
 
     await view.onClose();
   });

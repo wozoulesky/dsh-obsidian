@@ -930,6 +930,77 @@ describe("DshClient.rebindBaseUrl（换端口需同时换 auth）", () => {
     }
   });
 
+  it("call() 请求已发出且旧服已返回完整结果期间遇到 rebindBaseUrl：保留已执行响应结果，不假报失败导致上层重复执行", async () => {
+    let hitSrvA!: () => void;
+    const hitSrvAPromise = new Promise<void>((r) => (hitSrvA = r));
+    let releaseSrvA!: () => void;
+    const callsA: string[] = [];
+    const callsB: string[] = [];
+
+    const srvA = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { rpcId: string; method: string };
+        callsA.push(parsed.method);
+        hitSrvA();
+        releaseSrvA = () => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              type: "server-response",
+              rpcId: parsed.rpcId,
+              result: { ok: true, value: { result: { kind: "success", text: "executed-once" } } },
+            })
+          );
+        };
+      });
+    });
+    const srvB = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { rpcId: string; method: string };
+        callsB.push(parsed.method);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            type: "server-response",
+            rpcId: parsed.rpcId,
+            result: { ok: true, value: { items: [] } },
+          })
+        );
+      });
+    });
+    await new Promise<void>((r) => srvA.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => srvB.listen(0, "127.0.0.1", r));
+    const urlA = `http://127.0.0.1:${(srvA.address() as { port: number }).port}`;
+    const urlB = `http://127.0.0.1:${(srvB.address() as { port: number }).port}`;
+    const fakeStream = { rebindBaseUrl: vi.fn(), reconnectAfterAuthRotation: vi.fn() } as unknown as RemoteMuxTransport;
+
+    try {
+      const client = new DshClient({ baseUrl: urlA, cookieHeader: async () => "cA", streamTransport: fakeStream });
+      const cmdPromise = client.executeCommand("s1", "/goal create test", []);
+      await hitSrvAPromise;
+
+      // 响应到达前重绑到 srvB：已经落盘执行的 srvA 响应必须保留并返回 ok，不再抛错触发上层重试
+      client.rebindBaseUrl(urlB, async () => "cB");
+      releaseSrvA();
+
+      const cmdRes = await cmdPromise;
+      expect(cmdRes).toEqual({ ok: true, value: { result: { kind: "success", text: "executed-once" } } });
+      expect(callsA).toEqual(["commands/execute"]);
+      expect(callsB).toEqual([]);
+
+      // 新请求正常走 srvB
+      expect((await client.list()).ok).toBe(true);
+      expect(callsB).toEqual(["session/list"]);
+    } finally {
+      await new Promise<void>((r) => srvA.close(() => r()));
+      await new Promise<void>((r) => srvB.close(() => r()));
+    }
+  });
+
   it("modelCatalog() 探测或缓存复用期间遇到 rebindBaseUrl：丢弃旧服滞后 200 响应并中止，切换后仅拉取新服目录", async () => {
     const mkCatalogSrv = (modelId: string, holdFirst = false) => {
       let releaseHeld: (() => void) | null = null;

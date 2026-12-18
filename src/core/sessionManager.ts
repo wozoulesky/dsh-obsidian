@@ -108,6 +108,8 @@ export class SessionManager {
   private refreshEpoch = 0;
   /** 服务端能力与命令缓存代次：resetCapabilities() 时递增，供视图使旧服务模型目录失效。 */
   private capabilityEpoch = 0;
+  /** 跨服务端切换代次：resetForServerSwitch() 时递增，防止旧服滞后分页写回新服空白视图。 */
+  private serverScopeEpoch = 0;
   /** 命令清单拉取序号：防止并发/跨重连响应乱序覆盖最新缓存。 */
   private commandLoadSeq = 0;
   private latestCommandSeq = new Map<string, number>();
@@ -151,6 +153,7 @@ export class SessionManager {
   /** 跨服务端切换时重置会话列表、当前会话、持久化内联会话 ID 与视图缓存，避免新服务复用旧服务残留会话。 */
   resetForServerSwitch(): void {
     this.resetCapabilities();
+    this.serverScopeEpoch += 1;
     this.openEpoch += 1;
     const prevOpen = this.activeOpen;
     this.activeOpen = null;
@@ -237,16 +240,19 @@ export class SessionManager {
 
   /** 创建 cwd=vault 的新会话。 */
   async newSession(opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<string> {
+    const scopeEpoch = this.serverScopeEpoch;
     const res = opts
       ? await this.client.create({ cwd: this.deps.vaultPath }, opts)
       : await this.client.create({ cwd: this.deps.vaultPath });
     if (!res.ok) throw new Error(res.error.message);
-    if (opts?.signal || opts?.timeoutMs !== undefined) {
-      if (!opts.signal?.aborted) {
-        void this.refresh().catch(() => undefined);
+    if (this.serverScopeEpoch === scopeEpoch) {
+      if (opts?.signal || opts?.timeoutMs !== undefined) {
+        if (!opts.signal?.aborted) {
+          void this.refresh().catch(() => undefined);
+        }
+      } else {
+        await this.refresh().catch(() => undefined); // 创建已成功，列表刷新失败不阻塞
       }
-    } else {
-      await this.refresh().catch(() => undefined); // 创建已成功，列表刷新失败不阻塞
     }
     return res.value.sessionId;
   }
@@ -852,6 +858,7 @@ export class SessionManager {
 
   /** 加载更早一页；返回是否还有更早内容。 */
   async loadOlder(sessionId: string): Promise<boolean> {
+    const scopeEpoch = this.serverScopeEpoch;
     const view = this.deps.store.ensureView(sessionId);
     // 新契约 page：throughSeq 必填（窗口尾 cursor，恒 ≤ 服务端 log 尾）；beforeSeq 为窗口最小 seq，
     // host 取严格早于 beforeSeq 的更早页。throughSeq:-1 恒空页，勿用。
@@ -863,6 +870,9 @@ export class SessionManager {
       beforeSeq,
       maxMessages: this.deps.settings.values.historyPageSize,
     });
+    if (this.serverScopeEpoch !== scopeEpoch) {
+      return this.deps.store.getView(sessionId)?.hasMore ?? false;
+    }
     if (!res.ok) throw new Error(res.error.message);
     this.deps.store.prependHistory(sessionId, expandHistoryRecords(res.value.records), res.value.hasMore);
     return res.value.hasMore;
