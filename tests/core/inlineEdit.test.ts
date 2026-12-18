@@ -6,7 +6,7 @@ import { SessionManager } from "../../src/core/sessionManager";
 import { DshClient, TransportFailure } from "../../src/transport/client";
 import type { RemoteMuxTransport } from "../../src/transport/muxStream";
 import type { SessionFollowFrame } from "../../src/transport/types";
-import type { DshSettings } from "../../src/settings";
+import { DshSettings } from "../../src/settings";
 import { DEFAULT_STRINGS } from "../../src/i18n";
 
 describe("renderInlineEditPrompt", () => {
@@ -850,6 +850,137 @@ describe("InlineEditService 跨服/连接代次隔离", () => {
       }
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("settings.save() 挂起期间切换连接（resetForServerSwitch / mock epoch++）立即以 connectionChanged 拒绝并释放 busy，且迟到旧写入不覆盖新设置", async () => {
+    // Part A: 真实 SessionManager + 真实 DshSettings（延迟的第一次 saveData 不得覆写切服后的新设置）
+    {
+      let diskData: Record<string, unknown> = { dshUrl: "http://old-host:3080" };
+      let saveCall = 0;
+      let firstStarted!: () => void;
+      const firstStartedPromise = new Promise<void>((r) => (firstStarted = r));
+      let releaseFirstWrite!: () => void;
+      const firstWriteGate = new Promise<void>((r) => (releaseFirstWrite = r));
+      const settings = new DshSettings({
+        loadData: async () => diskData,
+        saveData: async (data) => {
+          saveCall += 1;
+          if (saveCall === 1) {
+            firstStarted();
+            await firstWriteGate;
+          }
+          diskData = { ...(data as Record<string, unknown>) };
+        },
+      });
+      await settings.load();
+
+      let nextId = 0;
+      let releaseTurnEvents!: () => void;
+      const turnEventsGate = new Promise<void>((r) => (releaseTurnEvents = r));
+      const client = {
+        create: vi.fn(async () => ({ ok: true as const, value: { sessionId: nextId++ === 0 ? "s-old" : "s-new" } })),
+        list: vi.fn(async () => ({ ok: true as const, value: { items: [] } })),
+        openStream: vi.fn(async () => ({
+          async *[Symbol.asyncIterator](): AsyncIterator<SessionFollowFrame> {
+            yield {
+              type: "snapshot",
+              header: { version: 1, id: "s-new", createdAt: 1 },
+              cursor: 1,
+              records: [],
+              hasMore: false,
+              projections: { asOfSeq: 1, values: {} },
+            };
+            await turnEventsGate;
+            yield { type: "event", event: { type: "turn/start", seq: 2, time: 2, data: { turn: 1 } } };
+            yield {
+              type: "event",
+              event: {
+                type: "assistant/message",
+                seq: 3,
+                time: 3,
+                data: {
+                  turn: 1,
+                  step: 1,
+                  message: {
+                    id: "m-new",
+                    role: "assistant",
+                    content: [{ type: "text", text: "新服编辑完成" }],
+                    source: { kind: "model", provider: "p", model: "m" },
+                  },
+                },
+              },
+            };
+            yield { type: "event", event: { type: "turn/end", seq: 4, time: 4, data: { turn: 1, reason: { kind: "completed" } } } };
+            await new Promise<void>(() => {});
+          },
+        })),
+        prompt: vi.fn(async () => {
+          releaseTurnEvents();
+          return { ok: true as const, value: { accepted: true as const } };
+        }),
+      } as unknown as DshClient;
+
+      const store = new SessionStore();
+      const manager = new SessionManager({ client, store, vaultPath: "/vault", settings, t: (k) => k });
+      const svc = new InlineEditService({ manager, store, settings });
+
+      const edit1 = svc.edit("旧原文", "notes/switch.md", "润色");
+      await firstStartedPromise;
+
+      // 写盘挂起期间切换服务器并保存新设置：edit1 必须在 0ms 立即中止（不等 180s 超时）
+      manager.resetForServerSwitch();
+      settings.values.dshUrl = "https://new-host:8443";
+      settings.values.inlineEditSessionId = "";
+      const switchSave = settings.save();
+
+      await expect(edit1).rejects.toThrow(DEFAULT_STRINGS["inline.connectionChanged"]);
+
+      // 释放迟到的第一次磁盘写入，验证串行队列确保新服设置不被旧快照覆盖，且后续新编辑不被 busy 锁死
+      releaseFirstWrite();
+      await switchSave;
+      expect(diskData.dshUrl).toBe("https://new-host:8443");
+      expect(diskData.inlineEditSessionId).toBe("");
+
+      await expect(svc.edit("新原文", "notes/switch.md", "润色")).resolves.toBe("新服编辑完成");
+      expect(diskData.dshUrl).toBe("https://new-host:8443");
+      expect(diskData.inlineEditSessionId).toBe("s-new");
+    }
+
+    // Part B: 精简 mock manager（无 onConnectionEpochChange，直接递增 connectionEpoch）在 settings.save() 永久挂起时仍快速释放 busy
+    {
+      let saveStarted!: () => void;
+      const started = new Promise<void>((r) => (saveStarted = r));
+      const store = new SessionStore();
+      const settings = {
+        values: { inlineEditSessionId: "", inlineEditTimeoutSec: 30 },
+        save: vi.fn(() => {
+          saveStarted();
+          return new Promise<void>(() => {});
+        }),
+      } as unknown as DshSettings;
+      const manager = {
+        connectionEpoch: 0,
+        exists: vi.fn(async () => false),
+        newSession: vi.fn(async () => "s-mock"),
+        setActiveInlineSession: vi.fn(),
+        resyncSession: vi.fn(async () => "ok" as const),
+      };
+      const svc = new InlineEditService({
+        manager: manager as unknown as SessionManager,
+        store,
+        settings,
+      });
+
+      const edit1 = svc.edit("选区", "notes/mock.md", "润色");
+      await started;
+      manager.connectionEpoch += 1;
+      await expect(edit1).rejects.toThrow(DEFAULT_STRINGS["inline.connectionChanged"]);
+
+      // 确认 busy 已释放（第二次调用立即进入并按新代次退出，不会报 inline.busy）
+      const second = svc.edit("选区", "notes/mock.md", "润色");
+      manager.connectionEpoch += 1;
+      await expect(second).rejects.toThrow(DEFAULT_STRINGS["inline.connectionChanged"]);
     }
   });
 });

@@ -157,4 +157,44 @@ describe("DshSettings.saveDebounced / flush / save", () => {
     expect(writes).toHaveLength(1);
     expect(writes[0]).toMatchObject({ dshUrl: "http://failed" });
   });
+
+  it("慢速旧 save() 在途期间若修改设置并再次 save()，严格串行落盘且磁盘最终态必为最新设置", async () => {
+    vi.useRealTimers();
+    const writes: Array<Record<string, unknown>> = [];
+    let releaseFirst!: () => void;
+    let firstStarted!: () => void;
+    const firstStartedPromise = new Promise<void>((r) => (firstStarted = r));
+    let callCount = 0;
+    const settings = new DshSettings({
+      loadData: async () => ({}),
+      saveData: async (data) => {
+        callCount += 1;
+        if (callCount === 1) {
+          firstStarted();
+          await new Promise<void>((r) => (releaseFirst = r));
+        }
+        writes.push({ ...(data as Record<string, unknown>) });
+      },
+    });
+
+    settings.values.dshUrl = "http://old:3080";
+    settings.values.inlineEditSessionId = "s-old";
+    const firstSave = settings.save();
+    await firstStartedPromise;
+
+    // 第一次写入尚未完成时切换服务器并保存最新设置
+    settings.values.dshUrl = "https://new:8443";
+    settings.values.inlineEditSessionId = "";
+    const secondSave = settings.save();
+    await Promise.resolve();
+    expect(callCount).toBe(1); // 严格串行：第二次写入排队等待第一次完成后再读最新快照
+    expect(writes).toHaveLength(0);
+
+    releaseFirst();
+    await Promise.all([firstSave, secondSave]);
+    expect(callCount).toBe(2);
+    expect(writes).toHaveLength(2);
+    expect(writes[0]).toMatchObject({ dshUrl: "http://old:3080", inlineEditSessionId: "s-old" });
+    expect(writes[1]).toMatchObject({ dshUrl: "https://new:8443", inlineEditSessionId: "" });
+  });
 });

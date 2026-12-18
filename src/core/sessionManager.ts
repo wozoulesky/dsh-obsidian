@@ -111,9 +111,18 @@ export class SessionManager {
   /** 命令清单拉取序号：防止并发/跨重连响应乱序覆盖最新缓存。 */
   private commandLoadSeq = 0;
   private latestCommandSeq = new Map<string, number>();
+  private connectionChangeListeners = new Set<() => void>();
 
   get connectionEpoch(): number {
     return this.capabilityEpoch;
+  }
+
+  /** 订阅连接/服务端能力代次变更（resetCapabilities / resetForServerSwitch 时同步触发，供在途任务立即中止）。 */
+  onConnectionEpochChange(listener: () => void): () => void {
+    this.connectionChangeListeners.add(listener);
+    return () => {
+      this.connectionChangeListeners.delete(listener);
+    };
   }
 
   /** 使已缓存的斜杠命令清单与在途拉取序号整体失效（物理重连或配置重绑时调用）。 */
@@ -130,6 +139,13 @@ export class SessionManager {
     this.refreshEpoch += 1;
     this.capabilityEpoch += 1;
     this.invalidateCommands();
+    for (const listener of Array.from(this.connectionChangeListeners)) {
+      try {
+        listener();
+      } catch {
+        /* 单个监听器异常不影响其余状态重置 */
+      }
+    }
   }
 
   /** 跨服务端切换时重置会话列表、当前会话、持久化内联会话 ID 与视图缓存，避免新服务复用旧服务残留会话。 */

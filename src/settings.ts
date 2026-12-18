@@ -50,6 +50,12 @@ export class DshSettings {
    *（否则「改完 → 防抖写失败 → 关面板」会静默丢掉最后一次改动）。
    */
   private dirty = false;
+  /** 单调递增的落盘请求代次；防止慢写入在并发/超时之后倒序覆盖新配置。 */
+  private requestedSeq = 0;
+  /** 最近一次已成功写入 host.saveData 的请求代次。 */
+  private persistedSeq = 0;
+  /** 串行化 host.saveData 队列，保证同时间最多一个磁盘写入在途。 */
+  private writeChain: Promise<void> = Promise.resolve();
 
   constructor(
     private host: {
@@ -74,6 +80,41 @@ export class DshSettings {
   }
 
   /**
+   * 将当前设置落盘排队到串行写入链：
+   * - 前序慢写入尚未完成时，后续写入严格等待其结束后再读取最新 `this.values` 快照写入，绝不倒序覆盖；
+   * - 若多个写入同时排队，只需保证在各自 `targetSeq` 之前最后一次最新快照成功写入即可（合并冗余磁盘写）。
+   */
+  private enqueueWrite(): Promise<void> {
+    const targetSeq = ++this.requestedSeq;
+    this.dirty = true;
+    const run = async (): Promise<void> => {
+      if (this.persistedSeq >= targetSeq && !this.dirty) {
+        return;
+      }
+      const snapshotSeq = this.requestedSeq;
+      const snapshot: DshPluginSettings = { ...this.values };
+      this.dirty = false;
+      try {
+        await this.host.saveData(snapshot);
+        if (snapshotSeq > this.persistedSeq) {
+          this.persistedSeq = snapshotSeq;
+        }
+        if (this.requestedSeq > snapshotSeq) {
+          this.dirty = true;
+        }
+      } catch (err) {
+        if (this.persistedSeq < this.requestedSeq) {
+          this.dirty = true;
+        }
+        throw err;
+      }
+    };
+    const next = this.writeChain.then(run, run);
+    this.writeChain = next.catch(() => undefined);
+    return next;
+  }
+
+  /**
    * 立即落盘，并取消任何挂起的防抖写入（挂起写入的内容与本次相同，重复写没必要）。
    *
    * 语义要求「写完即生效」的调用点必须走这里，不能走 `saveDebounced()`：
@@ -83,13 +124,7 @@ export class DshSettings {
    */
   async save(): Promise<void> {
     this.cancelPendingSave();
-    this.dirty = false;
-    try {
-      await this.host.saveData(this.values);
-    } catch (err) {
-      this.dirty = true; // 写失败：内容仍是脏的，交给下一次 flush 重试
-      throw err;
-    }
+    await this.enqueueWrite();
   }
 
   /**
@@ -108,24 +143,19 @@ export class DshSettings {
     }, ms);
   }
 
-  /** 有未落盘内容则立刻落盘，否则 no-op（插件卸载 / 设置面板关闭时调用）。 */
+  /** 有未落盘内容则立刻落盘，否则等待在途写入收敛后复核（插件卸载 / 设置面板关闭时调用）。 */
   async flush(): Promise<void> {
-    if (!this.dirty && this.saveTimer === null) return;
-    this.cancelPendingSave();
-    this.dirty = false;
-    try {
-      await this.host.saveData(this.values);
-    } catch (err) {
-      this.dirty = true; // 与 save() 一致：失败后保留脏标记，后续 flush 可重试
-      throw err;
+    if (!this.dirty && this.saveTimer === null) {
+      await this.writeChain;
+      if (!this.dirty && this.saveTimer === null) return;
     }
+    this.cancelPendingSave();
+    await this.enqueueWrite();
   }
 
   /** 触发一次落盘（防抖计时器到点）。此刻起新的改动会重新置脏。 */
   private writeNow(): void {
-    this.dirty = false;
-    void this.host.saveData(this.values).catch((err) => {
-      this.dirty = true;
+    void this.enqueueWrite().catch((err) => {
       console.error("[dsh-bridge] 设置保存失败:", err);
     });
   }

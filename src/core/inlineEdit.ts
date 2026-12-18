@@ -64,11 +64,20 @@ export function extractLastAssistantText(
   throw new Error(t ? t("inline.noResult") : DEFAULT_STRINGS["inline.noResult"]);
 }
 
+interface EditRun {
+  readonly epoch: number;
+  readonly deadline: number;
+  readonly timeoutMs: number;
+  readonly abort: AbortController;
+  readonly epochCancelPromise: Promise<never>;
+  readonly cancelByEpochChange: () => void;
+}
+
 /** 内联编辑服务：专用会话 + 只输出替换文本的指令模板 + 等待回合结束。 */
 export class InlineEditService {
   constructor(private deps: InlineEditDeps) {}
 
-  private busy = false;
+  private activeRun: EditRun | null = null;
 
   private tr(key: string, params?: Record<string, string | number>): string {
     if (this.deps.t) return this.deps.t(key, params);
@@ -98,105 +107,159 @@ export class InlineEditService {
     return this.deps.manager.resyncSession(sessionId, opts).catch(() => "failed" as const);
   }
 
-  private assertActive(epoch: number, editSignal: AbortSignal, timeoutMs: number): void {
-    this.assertEpoch(epoch);
-    if (editSignal.aborted) {
-      throw new Error(this.tr("inline.timeout", { seconds: Math.round(timeoutMs / 1000) }));
+  private assertRunActive(run: EditRun): void {
+    if (this.currentEpoch() !== run.epoch) {
+      run.cancelByEpochChange();
+      throw new Error(this.tr("inline.connectionChanged"));
+    }
+    if (run.abort.signal.aborted) {
+      throw new Error(this.tr("inline.timeout", { seconds: Math.round(run.timeoutMs / 1000) }));
     }
   }
 
-  private async runBeforeDeadline<T>(
-    deadline: number,
-    timeoutMs: number,
-    epoch: number,
-    editAbort: AbortController,
+  private async runStep<T>(
+    run: EditRun,
     op: (signal: AbortSignal, remainingMs: number) => Promise<T>
   ): Promise<T> {
-    this.assertActive(epoch, editAbort.signal, timeoutMs);
+    this.assertRunActive(run);
     const timeoutErr = (): Error => {
       try {
-        this.assertEpoch(epoch);
-        return new Error(this.tr("inline.timeout", { seconds: Math.round(timeoutMs / 1000) }));
+        this.assertEpoch(run.epoch);
+        return new Error(this.tr("inline.timeout", { seconds: Math.round(run.timeoutMs / 1000) }));
       } catch (err) {
         return err instanceof Error ? err : new Error(String(err));
       }
     };
-    const remaining = deadline - Date.now();
+    const remaining = run.deadline - Date.now();
     if (remaining <= 0) {
-      editAbort.abort();
-      throw timeoutErr();
+      const err = timeoutErr();
+      run.abort.abort();
+      throw err;
     }
     const ctrl = new AbortController();
-    const onEditAbort = () => ctrl.abort();
-    editAbort.signal.addEventListener("abort", onEditAbort, { once: true });
+    const onRunAbort = () => ctrl.abort();
+    run.abort.signal.addEventListener("abort", onRunAbort, { once: true });
     let timedOut = false;
     let timer: ReturnType<typeof setTimer> | undefined;
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
       timer = setTimer(() => {
         timedOut = true;
         reject(timeoutErr());
-        editAbort.abort();
+        run.abort.abort();
         ctrl.abort();
       }, remaining);
     });
     try {
-      const result = await Promise.race([op(ctrl.signal, remaining), timeoutPromise]);
+      const result = await Promise.race([op(ctrl.signal, remaining), timeoutPromise, run.epochCancelPromise]);
       if (timedOut) throw timeoutErr();
-      this.assertActive(epoch, editAbort.signal, timeoutMs);
+      this.assertRunActive(run);
       return result;
     } finally {
       if (timer !== undefined) clearTimer(timer);
-      editAbort.signal.removeEventListener("abort", onEditAbort);
+      run.abort.signal.removeEventListener("abort", onRunAbort);
     }
   }
 
   async edit(selection: string, notePath: string, instruction: string): Promise<string> {
-    if (this.busy) throw new Error(this.tr("inline.busy"));
-    this.busy = true;
+    if (this.activeRun && this.currentEpoch() !== this.activeRun.epoch) {
+      this.activeRun.cancelByEpochChange();
+    }
+    if (this.activeRun) throw new Error(this.tr("inline.busy"));
     const epoch = this.currentEpoch();
     const timeoutMs = this.deps.settings.values.inlineEditTimeoutSec * 1000;
     const deadline = Date.now() + timeoutMs;
     const editAbort = new AbortController();
+    let rejectEpoch!: (err: Error) => void;
+    const epochCancelPromise = new Promise<never>((_resolve, reject) => {
+      rejectEpoch = reject;
+    });
+    void epochCancelPromise.catch(() => undefined);
+    let epochCancelled = false;
+    const run: EditRun = {
+      epoch,
+      deadline,
+      timeoutMs,
+      abort: editAbort,
+      epochCancelPromise,
+      cancelByEpochChange: () => {
+        if (epochCancelled) return;
+        epochCancelled = true;
+        if (this.activeRun === run) {
+          this.activeRun = null;
+          this.deps.manager.setActiveInlineSession?.(undefined);
+        }
+        rejectEpoch(new Error(this.tr("inline.connectionChanged")));
+        editAbort.abort();
+      },
+    };
+    this.activeRun = run;
+
+    let unsubEpoch: (() => void) | undefined;
+    let pollTimer: ReturnType<typeof setTimer> | undefined;
+    if (typeof this.deps.manager.onConnectionEpochChange === "function") {
+      unsubEpoch = this.deps.manager.onConnectionEpochChange(() => {
+        if (this.currentEpoch() !== epoch) {
+          run.cancelByEpochChange();
+        }
+      });
+    } else {
+      const schedulePoll = () => {
+        if (editAbort.signal.aborted) return;
+        pollTimer = setTimer(() => {
+          if (this.currentEpoch() !== epoch) {
+            run.cancelByEpochChange();
+            return;
+          }
+          schedulePoll();
+        }, 25);
+      };
+      schedulePoll();
+    }
+
     try {
-      const sessionId = await this.ensureSession(epoch, deadline, timeoutMs, editAbort);
-      this.assertActive(epoch, editAbort.signal, timeoutMs);
+      const sessionId = await this.ensureSession(run);
+      this.assertRunActive(run);
       const view = this.deps.store.ensureView(sessionId);
       const sinceSeq = view.lastSeq;
       const prompt = renderInlineEditPrompt(notePath, selection, instruction);
-      const res = await this.runBeforeDeadline(deadline, timeoutMs, epoch, editAbort, (signal) =>
+      const res = await this.runStep(run, (signal) =>
         this.isRealSessionManager()
           ? this.deps.manager.prompt(sessionId, prompt, "queue", { signal })
           : this.deps.manager.prompt(sessionId, prompt, "queue")
       );
-      this.assertActive(epoch, editAbort.signal, timeoutMs);
+      this.assertRunActive(run);
       if (!res.ok) throw new Error(res.error.message);
-      const done = await this.waitForTurnEnd(sessionId, sinceSeq, deadline, timeoutMs, epoch, editAbort);
-      this.assertActive(epoch, editAbort.signal, timeoutMs);
+      const done = await this.waitForTurnEnd(sessionId, sinceSeq, run);
+      this.assertRunActive(run);
       return extractLastAssistantText(done, sinceSeq, this.deps.t);
     } finally {
+      unsubEpoch?.();
+      if (pollTimer !== undefined) clearTimer(pollTimer);
       editAbort.abort();
-      this.deps.manager.setActiveInlineSession?.(undefined);
-      this.busy = false;
+      if (this.activeRun === run) {
+        this.activeRun = null;
+        this.deps.manager.setActiveInlineSession?.(undefined);
+      }
     }
   }
 
-  private async ensureSession(epoch: number, deadline: number, timeoutMs: number, editAbort: AbortController): Promise<string> {
-    this.assertActive(epoch, editAbort.signal, timeoutMs);
+  private async ensureSession(run: EditRun): Promise<string> {
+    this.assertRunActive(run);
     const stored = this.deps.settings.values.inlineEditSessionId;
     const storedExists = stored
-      ? await this.runBeforeDeadline(deadline, timeoutMs, epoch, editAbort, (signal) =>
+      ? await this.runStep(run, (signal) =>
           this.isRealSessionManager()
             ? this.deps.manager.exists(stored, signal)
             : this.deps.manager.exists(stored)
         )
       : false;
     if (stored && storedExists) {
-      this.assertActive(epoch, editAbort.signal, timeoutMs);
+      this.assertRunActive(run);
       this.deps.manager.setActiveInlineSession?.(stored);
       // 新契约没有全会话广播：内联编辑专用会话的 follow 需主动开（0.1.4 靠 events.mux 兜底，0.1.2 已删除）。
       // resyncSession 不改变 currentId，只重建该会话视图并挂 follow 消费循环（事件源）。
-      const outcome = await this.runBeforeDeadline(deadline, timeoutMs, epoch, editAbort, (signal) => this.resyncInline(stored, signal));
-      this.assertActive(epoch, editAbort.signal, timeoutMs);
+      const outcome = await this.runStep(run, (signal) => this.resyncInline(stored, signal));
+      this.assertRunActive(run);
       if (outcome === "ok" || (outcome as unknown) === undefined) {
         return stored;
       }
@@ -205,21 +268,19 @@ export class InlineEditService {
       }
       this.deps.manager.setActiveInlineSession?.(undefined);
     }
-    this.assertActive(epoch, editAbort.signal, timeoutMs);
-    const id = await this.runBeforeDeadline(deadline, timeoutMs, epoch, editAbort, (signal) =>
+    this.assertRunActive(run);
+    const id = await this.runStep(run, (signal) =>
       this.isRealSessionManager()
         ? this.deps.manager.newSession({ signal })
         : this.deps.manager.newSession()
     );
-    this.assertActive(epoch, editAbort.signal, timeoutMs);
+    this.assertRunActive(run);
     this.deps.settings.values.inlineEditSessionId = id;
-    await this.runBeforeDeadline(deadline, timeoutMs, epoch, editAbort, () =>
-      this.deps.settings.save().catch(() => undefined)
-    );
-    this.assertActive(epoch, editAbort.signal, timeoutMs);
+    await this.runStep(run, () => this.deps.settings.save().catch(() => undefined));
+    this.assertRunActive(run);
     this.deps.manager.setActiveInlineSession?.(id);
-    const createdOutcome = await this.runBeforeDeadline(deadline, timeoutMs, epoch, editAbort, (signal) => this.resyncInline(id, signal));
-    this.assertActive(epoch, editAbort.signal, timeoutMs);
+    const createdOutcome = await this.runStep(run, (signal) => this.resyncInline(id, signal));
+    this.assertRunActive(run);
     if (createdOutcome === "failed" || createdOutcome === "not-found") {
       throw new Error(this.tr("inline.followFailed"));
     }
@@ -227,22 +288,15 @@ export class InlineEditService {
   }
 
   /** 轮询 store，直到该会话的新回合出现确定性结果；错误立即抛出，断流按需重连，连接变更/超时抛错。 */
-  private async waitForTurnEnd(
-    sessionId: string,
-    sinceSeq: number,
-    deadline: number,
-    timeoutMs: number,
-    epoch: number,
-    editAbort: AbortController
-  ): Promise<SessionView> {
-    while (Date.now() < deadline) {
-      this.assertActive(epoch, editAbort.signal, timeoutMs);
+  private async waitForTurnEnd(sessionId: string, sinceSeq: number, run: EditRun): Promise<SessionView> {
+    while (Date.now() < run.deadline) {
+      this.assertRunActive(run);
       let state = classifyTurnState(this.deps.store.getView(sessionId), sinceSeq, this.deps.t);
       if (state.kind === "ready") return state.view;
       if (state.kind === "error") throw new Error(state.message);
       if (typeof this.deps.manager.hasActiveFollow === "function" && !this.deps.manager.hasActiveFollow(sessionId)) {
-        const recovered = await this.runBeforeDeadline(deadline, timeoutMs, epoch, editAbort, (signal) => this.resyncInline(sessionId, signal));
-        this.assertActive(epoch, editAbort.signal, timeoutMs);
+        const recovered = await this.runStep(run, (signal) => this.resyncInline(sessionId, signal));
+        this.assertRunActive(run);
         if (recovered === "not-found") {
           throw new Error(this.tr("inline.followFailed"));
         }
@@ -252,13 +306,27 @@ export class InlineEditService {
           if (state.kind === "error") throw new Error(state.message);
         }
       }
-      const rem = deadline - Date.now();
+      const rem = run.deadline - Date.now();
       if (rem <= 0) break;
-      await sleep(Math.min(500, rem));
-      this.assertActive(epoch, editAbort.signal, timeoutMs);
+      await this.runStep(
+        run,
+        (signal) =>
+          new Promise<void>((resolve) => {
+            const onAbort = () => {
+              clearTimer(timer);
+              resolve();
+            };
+            const timer = setTimer(() => {
+              signal.removeEventListener("abort", onAbort);
+              resolve();
+            }, Math.min(500, rem));
+            signal.addEventListener("abort", onAbort, { once: true });
+          })
+      );
+      this.assertRunActive(run);
     }
-    this.assertActive(epoch, editAbort.signal, timeoutMs);
-    throw new Error(this.tr("inline.timeout", { seconds: Math.round(timeoutMs / 1000) }));
+    this.assertRunActive(run);
+    throw new Error(this.tr("inline.timeout", { seconds: Math.round(run.timeoutMs / 1000) }));
   }
 }
 
