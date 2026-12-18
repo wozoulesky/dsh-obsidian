@@ -27,6 +27,7 @@ export interface StashedDraftBatch {
 
 export interface OrderedDraftBatch extends StashedDraftBatch {
   readonly order: number;
+  readonly hasTextSlot?: boolean;
 }
 
 interface ComposerSegment {
@@ -42,13 +43,15 @@ interface ComposerSegment {
  * 关闭聊天面板再重开、或在途提交在面板关闭后才被阻断/失败，正文与图片均保留，直到用户恢复/忽略或插件卸载。
  */
 export class UnsentDraftStore {
-  private items: Array<{ order: number; text: string; images: ReadyImage[] }> = [];
+  private items: ComposerSegment[] = [];
   private seq = 0;
   private disposed = false;
   private listeners = new Set<() => void>();
 
   get batches(): readonly StashedDraftBatch[] {
-    return this.items.map(({ text, images }) => ({ text, images }));
+    return this.items
+      .filter((b) => b.text.length > 0 || b.images.length > 0)
+      .map(({ text, images }) => ({ text, images }));
   }
 
   get orderedBatches(): readonly OrderedDraftBatch[] {
@@ -56,21 +59,22 @@ export class UnsentDraftStore {
   }
 
   get isEmpty(): boolean {
-    return this.items.length === 0;
+    return !this.items.some((b) => b.text.length > 0 || b.images.length > 0);
   }
 
   reserveOrder(): number {
     return ++this.seq;
   }
 
-  insert(batch: StashedDraftBatch, order?: number): void {
+  insert(batch: StashedDraftBatch & { hasTextSlot?: boolean }, order?: number): void {
     if (this.disposed) return;
     const assigned = order ?? this.reserveOrder();
     if (assigned > this.seq) this.seq = assigned;
-    const entry = {
+    const entry: ComposerSegment = {
       order: assigned,
       text: batch.text,
       images: [...batch.images],
+      hasTextSlot: batch.hasTextSlot ?? batch.text.length > 0,
     };
     const idx = this.items.findIndex((it) => it.order > assigned);
     if (idx === -1) {
@@ -90,9 +94,15 @@ export class UnsentDraftStore {
     this.items = next
       .map((b) => {
         if (b.order > this.seq) this.seq = b.order;
-        return { order: b.order, text: b.text, images: [...b.images] };
+        return {
+          order: b.order,
+          text: b.text,
+          images: [...b.images],
+          hasTextSlot: b.hasTextSlot ?? b.text.length > 0,
+        };
       })
       .sort((a, b) => a.order - b.order);
+    this.pruneIfNoVisibleBatches();
     this.notify();
   }
 
@@ -102,7 +112,9 @@ export class UnsentDraftStore {
       order: this.reserveOrder(),
       text: b.text,
       images: [...b.images],
+      hasTextSlot: b.text.length > 0,
     }));
+    this.pruneIfNoVisibleBatches();
     this.notify();
   }
 
@@ -115,7 +127,14 @@ export class UnsentDraftStore {
     if (batch.text.length === 0 && batch.images.length === 0) {
       this.items.splice(batchIndex, 1);
     }
+    this.pruneIfNoVisibleBatches();
     this.notify();
+  }
+
+  private pruneIfNoVisibleBatches(): void {
+    if (!this.items.some((b) => b.text.length > 0 || b.images.length > 0)) {
+      this.items = [];
+    }
   }
 
   clear(): void {
@@ -269,11 +288,12 @@ export class DshInputBox {
     const rawComposer = this.snapshotComposerSegments();
     for (const seg of rawComposer) {
       const normalizedText = seg.text.trim().length > 0 ? seg.text : "";
-      if (normalizedText.length > 0 || seg.images.length > 0) {
+      if (seg.hasTextSlot || normalizedText.length > 0 || seg.images.length > 0) {
         this.draftStore.insert(
           {
             text: normalizedText,
             images: [...seg.images],
+            hasTextSlot: seg.hasTextSlot,
           },
           seg.order
         );
@@ -554,7 +574,7 @@ export class DshInputBox {
     return kept;
   }
 
-  private snapshotComposerSegments(): Array<{ order: number; text: string; images: ReadyImage[] }> {
+  private snapshotComposerSegments(): ComposerSegment[] {
     const rawLiveText = this.textarea.value;
     const liveText = rawLiveText.trim().length > 0 ? rawLiveText : "";
     if (liveText.length === 0 && this.pendingImages.length === 0) {
@@ -566,15 +586,21 @@ export class DshInputBox {
           order: this.draftStore.reserveOrder(),
           text: liveText,
           images: [...this.pendingImages],
+          hasTextSlot: liveText.length > 0,
         },
       ];
     }
-    return this.reconcileComposerSegments()
-      .filter((s) => s.text.trim().length > 0 || s.images.length > 0)
+    const reconciled = this.reconcileComposerSegments();
+    if (!reconciled.some((s) => s.text.trim().length > 0 || s.images.length > 0)) {
+      return [];
+    }
+    return reconciled
+      .filter((s) => s.hasTextSlot || s.text.trim().length > 0 || s.images.length > 0)
       .map((s) => ({
         order: s.order,
         text: s.text.trim().length > 0 ? s.text : "",
         images: [...s.images],
+        hasTextSlot: s.hasTextSlot,
       }));
   }
 
@@ -685,14 +711,20 @@ export class DshInputBox {
     if (currentBatches.length === 0) return;
     const limits = this.currentImageLimits();
     let workingImages = [...this.pendingImages];
-    const restoredBatches: Array<{ order: number; text: string; images: ReadyImage[] }> = [];
-    const remainingBatches: Array<{ order: number; text: string; images: ReadyImage[] }> = [];
+    const restoredBatches: ComposerSegment[] = [];
+    const remainingBatches: ComposerSegment[] = [];
     let blockedRejection: ImageRejection | null = null;
     let overLimitRestoredWarning: ImageRejection | null = null;
 
     for (const batch of currentBatches) {
+      const slotFlag = batch.hasTextSlot ?? batch.text.length > 0;
       if (blockedRejection !== null) {
-        remainingBatches.push({ order: batch.order, text: batch.text, images: [...batch.images] });
+        remainingBatches.push({
+          order: batch.order,
+          text: batch.text,
+          images: [...batch.images],
+          hasTextSlot: slotFlag,
+        });
         continue;
       }
       const rejection =
@@ -702,16 +734,31 @@ export class DshInputBox {
       if (rejection !== null) {
         if (workingImages.length > 0) {
           blockedRejection = rejection;
-          remainingBatches.push({ order: batch.order, text: batch.text, images: [...batch.images] });
+          remainingBatches.push({
+            order: batch.order,
+            text: batch.text,
+            images: [...batch.images],
+            hasTextSlot: slotFlag,
+          });
           continue;
         }
         overLimitRestoredWarning = rejection;
-        restoredBatches.push({ order: batch.order, text: batch.text, images: [...batch.images] });
+        restoredBatches.push({
+          order: batch.order,
+          text: batch.text,
+          images: [...batch.images],
+          hasTextSlot: slotFlag,
+        });
         workingImages = [...batch.images];
         blockedRejection = rejection;
         continue;
       }
-      restoredBatches.push({ order: batch.order, text: batch.text, images: [...batch.images] });
+      restoredBatches.push({
+        order: batch.order,
+        text: batch.text,
+        images: [...batch.images],
+        hasTextSlot: slotFlag,
+      });
       if (batch.images.length > 0) {
         workingImages = [...workingImages, ...batch.images];
       }
@@ -744,7 +791,7 @@ export class DshInputBox {
         order: b.order,
         text: b.text,
         images: [...b.images],
-        hasTextSlot: b.text.length > 0,
+        hasTextSlot: b.hasTextSlot,
       }));
       const combinedSegments = [...incomingSegments, ...currentSegments].sort(
         (a, b) => a.order - b.order
@@ -891,18 +938,20 @@ export class DshInputBox {
       }
       // 提交瞬间独立认领本批文本与图片（保留完整分段与序号快照），避免重叠发送重复带图或失败后塌缩顺序
       const currentSegments = this.snapshotComposerSegments();
-      const submissionSegments: Array<{ order: number; text: string; images: ReadyImage[] }> =
+      const submissionSegments: ComposerSegment[] =
         currentSegments.length > 0
           ? currentSegments.map((s) => ({
               order: s.order,
               text: s.text,
               images: [...s.images],
+              hasTextSlot: s.hasTextSlot,
             }))
           : [
               {
                 order: this.draftStore.reserveOrder(),
                 text: rawText,
                 images: [...sentImages],
+                hasTextSlot: rawText.length > 0,
               },
             ];
       this.composerSegments = [];
@@ -1014,16 +1063,18 @@ export class DshInputBox {
 
   private recoverFailedSubmission(
     sentImages: ReadyImage[],
-    submissionSegments: readonly { order: number; text: string; images: readonly ReadyImage[] }[]
+    submissionSegments: readonly { order: number; text: string; images: readonly ReadyImage[]; hasTextSlot?: boolean }[]
   ): void {
     const stashSegments = (): void => {
       for (const seg of submissionSegments) {
         const normalizedText = seg.text.trim().length > 0 ? seg.text : "";
-        if (normalizedText.length > 0 || seg.images.length > 0) {
+        const slotFlag = seg.hasTextSlot ?? normalizedText.length > 0;
+        if (slotFlag || normalizedText.length > 0 || seg.images.length > 0) {
           this.draftStore.insert(
             {
               text: normalizedText,
               images: [...seg.images],
+              hasTextSlot: slotFlag,
             },
             seg.order
           );
@@ -1086,7 +1137,8 @@ export class DshInputBox {
       this.draftStore.clear();
     });
     const detailsEl = bar.createDiv({ cls: "dsh-unsent-draft-details" });
-    batches.forEach((batch, batchIndex) => {
+    this.draftStore.orderedBatches.forEach((batch, batchIndex) => {
+      if (batch.text.length === 0 && batch.images.length === 0) return;
       const itemEl = detailsEl.createDiv({ cls: "dsh-unsent-draft-item" });
       if (batch.text.length > 0) {
         itemEl.createDiv({ cls: "dsh-unsent-draft-fulltext", text: batch.text });

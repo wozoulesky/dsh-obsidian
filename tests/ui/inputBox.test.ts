@@ -2140,6 +2140,164 @@ describe("图片附件（TASK-030）", () => {
         box.dispose();
         runtime.unsentDrafts?.dispose();
       }
+
+      // K7. 删空正文后先关闭聊天面板 → 在途 B 失败 → 重开面板并恢复草稿 → 原位重输：
+      //     hasTextSlot 跨关窗持久保留，原图文归属与顺序均不丢失，且真纯图批次跨关窗恢复不生成多余空行
+      for (const mode of ["firstImgText", "thirdImgText", "firstTextOnly"] as const) {
+        let resolveA!: (ok: boolean) => void;
+        let resolveB!: (ok: boolean) => void;
+        let resolveC!: (ok: boolean) => void;
+        let call = 0;
+        const { box, container, runtime, textarea, attachBtn } = attachSetup(undefined, () =>
+          new Promise<boolean>((resolve) => {
+            const idx = call++;
+            if (idx === 0) resolveA = resolve;
+            else if (idx === 1) resolveB = resolve;
+            else resolveC = resolve;
+          })
+        );
+
+        pickMock
+          .mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 5 } })
+          .mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "B", byteLength: 5 } })
+          .mockResolvedValueOnce({ ok: true, image: { path: "c.png", mediaType: "image/png", data: "C", byteLength: 5 } });
+
+        if (mode === "firstTextOnly") {
+          textarea.type("旧A");
+          textarea.pressEnter();
+
+          textarea.type("消息B");
+          textarea.pressEnter();
+
+          pickMock.mockReset();
+          pickMock.mockResolvedValueOnce({ ok: true, image: { path: "c.png", mediaType: "image/png", data: "C", byteLength: 5 } });
+          attachBtn.dispatch("click");
+          await flush();
+          textarea.pressEnter();
+        } else {
+          attachBtn.dispatch("click");
+          await flush();
+          if (mode === "firstImgText") textarea.type("旧A");
+          textarea.pressEnter();
+
+          attachBtn.dispatch("click");
+          await flush();
+          textarea.type("消息B");
+          textarea.pressEnter();
+
+          attachBtn.dispatch("click");
+          await flush();
+          if (mode === "thirdImgText") textarea.type("旧C");
+          textarea.pressEnter();
+        }
+
+        resolveA(false);
+        resolveC(false);
+        await flush();
+
+        container.children[2].children[1].dispatch("click");
+        expect(textarea.value).toBe(mode === "thirdImgText" ? "旧C" : "旧A");
+
+        // 删空原文后不立刻重输，直接关闭聊天面板，随后 B 才失败
+        textarea.type("");
+        box.dispose();
+        resolveB(false);
+        await flush();
+
+        // 重开新聊天面板并恢复全部暂存草稿
+        const container2 = new FakeEl();
+        const box2 = new DshInputBox(container2 as unknown as HTMLElement, runtime, () => undefined, async () => true, () => undefined);
+        container2.children[2].children[1].dispatch("click");
+        const textarea2 = container2.children[0].children[0];
+        expect(textarea2.value).toBe(mode === "thirdImgText" ? "消息B\n" : "\n消息B");
+
+        if (mode === "thirdImgText") {
+          textarea2.selectionStart = 4;
+          textarea2.selectionEnd = 4;
+          textarea2.dispatch("beforeinput");
+          textarea2.value = "消息B\n新C";
+          textarea2.selectionStart = 6;
+          textarea2.selectionEnd = 6;
+          textarea2.dispatch("input");
+        } else {
+          textarea2.selectionStart = 0;
+          textarea2.selectionEnd = 0;
+          textarea2.dispatch("beforeinput");
+          textarea2.value = "新A\n消息B";
+          textarea2.selectionStart = 2;
+          textarea2.selectionEnd = 2;
+          textarea2.dispatch("input");
+        }
+
+        box2.dispose();
+        expect(runtime.unsentDrafts?.batches).toEqual(
+          mode === "thirdImgText"
+            ? [
+                { text: "", images: [expect.objectContaining({ path: "a.png" })] },
+                { text: "消息B", images: [expect.objectContaining({ path: "b.png" })] },
+                { text: "新C", images: [expect.objectContaining({ path: "c.png" })] },
+              ]
+            : mode === "firstImgText"
+              ? [
+                  { text: "新A", images: [expect.objectContaining({ path: "a.png" })] },
+                  { text: "消息B", images: [expect.objectContaining({ path: "b.png" })] },
+                  { text: "", images: [expect.objectContaining({ path: "c.png" })] },
+                ]
+              : [
+                  { text: "新A", images: [] },
+                  { text: "消息B", images: [] },
+                  { text: "", images: [expect.objectContaining({ path: "c.png" })] },
+                ]
+        );
+        runtime.unsentDrafts?.dispose();
+      }
+
+      // 真纯图批次 A/C 恢复后关窗、B 失败后重开恢复：依然无多余前导/尾随空行
+      {
+        let resolveA!: (ok: boolean) => void;
+        let resolveB!: (ok: boolean) => void;
+        let resolveC!: (ok: boolean) => void;
+        let call = 0;
+        const { box, container, runtime, textarea, attachBtn } = attachSetup(undefined, () =>
+          new Promise<boolean>((resolve) => {
+            const idx = call++;
+            if (idx === 0) resolveA = resolve;
+            else if (idx === 1) resolveB = resolve;
+            else resolveC = resolve;
+          })
+        );
+
+        pickMock
+          .mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 5 } })
+          .mockResolvedValueOnce({ ok: true, image: { path: "c.png", mediaType: "image/png", data: "C", byteLength: 5 } });
+
+        attachBtn.dispatch("click");
+        await flush();
+        textarea.pressEnter();
+
+        textarea.type("消息B");
+        textarea.pressEnter();
+
+        attachBtn.dispatch("click");
+        await flush();
+        textarea.pressEnter();
+
+        resolveA(false);
+        resolveC(false);
+        await flush();
+        container.children[2].children[1].dispatch("click");
+
+        box.dispose();
+        resolveB(false);
+        await flush();
+
+        const container2 = new FakeEl();
+        const box2 = new DshInputBox(container2 as unknown as HTMLElement, runtime, () => undefined, async () => true, () => undefined);
+        container2.children[2].children[1].dispatch("click");
+        expect(container2.children[0].children[0].value).toBe("消息B");
+        box2.dispose();
+        runtime.unsentDrafts?.dispose();
+      }
     }
   });
 
