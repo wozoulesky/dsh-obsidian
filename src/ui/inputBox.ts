@@ -274,7 +274,7 @@ export class DshInputBox {
   }
 
   private syncComposerOrderAfterEdit(): void {
-    if (this.textarea.value.length === 0 && this.pendingImages.length === 0) {
+    if (this.textarea.value.trim().length === 0 && this.pendingImages.length === 0) {
       this.composerOrder = null;
     }
   }
@@ -322,10 +322,8 @@ export class DshInputBox {
     if (currentBatches.length === 0) return;
     const limits = this.currentImageLimits();
     let workingImages = [...this.pendingImages];
-    const restoredTexts: string[] = [];
-    const prependedImages: ReadyImage[] = [];
+    const restoredBatches: Array<{ order: number; text: string; images: ReadyImage[] }> = [];
     const remainingBatches: Array<{ order: number; text: string; images: ReadyImage[] }> = [];
-    let minRestoredOrder: number | null = null;
     let blockedRejection: ImageRejection | null = null;
     let overLimitRestoredWarning: ImageRejection | null = null;
 
@@ -345,44 +343,48 @@ export class DshInputBox {
           continue;
         }
         overLimitRestoredWarning = rejection;
-        if (minRestoredOrder === null || batch.order < minRestoredOrder) {
-          minRestoredOrder = batch.order;
-        }
-        if (batch.text.length > 0) {
-          restoredTexts.push(batch.text);
-        }
-        prependedImages.push(...batch.images);
-        workingImages = [...prependedImages];
+        restoredBatches.push({ order: batch.order, text: batch.text, images: [...batch.images] });
+        workingImages = [...batch.images];
         blockedRejection = rejection;
         continue;
       }
-      if (minRestoredOrder === null || batch.order < minRestoredOrder) {
-        minRestoredOrder = batch.order;
-      }
-      if (batch.text.length > 0) {
-        restoredTexts.push(batch.text);
-      }
+      restoredBatches.push({ order: batch.order, text: batch.text, images: [...batch.images] });
       if (batch.images.length > 0) {
-        prependedImages.push(...batch.images);
-        workingImages = [...prependedImages, ...this.pendingImages];
+        workingImages = [...workingImages, ...batch.images];
       }
     }
 
-    if (restoredTexts.length > 0) {
-      const prefix = restoredTexts.join("\n");
-      const current = this.textarea.value;
-      const merged = current.length > 0 ? `${prefix}\n${current}` : prefix;
-      this.textarea.value = merged;
-      this.textarea.selectionStart = merged.length;
-      this.textarea.setSelectionRange?.(merged.length, merged.length);
-    }
-    if (prependedImages.length > 0) {
-      this.pendingImages = [...prependedImages, ...this.pendingImages];
-      this.renderChips();
-    }
-    if (minRestoredOrder !== null && (restoredTexts.length > 0 || prependedImages.length > 0)) {
-      this.composerOrder =
-        this.composerOrder !== null ? Math.min(this.composerOrder, minRestoredOrder) : minRestoredOrder;
+    if (restoredBatches.length > 0) {
+      const rawCurrentText = this.textarea.value;
+      const normalizedCurrentText = rawCurrentText.trim().length > 0 ? rawCurrentText : "";
+      const currentImages = [...this.pendingImages];
+      const hasComposerContent = normalizedCurrentText.length > 0 || currentImages.length > 0;
+      const combinedSegments: Array<{ order: number; text: string; images: ReadyImage[] }> = [
+        ...restoredBatches,
+      ];
+      if (hasComposerContent) {
+        const currentOrder = this.composerOrder ?? this.draftStore.reserveOrder();
+        combinedSegments.push({
+          order: currentOrder,
+          text: normalizedCurrentText,
+          images: currentImages,
+        });
+      }
+      combinedSegments.sort((a, b) => a.order - b.order);
+
+      const mergedTexts = combinedSegments.map((s) => s.text).filter((t) => t.length > 0);
+      if (mergedTexts.length > 0) {
+        const merged = mergedTexts.join("\n");
+        this.textarea.value = merged;
+        this.textarea.selectionStart = merged.length;
+        this.textarea.setSelectionRange?.(merged.length, merged.length);
+      }
+      const mergedImages = combinedSegments.flatMap((s) => s.images);
+      if (mergedImages.length > 0 || this.pendingImages.length > 0) {
+        this.pendingImages = mergedImages;
+        this.renderChips();
+      }
+      this.composerOrder = combinedSegments[0].order;
     }
 
     this.draftStore.replaceOrdered(remainingBatches);
