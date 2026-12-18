@@ -186,6 +186,8 @@ export interface DshClientOptions {
   cookieHeader?: () => Promise<string>;
   /** 可选自定义 HTTPS/WSS TLS 解析器或 CA 提供器。 */
   tls?: TlsResolver | DshTlsCaProvider;
+  /** 可选失效断言（如探测客户端感知所属配置代际或 TLS 提供器已变更时中止）。 */
+  shouldAbort?: () => boolean;
   /**
    * 测试注入：流物理层（缺省内部构造 RemoteMuxTransport）。
    * 传入时忽略 transport 选项；auth/cookieHeader 若注入则透传给默认物理层。
@@ -202,6 +204,7 @@ interface ClientBinding {
   readonly auth?: DshCookieAuth;
   readonly cookieHeader?: () => Promise<string>;
   readonly tls?: TlsResolver | DshTlsCaProvider;
+  readonly shouldAbort?: () => boolean;
 }
 
 export class DshClient {
@@ -218,6 +221,7 @@ export class DshClient {
       auth: opts.auth,
       cookieHeader: opts.cookieHeader,
       tls: opts.tls,
+      shouldAbort: opts.shouldAbort,
     };
     this.binding = initialBinding;
     if (!opts.streamTransport) {
@@ -277,6 +281,7 @@ export class DshClient {
       auth: typeof auth === "function" ? undefined : auth !== undefined ? auth : prev.auth,
       cookieHeader: typeof auth === "function" ? auth : auth !== undefined ? undefined : prev.cookieHeader,
       tls: tls === null ? undefined : tls !== undefined ? tls : prev.tls,
+      shouldAbort: prev.shouldAbort,
     };
     this.binding = nextBinding;
     // 用绑定到 nextBinding 不可变快照的闭包，确保同一代客户端与 mux 不会在重绑瞬间串用旧代凭据或 TLS。
@@ -338,8 +343,16 @@ export class DshClient {
   }
 
   /** 通用一元调用：铸造 rpcId → POST /api/<method>（payload 已包 {args:{...}}）→ 校验回显 → 返回 result。 */
+  private isBindingSuperseded(binding: ClientBinding): boolean {
+    return this.binding.epoch !== binding.epoch || binding.shouldAbort?.() === true;
+  }
+
   async call<T>(method: string, args: Record<string, unknown>, overrides?: { forceRpcId?: string }): Promise<RpcResult<T>> {
     const binding = this.binding;
+    const isSuperseded = (): boolean => this.isBindingSuperseded(binding);
+    const throwSuperseded = (msg: string): never => {
+      throw new TransportFailure(TRANSPORT_ERROR_CODES.connectionFailed, msg);
+    };
     const rpcId = overrides?.forceRpcId ?? mintId();
     const request: ClientRequest = { type: "client-request", rpcId, method, payload: { args } };
     const timeoutMs = binding.timeoutMs;
@@ -353,41 +366,29 @@ export class DshClient {
           : new DshAuthError(AUTH_ERROR_CODES.unexpected, err instanceof Error ? err.message : String(err), err);
       }
     };
+    if (isSuperseded()) throwSuperseded("DSH connection rebound before request was sent");
     const url = this.buildRpcUrlFor(binding.baseUrl, method);
     let headers = await resolveHeaders();
-    if (this.binding.epoch !== binding.epoch) {
-      throw new TransportFailure(
-        TRANSPORT_ERROR_CODES.connectionFailed,
-        "DSH connection rebound before request was sent"
-      );
-    }
+    if (isSuperseded()) throwSuperseded("DSH connection rebound before request was sent");
     const body = JSON.stringify(request);
     const tlsOptions = await this.resolveTlsFor(binding, url);
-    if (this.binding.epoch !== binding.epoch) {
-      throw new TransportFailure(
-        TRANSPORT_ERROR_CODES.connectionFailed,
-        "DSH connection rebound before request was sent"
-      );
-    }
+    if (isSuperseded()) throwSuperseded("DSH connection rebound before request was sent");
     let text: string;
     try {
       text = await postJson(url, body, timeoutMs, headers, tlsOptions);
     } catch (err) {
-      if (this.binding.epoch === binding.epoch && binding.auth && isUnauthorizedFailure(err)) {
+      if (!isSuperseded() && binding.auth && isUnauthorizedFailure(err)) {
         const rejected = typeof headers.cookie === "string" ? headers.cookie : undefined;
         const outcome = binding.auth.invalidateOnUnauthorized(rejected);
         if (outcome === "rotated" || outcome === "already-rotated") {
-          if (outcome === "rotated" && this.binding.epoch === binding.epoch) {
+          if (outcome === "rotated" && !isSuperseded()) {
             this.stream?.reconnectAfterAuthRotation();
           }
           headers = await resolveHeaders();
-          if (this.binding.epoch !== binding.epoch) {
-            throw new TransportFailure(
-              TRANSPORT_ERROR_CODES.connectionFailed,
-              "DSH connection rebound before retry was sent"
-            );
-          }
-          text = await postJson(url, body, timeoutMs, headers, tlsOptions);
+          if (isSuperseded()) throwSuperseded("DSH connection rebound before retry was sent");
+          const retryTlsOptions = await this.resolveTlsFor(binding, url);
+          if (isSuperseded()) throwSuperseded("DSH connection rebound before retry was sent");
+          text = await postJson(url, body, timeoutMs, headers, retryTlsOptions);
         } else {
           throw err;
         }
@@ -395,6 +396,7 @@ export class DshClient {
         throw err;
       }
     }
+    if (isSuperseded()) throwSuperseded("DSH connection rebound after response arrived");
     let full: unknown;
     try {
       full = JSON.parse(text);
@@ -478,10 +480,11 @@ export class DshClient {
    * 两者描述符均**没有参数**，args 必须是 `{}`。
    */
   async modelCatalog(): Promise<RpcResult<ModelCatalog>> {
-    const epoch = this.binding.epoch;
+    const binding = this.binding;
+    const isSuperseded = (): boolean => this.isBindingSuperseded(binding);
     if (this.modelCatalogEndpoint !== null) {
       const res = await this.call<ModelCatalog>(this.modelCatalogEndpoint, {});
-      if (this.binding.epoch !== epoch) {
+      if (isSuperseded()) {
         throw new TransportFailure(
           TRANSPORT_ERROR_CODES.connectionFailed,
           "DSH connection rebound during modelCatalog request"
@@ -493,7 +496,7 @@ export class DshClient {
     const fallback = "session/modelCatalog" as const;
     try {
       const res = await this.call<ModelCatalog>(primary, {});
-      if (this.binding.epoch !== epoch) {
+      if (isSuperseded()) {
         throw new TransportFailure(
           TRANSPORT_ERROR_CODES.connectionFailed,
           "DSH connection rebound during modelCatalog probe"
@@ -507,14 +510,14 @@ export class DshClient {
     } catch (err) {
       if (!isMissingEndpointFailure(err)) throw err;
     }
-    if (this.binding.epoch !== epoch) {
+    if (isSuperseded()) {
       throw new TransportFailure(
         TRANSPORT_ERROR_CODES.connectionFailed,
         "DSH connection rebound during modelCatalog probe"
       );
     }
     const res = await this.call<ModelCatalog>(fallback, {});
-    if (this.binding.epoch !== epoch) {
+    if (isSuperseded()) {
       throw new TransportFailure(
         TRANSPORT_ERROR_CODES.connectionFailed,
         "DSH connection rebound during modelCatalog probe"

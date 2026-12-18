@@ -108,6 +108,9 @@ export class SessionManager {
   private refreshEpoch = 0;
   /** 服务端能力与命令缓存代次：resetCapabilities() 时递增，供视图使旧服务模型目录失效。 */
   private capabilityEpoch = 0;
+  /** 命令清单拉取序号：防止并发/跨重连响应乱序覆盖最新缓存。 */
+  private commandLoadSeq = 0;
+  private latestCommandSeq = new Map<string, number>();
 
   get connectionEpoch(): number {
     return this.capabilityEpoch;
@@ -120,6 +123,18 @@ export class SessionManager {
     this.refreshEpoch += 1;
     this.capabilityEpoch += 1;
     this.commands.clear();
+    this.latestCommandSeq.clear();
+  }
+
+  /** 跨服务端切换时重置会话列表、当前会话与视图缓存，避免新服务显示旧服务残留会话。 */
+  resetForServerSwitch(): void {
+    this.resetCapabilities();
+    this.openEpoch += 1;
+    this.abortAllFollows();
+    this.currentId = undefined;
+    this.items = [];
+    this.byId.clear();
+    this.deps.store.clearAll();
   }
 
   constructor(private deps: SessionManagerDeps) {}
@@ -359,9 +374,11 @@ export class SessionManager {
     })();
   }
 
-  /** 重连后重新拉取尾页并重建视图（用于 current 会话与内联编辑会话）；不改变 currentId。 */
-  async resyncSession(sessionId: string): Promise<void> {
-    this.openEpoch += 1; // 使进行中的 openSession 失效，避免交错覆盖
+  /** 重连后重新拉取尾页并重建视图（用于 current 会话与内联编辑会话）；同服找不到该会话时清理失效状态。 */
+  async resyncSession(sessionId: string): Promise<"ok" | "not-found" | "failed"> {
+    if (this.currentId === undefined || this.currentId === sessionId) {
+      this.openEpoch += 1; // 仅作用于主视图相关同步，避免后台内联会话同步误伤主会话打开
+    }
     this.abortFollow(sessionId);
     // 重连前正在流式、且已有内容的文本（用于判定它是否被服务端丢弃）
     const streamedText = this.streamingTextOf(sessionId);
@@ -369,19 +386,34 @@ export class SessionManager {
     this.followControllers.set(sessionId, controller);
     try {
       const { iterator, first } = await this.openFollowSeeded(sessionId, controller.signal, { activate: true });
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) return "failed";
       if (first.done || first.value.type !== "snapshot") {
         controller.abort();
-        return; // 服务端暂不可用/协议异常时静默放弃，下一次重连会重试（视图未被改动，内容不丢）
+        return "failed"; // 服务端暂不可用/协议异常时静默放弃，下一次重连会重试（视图未被改动，内容不丢）
       }
       this.deps.store.dropView(sessionId);
       this.deps.store.applyFollowSnapshot(sessionId, first.value);
       this.notifyIfStreamedTextLost(sessionId, streamedText);
       this.consumeFollow(sessionId, controller, iterator);
-    } catch {
+      return "ok";
+    } catch (err) {
+      const wasAborted = controller.signal.aborted;
       controller.abort();
-      this.followControllers.delete(sessionId);
-      // 服务端暂不可用时静默放弃，下一次重连会重试
+      if (this.followControllers.get(sessionId) === controller) {
+        this.followControllers.delete(sessionId);
+      }
+      if (!wasAborted && err instanceof RemoteStreamError && err.code === "session/not-found") {
+        if (this.currentId === sessionId) {
+          this.currentId = undefined;
+        }
+        if (this.deps.settings.values.inlineEditSessionId === sessionId) {
+          this.deps.settings.values.inlineEditSessionId = "";
+          void this.deps.settings.save().catch(() => undefined);
+        }
+        this.deps.store.dropView(sessionId);
+        return "not-found";
+      }
+      return "failed";
     }
   }
 
@@ -492,10 +524,12 @@ export class SessionManager {
    */
   async loadCommands(sessionId: string): Promise<CommandDescriptor[]> {
     const epoch = this.capabilityEpoch;
+    const seq = ++this.commandLoadSeq;
+    this.latestCommandSeq.set(sessionId, seq);
     const res = await this.client.listCommands(sessionId);
     if (!res.ok) throw new Error(res.error.message);
     const list = narrowCommandDescriptors(res.value);
-    if (this.capabilityEpoch === epoch) {
+    if (this.capabilityEpoch === epoch && this.latestCommandSeq.get(sessionId) === seq) {
       this.commands.set(sessionId, list);
     }
     return list;

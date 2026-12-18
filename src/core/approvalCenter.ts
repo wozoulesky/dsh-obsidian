@@ -93,6 +93,17 @@ export class ApprovalCenter {
     }
   }
 
+  /** 清空上一服务端遗留的 clientId 与待决审批/提问（跨服务端切换时调用）。 */
+  clear(): void {
+    const hadPending = this.approvals.size > 0 || this.questions.size > 0;
+    this.clientId = undefined;
+    this.approvals.clear();
+    this.questions.clear();
+    if (hadPending) {
+      this.notify();
+    }
+  }
+
   /**
    * 接入一帧 $events 下行帧（0.1.2-rc.1 waterfall 契约）：
    * ready → 绑定 clientId；waterfall → 按 event 入队；cancel → 按 eventId 出队；emit 忽略。

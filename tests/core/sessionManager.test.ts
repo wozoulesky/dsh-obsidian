@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DshClient } from "../../src/transport/client";
-import { RemoteStreamError } from "../../src/transport/muxStream";
+import { RemoteStreamCarrierError, RemoteStreamError } from "../../src/transport/muxStream";
 import { SessionStore } from "../../src/core/store";
 import { SessionManager } from "../../src/core/sessionManager";
 import type { DshSettings } from "../../src/settings";
@@ -102,7 +102,7 @@ function notStubbed(name: string): never {
 
 function makeManager(
   fake: Partial<FakeClient> = {},
-  settingsOverride: Partial<DshSettings> = {},
+  settingsOverride: Partial<DshSettings["values"]> = {},
   vaultPath = "C:\\vault",
   extraDeps: { onInterruptedTurnDropped?: (sessionId: string) => void } = {}
 ) {
@@ -129,7 +129,7 @@ function makeManager(
     ...fake,
   } as unknown as DshClient;
   const store = new SessionStore();
-  const settings = { values: { historyPageSize: 50, ...settingsOverride } } as unknown as DshSettings;
+  const settings = { values: { historyPageSize: 50, ...settingsOverride }, save: async () => {} } as unknown as DshSettings;
   return {
     client,
     store,
@@ -1087,5 +1087,78 @@ describe("SessionManager.refresh 代次竞态防护", () => {
     manager.resetCapabilities();
     rejectSlowOld(new Error("old server timed out"));
     await expect(slowOldPromise).resolves.toBeUndefined();
+  });
+
+  it("resyncSession：session/not-found 时清理 currentId、inlineEditSessionId 与 store 并返回 not-found；传输断线返回 failed", async () => {
+    let mode: "snapshot" | "carrier-err" | "not-found" = "snapshot";
+    const { manager, store } = makeManager(
+      {
+        openStream: async (_ep, args) => {
+          if (mode === "carrier-err") throw new RemoteStreamCarrierError("transient carrier drop");
+          if (mode === "not-found") throw new RemoteStreamError("session/not-found", "session missing");
+          const sid = (args as { request?: { address?: { sessionId?: string } } })?.request?.address?.sessionId ?? "s1";
+          const s = makeStream<unknown>();
+          s.push(snapshot({ header: { version: 1, id: sid, createdAt: 1 } }));
+          return s.iterator;
+        },
+      },
+      { inlineEditSessionId: "s-inline" }
+    );
+    const settingsObj = (manager as unknown as { deps: { settings: { values: { inlineEditSessionId?: string }; save: () => Promise<void> } } }).deps.settings;
+    const saveCalls: number[] = [];
+    settingsObj.save = async () => {
+      saveCalls.push(1);
+    };
+
+    await manager.openSession("s1");
+    store.applyFollowSnapshot("s-inline", snapshot({ header: { version: 1, id: "s-inline", createdAt: 1 } }));
+    expect(manager.currentId).toBe("s1");
+    expect(store.getView("s1")).toBeDefined();
+    expect(store.getView("s-inline")).toBeDefined();
+
+    mode = "carrier-err";
+    await expect(manager.resyncSession("s1")).resolves.toBe("failed");
+    expect(manager.currentId).toBe("s1");
+    expect(store.getView("s1")).toBeDefined();
+
+    mode = "not-found";
+    await expect(manager.resyncSession("s1")).resolves.toBe("not-found");
+    expect(manager.currentId).toBeUndefined();
+    expect(store.getView("s1")).toBeUndefined();
+    expect(settingsObj.values.inlineEditSessionId).toBe("s-inline");
+
+    await expect(manager.resyncSession("s-inline")).resolves.toBe("not-found");
+    expect(settingsObj.values.inlineEditSessionId).toBe("");
+    expect(store.getView("s-inline")).toBeUndefined();
+    expect(saveCalls).toHaveLength(1);
+  });
+
+  it("loadCommands：resetCapabilities 或并发新请求到达后，滞后旧响应不得覆盖最新命令缓存", async () => {
+    const queue: Array<(v: { ok: true; value: Array<{ name: string; description: string }> }) => void> = [];
+    const { manager } = makeManager({
+      listCommands: () =>
+        new Promise((resolve) => {
+          queue.push(resolve);
+        }),
+    });
+
+    const p1 = manager.loadCommands("s1");
+    const p2 = manager.loadCommands("s1");
+    expect(queue).toHaveLength(2);
+    queue[1]({ ok: true, value: [{ name: "new-cmd", description: "latest" }] });
+    await p2;
+    expect(manager.cachedCommands("s1")?.map((c) => c.name)).toEqual(["new-cmd"]);
+
+    queue[0]({ ok: true, value: [{ name: "old-cmd", description: "stale" }] });
+    await p1;
+    expect(manager.cachedCommands("s1")?.map((c) => c.name)).toEqual(["new-cmd"]);
+
+    const p3 = manager.loadCommands("s1");
+    expect(queue).toHaveLength(3);
+    manager.resetCapabilities();
+    expect(manager.cachedCommands("s1")).toBeNull();
+    queue[2]({ ok: true, value: [{ name: "stale-after-reset", description: "stale" }] });
+    await p3;
+    expect(manager.cachedCommands("s1")).toBeNull();
   });
 });

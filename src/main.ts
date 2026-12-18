@@ -71,6 +71,9 @@ export default class DshPlugin extends Plugin {
   private activeConnectionSignature = "";
   /** 连接配置/入口切换代际（含无效配置与手动修改），用于废止在途诊断与自动发现。 */
   private connectionConfigEpoch = 0;
+  /** 最近一次生效的合法服务端入口与凭据路径（用于区分同服重连与跨服切换）。 */
+  private lastValidServerUrl = "";
+  private lastValidCredentialsPath = "";
 
   getConnectionConfigEpoch(): number {
     return this.connectionConfigEpoch;
@@ -149,14 +152,33 @@ export default class DshPlugin extends Plugin {
               // 物理连接就绪：重开两条全局流（首次连接与每次重连统一走这里；
               // $events 重开会拿新 clientId，approvals 由 ready 帧重新绑定）
               this.globalStreams?.startAll();
-              // 重连后 resync current 会话与内联编辑会话（沿用旧逻辑：view 存在的才重建）
+              // 重连后 resync current 会话与内联编辑会话（沿用旧逻辑：view 存在的才重建）；同服找不到会话则刷新列表由视图切到可用会话
               void (async () => {
+                const resyncEpoch = this.connectionConfigEpoch;
                 const targets = new Set<string>();
                 if (runtime.manager.currentId) targets.add(runtime.manager.currentId);
                 const inlineId = this.settings.values.inlineEditSessionId;
                 if (inlineId && runtime.store.getView(inlineId)) targets.add(inlineId);
-                for (const id of targets) {
-                  runtime.manager.resyncSession(id).catch((err) => console.error("[dsh-bridge] 重连同步失败:", err));
+                if (targets.size === 0) return;
+                const outcomes = await Promise.all(
+                  Array.from(targets, (id) =>
+                    runtime.manager.resyncSession(id).catch((err) => {
+                      console.error("[dsh-bridge] 重连同步失败:", err);
+                      return "failed" as const;
+                    })
+                  )
+                );
+                if (
+                  outcomes.includes("not-found") &&
+                  !this.disposed &&
+                  this.connectionConfigEpoch === resyncEpoch &&
+                  runtime.muxState === "connected" &&
+                  !runtime.manager.currentId
+                ) {
+                  await runtime.manager.refresh().catch((err) => console.error("[dsh-bridge] 重连后刷新会话列表失败:", err));
+                  if (!this.disposed && this.connectionConfigEpoch === resyncEpoch) {
+                    this.notifyConnectionListeners();
+                  }
                 }
               })();
             }
@@ -207,6 +229,8 @@ export default class DshPlugin extends Plugin {
       this.activeConnectionSignature = validConfiguredUrl
         ? this.connectionSignature(configuredUrl)
         : this.invalidConnectionSignature(configuredUrl);
+      this.lastValidServerUrl = validConfiguredUrl ? configuredUrl : "";
+      this.lastValidCredentialsPath = validConfiguredUrl ? (this.settings.values.dshCredentialsPath || "") : "";
 
       this.syncProtectedSessions();
       this.disposers.push(store.onChange(() => this.syncProtectedSessions()));
@@ -347,6 +371,33 @@ export default class DshPlugin extends Plugin {
     return provider;
   }
 
+  /** 判断下一连接入口是否与上一合法入口属于同一 DSH 服务端（同 URL，或同凭据的本机明文动态端口）。 */
+  private isSameServerScope(nextUrl: string): boolean {
+    if (!this.lastValidServerUrl) return false;
+    const prevCreds = this.lastValidCredentialsPath;
+    const nextCreds = this.settings.values.dshCredentialsPath || "";
+    if (sameUrl(this.lastValidServerUrl, nextUrl)) return true;
+    return (
+      canDiscoverLocalHttpUrl(this.lastValidServerUrl) &&
+      canDiscoverLocalHttpUrl(nextUrl) &&
+      prevCreds === nextCreds
+    );
+  }
+
+  /** 按同服重连 vs 跨服切换分流清理服务端能力/会话/待决审批状态，并记录最新合法入口。 */
+  private syncReboundState(nextUrl: string): void {
+    if (!this.runtime) return;
+    if (this.isSameServerScope(nextUrl)) {
+      this.runtime.manager.resetCapabilities();
+    } else {
+      this.runtime.approvals.clear();
+      this.runtime.manager.resetForServerSwitch();
+      this.syncProtectedSessions();
+    }
+    this.lastValidServerUrl = nextUrl;
+    this.lastValidCredentialsPath = this.settings.values.dshCredentialsPath || "";
+  }
+
   /**
    * 同步设置页里的连接配置（DSH 地址 / 凭据路径 / CA 证书路径）到运行中客户端。
    * 当地址无效时立刻停用旧连接并阻止回退旧服务；当配置变化且地址合法时执行原地热切换。
@@ -365,6 +416,7 @@ export default class DshPlugin extends Plugin {
         // 必须先 stop() 再 rebindBaseUrl()，避免无效地址触发 mux 自动重连，并立即终止旧连接与活跃流
         this.runtime.mux.stop();
         this.runtime.client.rebindBaseUrl(targetUrl, this.invalidUrlCookieHeader(targetUrl), null);
+        this.runtime.approvals.clear();
         this.runtime.manager.resetCapabilities();
         this.runtime.muxState = "reconnecting";
         this.activeConnectionSignature = invalidSig;
@@ -384,9 +436,9 @@ export default class DshPlugin extends Plugin {
     this.refindState = createRefindState();
     this.runtime.client.rebindBaseUrl(targetUrl, this.authFor(targetUrl), tls);
     if (wasStoppedForInvalid) this.runtime.mux.start();
-    this.runtime.manager.resetCapabilities();
     this.activeConnectionSignature = nextSig;
     this.connectionConfigEpoch += 1;
+    this.syncReboundState(targetUrl);
     this.notifyConnectionListeners();
     this.runtime.manager
       .refresh()
@@ -446,35 +498,44 @@ export default class DshPlugin extends Plugin {
   async probeDshUrl(url: string): Promise<boolean> {
     if (this.disposed) return false;
     try {
+      const startEpoch = this.connectionConfigEpoch;
+      const startCreds = this.settings.values.dshCredentialsPath ?? "";
+      const startCa = this.settings.values.dshCaCertPath ?? "";
       const tlsProvider = this.tlsProvider;
+      const isProbeStale = (): boolean =>
+        this.disposed ||
+        this.connectionConfigEpoch !== startEpoch ||
+        (this.settings.values.dshCredentialsPath ?? "") !== startCreds ||
+        (this.settings.values.dshCaCertPath ?? "") !== startCa ||
+        this.tlsProvider !== tlsProvider;
       const key = this.authPoolKey(url);
       const pooled = this.authPool.get(key);
       const auth = pooled ?? new DshCookieAuth(this.authOptions(url));
       const client = new DshClient({
         baseUrl: url,
         auth,
-        tls: tlsProvider
-          ? async (targetUrl) => {
-              if (this.disposed || this.tlsProvider !== tlsProvider) {
-                throw new TransportFailure(
-                  TRANSPORT_ERROR_CODES.connectionFailed,
-                  "TLS provider superseded during probe"
-                );
-              }
-              const resolved = await tlsProvider.resolveForUrl(targetUrl);
-              if (this.disposed || this.tlsProvider !== tlsProvider) {
-                throw new TransportFailure(
-                  TRANSPORT_ERROR_CODES.connectionFailed,
-                  "TLS provider superseded during probe"
-                );
-              }
-              return resolved;
-            }
-          : undefined,
+        shouldAbort: isProbeStale,
+        tls: async (targetUrl) => {
+          if (isProbeStale()) {
+            throw new TransportFailure(
+              TRANSPORT_ERROR_CODES.connectionFailed,
+              "TLS provider superseded during probe"
+            );
+          }
+          if (!tlsProvider) return {};
+          const resolved = await tlsProvider.resolveForUrl(targetUrl);
+          if (isProbeStale()) {
+            throw new TransportFailure(
+              TRANSPORT_ERROR_CODES.connectionFailed,
+              "TLS provider superseded during probe"
+            );
+          }
+          return resolved;
+        },
         timeoutMs: PROBE_TIMEOUT_MS,
       });
       const result = await client.list();
-      if (this.disposed) return false;
+      if (isProbeStale()) return false;
       if (result.ok === true) {
         if (!pooled) this.rememberAuth(key, auth);
         return true;
@@ -624,11 +685,11 @@ export default class DshPlugin extends Plugin {
     const tls = this.tlsProvider ?? this.rebuildTlsProvider();
     runtime.client.rebindBaseUrl(newUrl, this.authFor(newUrl), tls);
     if (wasStoppedForInvalid) runtime.mux.start();
-    runtime.manager.resetCapabilities();
     this.refindState = createRefindState();
     this.settings.values.dshUrl = newUrl;
     this.activeConnectionSignature = this.connectionSignature(this.settings.dshUrl);
     this.connectionConfigEpoch += 1;
+    this.syncReboundState(newUrl);
     await this.settings.save().catch(() => {
       // 落盘失败不影响本次会话：内存与已切换的连接都已是新地址
     });

@@ -1280,4 +1280,205 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("跨服切换清空 currentId、store 视图与待决审批；同服仅改 CA 或同凭据动态端口保留当前会话", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsh-main-server-switch-"));
+    const credsPath = join(dir, ".credentials.yaml");
+    const caPath1 = join(dir, "ca1.pem");
+    const caPath2 = join(dir, "ca2.pem");
+    const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+    writeFileSync(
+      credsPath,
+      ["records:", "  client-connection/browser-session:", "    kind: grant", "    payload:", "      version: 1", `      secret: ${secretB64}`, ""].join("\n")
+    );
+    writeFileSync(caPath1, TEST_ROOT_CA_PEM, "utf8");
+    writeFileSync(caPath2, TEST_ROOT_CA_PEM, "utf8");
+
+    const plugin = new DshPlugin(null as never, null as never);
+    try {
+      vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
+      state.initialSettings = {
+        dshUrl: "http://127.0.0.1:3080",
+        dshCredentialsPath: credsPath,
+        dshCaCertPath: caPath1,
+      };
+      await plugin.onload();
+      await flush();
+
+      await plugin.runtime.manager.openSession("s1");
+      plugin.runtime.approvals.ingest({
+        type: "waterfall",
+        eventId: "a1",
+        event: "approval/request",
+        agentId: "s1",
+        request: { toolName: "bash" },
+      });
+      expect(plugin.runtime.manager.currentId).toBe("s1");
+      expect(plugin.runtime.store.getView("s1")).toBeDefined();
+      expect(plugin.runtime.approvals.pendingApprovals).toHaveLength(1);
+
+      // 1) 同服本机动态端口变更（同凭据）：保留 currentId、视图与待决审批
+      plugin.settings.values.dshUrl = "http://127.0.0.1:4090";
+      await plugin.syncConnectionConfig();
+      expect(plugin.runtime.manager.currentId).toBe("s1");
+      expect(plugin.runtime.store.getView("s1")).toBeDefined();
+      expect(plugin.runtime.approvals.pendingApprovals).toHaveLength(1);
+
+      // 2) 跨服切换（http -> remote https）：清空 currentId、store 视图与待决审批
+      plugin.settings.values.dshUrl = "https://100.64.0.10:8443";
+      await plugin.syncConnectionConfig();
+      expect(plugin.runtime.manager.currentId).toBeUndefined();
+      expect(plugin.runtime.manager.sessions).toEqual([]);
+      expect(plugin.runtime.store.getView("s1")).toBeUndefined();
+      expect(plugin.runtime.approvals.pendingApprovals).toEqual([]);
+
+      // 3) 远程服 B 上仅改 CA 证书：属于同服重连，保留 s2 与视图
+      await plugin.runtime.manager.openSession("s2");
+      plugin.settings.values.dshCaCertPath = caPath2;
+      await plugin.syncConnectionConfig();
+      expect(plugin.runtime.manager.currentId).toBe("s2");
+      expect(plugin.runtime.store.getView("s2")).toBeDefined();
+
+      // 4) Server B -> 非法地址过渡 -> Server C：仍识别为跨服切换，清空 s2 与视图
+      plugin.settings.values.dshUrl = "100.64.0.10:8443";
+      await plugin.syncConnectionConfig();
+      plugin.settings.values.dshUrl = "https://100.64.0.20:8443";
+      await plugin.syncConnectionConfig();
+      expect(plugin.runtime.manager.currentId).toBeUndefined();
+      expect(plugin.runtime.store.getView("s2")).toBeUndefined();
+
+      // 5) Server C -> 非法地址过渡 -> 改回 Server C：属于同服恢复，保留 s3 与视图
+      await plugin.runtime.manager.openSession("s3");
+      plugin.settings.values.dshUrl = "not-a-url";
+      await plugin.syncConnectionConfig();
+      plugin.settings.values.dshUrl = "https://100.64.0.20:8443";
+      await plugin.syncConnectionConfig();
+      expect(plugin.runtime.manager.currentId).toBe("s3");
+      expect(plugin.runtime.store.getView("s3")).toBeDefined();
+    } finally {
+      plugin.onunload();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("onState connected 重连同步返回 not-found 时触发会话列表刷新并通知连接监听者", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    try {
+      vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
+      await plugin.onload();
+      await flush();
+
+      await plugin.runtime.manager.openSession("gone-s1");
+      refreshSpy.mockClear();
+      const resyncSpy = vi.spyOn(plugin.runtime.manager, "resyncSession").mockImplementationOnce(async () => {
+        plugin.runtime.manager.currentId = undefined;
+        plugin.runtime.store.dropView("gone-s1");
+        return "not-found";
+      });
+      const onConn = vi.fn();
+      plugin.runtime.onConnectionChange(onConn);
+
+      state.muxInstances[0].onState?.("connected");
+      await flush();
+      await flush();
+
+      expect(resyncSpy).toHaveBeenCalledWith("gone-s1");
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(onConn.mock.calls.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      plugin.onunload();
+    }
+  });
+
+  it("probeDshUrl 在途遇配置变更后：延迟 401 不发送第 2 次重试请求，延迟 200 也返回 false 且均不污染 authPool", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsh-main-probe-abort-"));
+    const credsPath = join(dir, ".credentials.yaml");
+    const caPath1 = join(dir, "ca1.pem");
+    const caPath2 = join(dir, "ca2.pem");
+    const caPath3 = join(dir, "ca3.pem");
+    const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+    writeFileSync(
+      credsPath,
+      ["records:", "  client-connection/browser-session:", "    kind: grant", "    payload:", "      version: 1", `      secret: ${secretB64}`, ""].join("\n")
+    );
+    writeFileSync(caPath1, TEST_ROOT_CA_PEM, "utf8");
+    writeFileSync(caPath2, TEST_ROOT_CA_PEM, "utf8");
+    writeFileSync(caPath3, TEST_ROOT_CA_PEM, "utf8");
+
+    let httpsRequests = 0;
+    let enteredReq1!: () => void;
+    let releaseReq1!: () => void;
+    let enteredReq2!: () => void;
+    let releaseReq2!: () => void;
+    const req1Entered = new Promise<void>((r) => (enteredReq1 = r));
+    const req1Hold = new Promise<void>((r) => (releaseReq1 = r));
+    const req2Entered = new Promise<void>((r) => (enteredReq2 = r));
+    const req2Hold = new Promise<void>((r) => (releaseReq2 = r));
+
+    const srv = createHttpsServer({ cert: TEST_LEAF_CERT_PEM, key: TEST_LEAF_KEY_PEM }, (req, res) => {
+      httpsRequests += 1;
+      const idx = httpsRequests;
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        void (async () => {
+          const parsed = JSON.parse(body || "{}") as { rpcId?: string };
+          if (idx === 1) {
+            enteredReq1();
+            await req1Hold;
+            res.writeHead(401, { "content-type": "application/json" });
+            res.end(JSON.stringify({ type: "server-response", rpcId: parsed.rpcId ?? "1", payload: { ok: false, error: { code: "auth/unauthorized", message: "expired" } } }));
+            return;
+          }
+          if (idx === 2) {
+            enteredReq2();
+            await req2Hold;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ type: "server-response", rpcId: parsed.rpcId ?? "2", payload: { ok: true, value: { items: [] } } }));
+        })();
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const httpsUrl = `https://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+    const plugin = new DshPlugin(null as never, null as never);
+    try {
+      state.initialSettings = {
+        dshUrl: "http://127.0.0.1:3080",
+        dshCredentialsPath: credsPath,
+        dshCaCertPath: caPath1,
+      };
+      vi.spyOn(plugin, "probeDshUrl").mockResolvedValueOnce(false);
+      await plugin.onload();
+      await flush();
+
+      const authPool = (plugin as unknown as { authPool: Map<string, unknown> }).authPool;
+
+      // 场景 1：探测发出后修改 CA 与重绑配置，延迟返回 HTTP 401 -> 不允许 401 重试，且不入 authPool
+      const probe401 = plugin.probeDshUrl(httpsUrl);
+      await req1Entered;
+      plugin.settings.values.dshCaCertPath = caPath2;
+      await plugin.syncConnectionConfig();
+      releaseReq1();
+
+      await expect(probe401).resolves.toBe(false);
+      expect(httpsRequests).toBe(1);
+      expect(Array.from(authPool.keys()).some((k) => k.startsWith(`${httpsUrl}\0`))).toBe(false);
+
+      // 场景 2：探测发出后修改 CA，延迟返回 HTTP 200 -> 仍抛弃响应返回 false，不写入 authPool
+      const probe200 = plugin.probeDshUrl(httpsUrl);
+      await req2Entered;
+      plugin.settings.values.dshCaCertPath = caPath3;
+      releaseReq2();
+
+      await expect(probe200).resolves.toBe(false);
+      expect(httpsRequests).toBe(2);
+      expect(Array.from(authPool.keys()).some((k) => k.startsWith(`${httpsUrl}\0`))).toBe(false);
+    } finally {
+      plugin.onunload();
+      await new Promise<void>((r) => srv.close(() => r()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

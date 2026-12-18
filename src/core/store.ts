@@ -398,4 +398,13 @@ export class SessionStore {
     this.titles.delete(sessionId);
     this.notify();
   }
+
+  /** 清空全部会话视图、投影与标题缓存（跨服务端切换时重置视图）。 */
+  clearAll(): void {
+    if (this.views.size === 0 && this.projections.size === 0 && this.titles.size === 0) return;
+    this.views.clear();
+    this.projections.clear();
+    this.titles.clear();
+    this.notify();
+  }
 }

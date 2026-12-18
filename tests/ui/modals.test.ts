@@ -5,7 +5,7 @@ import { SessionStore } from "../../src/core/store";
 import type { DshRuntime } from "../../src/main";
 import type { MuxState } from "../../src/transport/muxStream";
 import type { PendingApproval, PendingQuestion } from "../../src/core/approvalCenter";
-import type { AskUserQuestionAnswerItem, ModelCatalog, RpcResult } from "../../src/transport/types";
+import type { AskUserQuestionAnswerItem, CommandDescriptor, ModelCatalog, RpcResult } from "../../src/transport/types";
 import {
   MockElement,
   WorkspaceLeaf,
@@ -241,8 +241,8 @@ function createChatViewHarness(opts: ChatViewHarnessOptions = {}) {
       });
     }),
     loadOlder: vi.fn(async (_id: string) => false),
-    loadCommands: vi.fn(async (_id: string) => []),
-    cachedCommands: vi.fn(() => null),
+    loadCommands: vi.fn(async (_id: string): Promise<CommandDescriptor[]> => []),
+    cachedCommands: vi.fn((): CommandDescriptor[] | null => null),
     newSession: vi.fn(async () => "s-new"),
     cancel: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
     modelCatalog: vi.fn(
@@ -1118,6 +1118,86 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
     resolveSlowA(makeCat("model-A"));
     await vi.advanceTimersByTimeAsync(200);
     expect(modelSelect.options.map((o) => (o as unknown as MockElement).text)).toEqual(["model-B · Provider"]);
+
+    await view.onClose();
+  });
+
+  it("跨服切换清空 currentId 与 store 后，新服务会话到达自动打开新会话（避免停留在空白旧页）", async () => {
+    const { view, runtime, manager, store, sessions, emitConnectionChange } = createChatViewHarness({
+      sessions: [{ sessionId: "old-s1", updatedAt: 1 }],
+      currentId: "old-s1",
+    });
+    store.applyFollowSnapshot("old-s1", {
+      type: "snapshot",
+      header: { version: 1, id: "old-s1", createdAt: 1 },
+      cursor: 0,
+      records: [],
+      hasMore: false,
+      projections: { asOfSeq: 1, values: { title: "旧服会话" } },
+    });
+    (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://100.64.0.1:8443";
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 0;
+
+    await view.onOpen();
+    expect(manager.openSession).not.toHaveBeenCalled();
+
+    // 模拟跨服切换（syncConnectionConfig 清空 currentId/store，随后新服列表到位）
+    sessions.length = 0;
+    sessions.push({ sessionId: "new-s1", updatedAt: 10 });
+    manager.currentId = undefined;
+    store.clearAll();
+    (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://100.64.0.2:8443";
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 1;
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(manager.openSession).toHaveBeenCalledWith("new-s1");
+    expect(manager.currentId).toBe("new-s1");
+    const select = (view.contentEl as unknown as MockElement).findAll("select")[0];
+    expect(select.value).toBe("new-s1");
+
+    await view.onClose();
+  });
+
+  it("重连或同服 CA 重绑清空命令缓存后，恢复连接或配置变更自动重拉当前会话斜杠命令清单", async () => {
+    let cached: Array<{ name: string; description: string }> | null = null;
+    const { view, runtime, manager, store, emitConnectionChange } = createChatViewHarness({
+      sessions: [{ sessionId: "s1", updatedAt: 1 }],
+      currentId: "s1",
+      muxState: "reconnecting",
+    });
+    store.applyFollowSnapshot("s1", {
+      type: "snapshot",
+      header: { version: 1, id: "s1", createdAt: 1 },
+      cursor: 0,
+      records: [],
+      hasMore: false,
+      projections: { asOfSeq: 1, values: { title: "当前会话" } },
+    });
+    manager.cachedCommands.mockImplementation(() => cached);
+    manager.loadCommands.mockImplementation(async () => {
+      cached = [{ name: "compact", description: "compact" }];
+      return cached;
+    });
+    (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://100.64.0.10:8443";
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 0;
+
+    await view.onOpen();
+    expect(manager.loadCommands).not.toHaveBeenCalled();
+
+    // 1) 断线恢复为 connected：为 currentId 重拉命令清单
+    runtime.muxState = "connected";
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(manager.loadCommands).toHaveBeenCalledTimes(1);
+    expect(manager.loadCommands).toHaveBeenCalledWith("s1");
+
+    // 2) 已连接态仅重绑 CA（resetCapabilities 清空 commands 并递增 connectionEpoch）：再次重拉
+    cached = null;
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 1;
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(manager.loadCommands).toHaveBeenCalledTimes(2);
 
     await view.onClose();
   });
