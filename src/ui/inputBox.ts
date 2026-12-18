@@ -25,15 +25,25 @@ export interface StashedDraftBatch {
   images: ReadyImage[];
 }
 
+export interface OrderedDraftBatch extends StashedDraftBatch {
+  readonly order: number;
+}
+
 /**
  * 托管在视图生命周期之外（挂于 `DshRuntime`）的未发送/失败草稿暂存区：
  * 关闭聊天面板再重开、或在途提交在面板关闭后才被阻断/失败，正文与图片均保留，直到用户恢复/忽略或插件卸载。
  */
 export class UnsentDraftStore {
-  private items: StashedDraftBatch[] = [];
+  private items: Array<{ order: number; text: string; images: ReadyImage[] }> = [];
+  private seq = 0;
+  private disposed = false;
   private listeners = new Set<() => void>();
 
   get batches(): readonly StashedDraftBatch[] {
+    return this.items.map(({ text, images }) => ({ text, images }));
+  }
+
+  get orderedBatches(): readonly OrderedDraftBatch[] {
     return this.items;
   }
 
@@ -41,17 +51,55 @@ export class UnsentDraftStore {
     return this.items.length === 0;
   }
 
+  reserveOrder(): number {
+    return ++this.seq;
+  }
+
+  insert(batch: StashedDraftBatch, order?: number): void {
+    if (this.disposed) return;
+    const assigned = order ?? this.reserveOrder();
+    if (assigned > this.seq) this.seq = assigned;
+    const entry = {
+      order: assigned,
+      text: batch.text,
+      images: [...batch.images],
+    };
+    const idx = this.items.findIndex((it) => it.order > assigned);
+    if (idx === -1) {
+      this.items.push(entry);
+    } else {
+      this.items.splice(idx, 0, entry);
+    }
+    this.notify();
+  }
+
   push(batch: StashedDraftBatch): void {
-    this.items.push({ text: batch.text, images: [...batch.images] });
+    this.insert(batch);
+  }
+
+  replaceOrdered(next: readonly OrderedDraftBatch[]): void {
+    if (this.disposed) return;
+    this.items = next
+      .map((b) => {
+        if (b.order > this.seq) this.seq = b.order;
+        return { order: b.order, text: b.text, images: [...b.images] };
+      })
+      .sort((a, b) => a.order - b.order);
     this.notify();
   }
 
   replaceAll(next: readonly StashedDraftBatch[]): void {
-    this.items = next.map((b) => ({ text: b.text, images: [...b.images] }));
+    if (this.disposed) return;
+    this.items = next.map((b) => ({
+      order: this.reserveOrder(),
+      text: b.text,
+      images: [...b.images],
+    }));
     this.notify();
   }
 
   removeImage(batchIndex: number, imageIndex: number): void {
+    if (this.disposed) return;
     const batch = this.items[batchIndex];
     if (!batch) return;
     if (imageIndex < 0 || imageIndex >= batch.images.length) return;
@@ -68,7 +116,14 @@ export class UnsentDraftStore {
     this.notify();
   }
 
+  dispose(): void {
+    this.disposed = true;
+    this.items = [];
+    this.listeners.clear();
+  }
+
   onChange(listener: () => void): () => void {
+    if (this.disposed) return () => undefined;
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
@@ -128,6 +183,8 @@ export class DshInputBox {
   private draftStoreRef: UnsentDraftStore | null = null;
   private draftStoreUnsub: (() => void) | null = null;
   private draftBarEl: HTMLElement | null = null;
+  /** 编辑区当前草稿对应的原始顺序号：用于关闭写回或失败回退时保持原有前后顺序。 */
+  private composerOrder: number | null = null;
   private disposed = false;
   /** IME 组合输入中（compositionstart → true，compositionend → false）：此期间 Enter 归输入法。 */
   private composing = false;
@@ -155,7 +212,10 @@ export class DshInputBox {
     this.textarea.addEventListener("compositionend", () => {
       this.composing = false;
     });
-    this.textarea.addEventListener("input", () => this.scheduleSuggest());
+    this.textarea.addEventListener("input", () => {
+      this.syncComposerOrderAfterEdit();
+      this.scheduleSuggest();
+    });
     this.buildAttachBar();
 
     const vault = this.runtime.plugin.app.vault;
@@ -178,8 +238,9 @@ export class DshInputBox {
     }
   }
 
-  /** view 关闭时调用：取消挂起的联想查询、注销 vault 与草稿监听并清理当前 DOM；跨视图暂存草稿保留在 UnsentDraftStore 中。 */
+  /** view 关闭时调用：取消挂起的联想查询、注销 vault 与草稿监听、把编辑区未提交内容写回 UnsentDraftStore 并清理当前 DOM。 */
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
     if (this.suggestTimer !== null) {
       clearTimer(this.suggestTimer);
@@ -191,11 +252,31 @@ export class DshInputBox {
     this.mentionIndex.invalidate();
     this.draftStoreUnsub?.();
     this.draftStoreUnsub = null;
+    const rawComposerText = this.textarea.value;
+    const normalizedComposerText = rawComposerText.trim().length > 0 ? rawComposerText : "";
+    if (normalizedComposerText.length > 0 || this.pendingImages.length > 0) {
+      const order = this.composerOrder ?? this.draftStore.reserveOrder();
+      this.draftStore.insert(
+        {
+          text: normalizedComposerText,
+          images: [...this.pendingImages],
+        },
+        order
+      );
+    }
+    this.composerOrder = null;
+    this.textarea.value = "";
     this.pendingImages = [];
     this.renderChips(); // 同步清掉 DOM 中的已选 chip，同时保留外部 draftStore 里的未发草稿以供重开恢复
     this.draftBarEl?.remove();
     this.draftBarEl = null;
     this.closeSuggest();
+  }
+
+  private syncComposerOrderAfterEdit(): void {
+    if (this.textarea.value.length === 0 && this.pendingImages.length === 0) {
+      this.composerOrder = null;
+    }
   }
 
   focus(): void {
@@ -237,19 +318,20 @@ export class DshInputBox {
    *   供用户直接编辑正文或逐张移除图片，杜绝草稿被锁死；实际发送前仍严格校验当前会话 imageLimits。
    */
   restoreUnsentDraft(): void {
-    const currentBatches = this.draftStore.batches;
+    const currentBatches = this.draftStore.orderedBatches;
     if (currentBatches.length === 0) return;
     const limits = this.currentImageLimits();
     let workingImages = [...this.pendingImages];
     const restoredTexts: string[] = [];
     const prependedImages: ReadyImage[] = [];
-    const remainingBatches: StashedDraftBatch[] = [];
+    const remainingBatches: Array<{ order: number; text: string; images: ReadyImage[] }> = [];
+    let minRestoredOrder: number | null = null;
     let blockedRejection: ImageRejection | null = null;
     let overLimitRestoredWarning: ImageRejection | null = null;
 
     for (const batch of currentBatches) {
       if (blockedRejection !== null) {
-        remainingBatches.push({ text: batch.text, images: [...batch.images] });
+        remainingBatches.push({ order: batch.order, text: batch.text, images: [...batch.images] });
         continue;
       }
       const rejection =
@@ -259,10 +341,13 @@ export class DshInputBox {
       if (rejection !== null) {
         if (workingImages.length > 0) {
           blockedRejection = rejection;
-          remainingBatches.push({ text: batch.text, images: [...batch.images] });
+          remainingBatches.push({ order: batch.order, text: batch.text, images: [...batch.images] });
           continue;
         }
         overLimitRestoredWarning = rejection;
+        if (minRestoredOrder === null || batch.order < minRestoredOrder) {
+          minRestoredOrder = batch.order;
+        }
         if (batch.text.length > 0) {
           restoredTexts.push(batch.text);
         }
@@ -270,6 +355,9 @@ export class DshInputBox {
         workingImages = [...prependedImages];
         blockedRejection = rejection;
         continue;
+      }
+      if (minRestoredOrder === null || batch.order < minRestoredOrder) {
+        minRestoredOrder = batch.order;
       }
       if (batch.text.length > 0) {
         restoredTexts.push(batch.text);
@@ -292,8 +380,12 @@ export class DshInputBox {
       this.pendingImages = [...prependedImages, ...this.pendingImages];
       this.renderChips();
     }
+    if (minRestoredOrder !== null && (restoredTexts.length > 0 || prependedImages.length > 0)) {
+      this.composerOrder =
+        this.composerOrder !== null ? Math.min(this.composerOrder, minRestoredOrder) : minRestoredOrder;
+    }
 
-    this.draftStore.replaceAll(remainingBatches);
+    this.draftStore.replaceOrdered(remainingBatches);
     const noticeRejection = overLimitRestoredWarning ?? blockedRejection;
     if (noticeRejection !== null) {
       new Notice(formatImageRejection(noticeRejection, limits, (k, p) => this.runtime.i18n.t(k, p)));
@@ -355,6 +447,7 @@ export class DshInputBox {
       const remove = chip.createEl("button", { cls: "dsh-attach-remove", text: "✕", attr: { type: "button" } });
       remove.addEventListener("click", () => {
         this.pendingImages.splice(index, 1);
+        this.syncComposerOrderAfterEdit();
         this.renderChips();
       });
     });
@@ -411,6 +504,8 @@ export class DshInputBox {
         }
       }
       // 提交瞬间独立认领本批文本与图片，避免重叠发送重复带图或彼此误清附件
+      const submissionOrder = this.composerOrder ?? this.draftStore.reserveOrder();
+      this.composerOrder = null;
       this.textarea.value = "";
       if (sentImages.length > 0) {
         this.pendingImages = [];
@@ -425,7 +520,7 @@ export class DshInputBox {
         ok = false;
       }
       if (!ok) {
-        this.recoverFailedSubmission(rawText, sentImages);
+        this.recoverFailedSubmission(rawText, sentImages, submissionOrder);
       }
       return;
     }
@@ -514,14 +609,17 @@ export class DshInputBox {
     this.textarea.focus();
   }
 
-  private recoverFailedSubmission(rawText: string, sentImages: ReadyImage[]): void {
+  private recoverFailedSubmission(rawText: string, sentImages: ReadyImage[], submissionOrder: number): void {
     const normalizedText = rawText.trim().length > 0 ? rawText : "";
     if (this.disposed) {
       if (normalizedText.length > 0 || sentImages.length > 0) {
-        this.draftStore.push({
-          text: normalizedText,
-          images: [...sentImages],
-        });
+        this.draftStore.insert(
+          {
+            text: normalizedText,
+            images: [...sentImages],
+          },
+          submissionOrder
+        );
       }
       return;
     }
@@ -542,14 +640,20 @@ export class DshInputBox {
         this.pendingImages = [...sentImages];
         this.renderChips();
       }
+      if (rawText.length > 0 || sentImages.length > 0) {
+        this.composerOrder = submissionOrder;
+      }
       return;
     }
 
     if (normalizedText.length > 0 || sentImages.length > 0) {
-      this.draftStore.push({
-        text: normalizedText,
-        images: [...sentImages],
-      });
+      this.draftStore.insert(
+        {
+          text: normalizedText,
+          images: [...sentImages],
+        },
+        submissionOrder
+      );
     }
   }
 

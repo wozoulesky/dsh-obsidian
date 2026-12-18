@@ -865,8 +865,8 @@ describe("图片附件（TASK-030）", () => {
     }
   });
 
-  it("关闭输入框/视图后重开：已暂存批次与关闭后才失败的在途提交均不丢失", async () => {
-    // A. 已暂存的草稿经过 dispose() 后，在同一 runtime 重建新 DshInputBox 时自动出现并可恢复
+  it("关闭输入框/视图后重开：已暂存批次、在途失败提交、恢复后未发及直接回填草稿均不丢失", async () => {
+    // A. 已暂存的草稿与编辑区尚未发送的新草稿在 dispose() 后均按时间顺序保留，重开新 DshInputBox 时自动出现并可恢复
     {
       let resolveSend!: (ok: boolean) => void;
       const { box, container, runtime, textarea, attachBtn } = attachSetup(
@@ -887,19 +887,22 @@ describe("图片附件（TASK-030）", () => {
 
       box.dispose();
       expect(container.children).toHaveLength(2); // 旧 DOM 已摘掉暂存条
+      expect(runtime.unsentDrafts?.batches).toHaveLength(2);
 
       const container2 = new FakeEl();
       const box2 = new DshInputBox(container2 as unknown as HTMLElement, runtime, () => undefined, async () => true, () => undefined);
       expect(container2.children).toHaveLength(3);
+      expect(container2.children[2].children[3].children).toHaveLength(2);
       expect(container2.children[2].children[3].children[0].children[0].text).toBe(longText);
+      expect(container2.children[2].children[3].children[1].children[0].text).toBe("新草稿");
       container2.children[2].children[1].dispatch("click");
-      expect(container2.children[0].children[0].value).toBe(longText);
+      expect(container2.children[0].children[0].value).toBe(`${longText}\n新草稿`);
       expect(container2.children[1].children[0].children).toHaveLength(1);
       expect(container2.children[1].children[0].children[0].children[0].text).toContain("persist.png");
       expect(box2.unsentDraft).toBeNull();
     }
 
-    // B. 提交尚在途时调用 dispose()，随后重开并最终失败 → 失败正文与图片直接进外部 store 并同步体现在新实例上
+    // B. 提交尚在途且编辑区又输入了未发新草稿时调用 dispose()，随后在途请求最终失败 → 较早的在途批次排在较晚的编辑区草稿之前
     {
       let resolveSend!: (ok: boolean) => void;
       const { box, runtime, textarea, attachBtn } = attachSetup(
@@ -912,21 +915,142 @@ describe("图片附件（TASK-030）", () => {
       textarea.type("关窗后失败消息");
       textarea.pressEnter();
 
+      textarea.type("关窗前新草稿");
       box.dispose();
 
       const container2 = new FakeEl();
       const box2 = new DshInputBox(container2 as unknown as HTMLElement, runtime, () => undefined, async () => true, () => undefined);
-      expect(container2.children).toHaveLength(2);
+      expect(container2.children).toHaveLength(3);
+      expect(box2.unsentDraft).toBe("关窗前新草稿");
 
       resolveSend(false);
       await flush();
 
-      expect(box2.unsentDraft).toBe("关窗后失败消息");
+      expect(box2.unsentDraft).toBe("关窗后失败消息\n关窗前新草稿");
       expect(box2.unsentImages).toEqual([expect.objectContaining({ path: "inflight.png" })]);
       expect(container2.children).toHaveLength(3);
       container2.children[2].children[1].dispatch("click");
-      expect(container2.children[0].children[0].value).toBe("关窗后失败消息");
+      expect(container2.children[0].children[0].value).toBe("关窗后失败消息\n关窗前新草稿");
       expect(container2.children[1].children[0].children[0].children[0].text).toContain("inflight.png");
+    }
+
+    // C. 恢复草稿到编辑区后尚未发送即关闭面板再重开：已恢复批次保持原前序（仍在剩余批次之前），文本与图片均不丢失
+    {
+      let resolveSend1!: (ok: boolean) => void;
+      let resolveSend2!: (ok: boolean) => void;
+      let call = 0;
+      const limitOne: SessionView["imageLimits"] = {
+        maxImagesPerMessage: 1,
+        maxImageBytes: 1024,
+        maxMessageImageBytes: 4096,
+        maxImagePixels: 1000,
+        maxImageDimension: 1000,
+        mediaTypes: ["image/png"],
+      };
+      const { box, container, runtime, textarea, attachBtn } = attachSetup(limitOne, () =>
+        new Promise<boolean>((resolve) => {
+          const idx = call++;
+          if (idx === 0) resolveSend1 = resolve;
+          else resolveSend2 = resolve;
+        })
+      );
+
+      pickMock
+        .mockResolvedValueOnce({ ok: true, image: { path: "b1.png", mediaType: "image/png", data: "B1", byteLength: 5 } })
+        .mockResolvedValueOnce({ ok: true, image: { path: "b2.png", mediaType: "image/png", data: "B2", byteLength: 5 } });
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("第一批恢复后关窗");
+      textarea.pressEnter();
+
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("第二批仍暂存");
+      textarea.pressEnter();
+
+      textarea.type("占位阻断");
+      resolveSend1(false);
+      resolveSend2(false);
+      await flush();
+      expect(runtime.unsentDrafts?.batches).toHaveLength(2);
+
+      // 清空编辑区后点恢复：每批 1 图且上限 1 图 → 第一批回编辑区，第二批留在暂存区
+      textarea.type("");
+      container.children[2].children[1].dispatch("click");
+      expect(textarea.value).toBe("第一批恢复后关窗");
+      expect(runtime.unsentDrafts?.batches).toHaveLength(1);
+      expect(runtime.unsentDrafts?.batches[0].text).toBe("第二批仍暂存");
+
+      // 用户修改后尚未重发就关闭面板
+      textarea.type("第一批修改后未发");
+      box.dispose();
+
+      expect(runtime.unsentDrafts?.batches).toEqual([
+        { text: "第一批修改后未发", images: [expect.objectContaining({ path: "b1.png" })] },
+        { text: "第二批仍暂存", images: [expect.objectContaining({ path: "b2.png" })] },
+      ]);
+
+      const container2 = new FakeEl();
+      const box2 = new DshInputBox(
+        container2 as unknown as HTMLElement,
+        runtime,
+        () => ({ imageLimits: limitOne } as unknown as SessionView),
+        async () => true,
+        () => undefined
+      );
+      container2.children[2].children[1].dispatch("click");
+      expect(container2.children[0].children[0].value).toBe("第一批修改后未发");
+      expect(container2.children[1].children[0].children[0].children[0].text).toContain("b1.png");
+      expect(box2.unsentDraft).toBe("第二批仍暂存");
+    }
+
+    // D. 发送失败后直接回填到空编辑区（此前 unsentDrafts 为空），尚未重发即关闭再重开 → 正文与图片仍可恢复
+    {
+      const { box, runtime, textarea, attachBtn, chips } = attachSetup(undefined, async () => false);
+      pickMock.mockResolvedValueOnce({ ok: true, image: { path: "direct.png", mediaType: "image/png", data: "D", byteLength: 6 } });
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("直接回填后关窗");
+      textarea.pressEnter();
+      await flush();
+
+      expect(textarea.value).toBe("直接回填后关窗");
+      expect(chips.children).toHaveLength(1);
+      expect(box.unsentDraft).toBeNull();
+
+      box.dispose();
+      expect(chips.children).toHaveLength(0);
+      expect(runtime.unsentDrafts?.batches).toEqual([
+        { text: "直接回填后关窗", images: [expect.objectContaining({ path: "direct.png" })] },
+      ]);
+
+      const container2 = new FakeEl();
+      const box2 = new DshInputBox(container2 as unknown as HTMLElement, runtime, () => undefined, async () => true, () => undefined);
+      expect(box2.unsentDraft).toBe("直接回填后关窗");
+      container2.children[2].children[1].dispatch("click");
+      expect(container2.children[0].children[0].value).toBe("直接回填后关窗");
+      expect(container2.children[1].children[0].children[0].children[0].text).toContain("direct.png");
+    }
+
+    // E. 插件卸载调用 UnsentDraftStore.dispose() 后，已关窗与晚到失败的在途提交均不再写入或残留 base64
+    {
+      let resolveSend!: (ok: boolean) => void;
+      const { box, runtime, textarea, attachBtn } = attachSetup(
+        undefined,
+        () => new Promise<boolean>((resolve) => (resolveSend = resolve))
+      );
+      pickMock.mockResolvedValueOnce({ ok: true, image: { path: "unload.png", mediaType: "image/png", data: "SECRET_B64", byteLength: 7 } });
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("卸载前在途消息");
+      textarea.pressEnter();
+
+      runtime.unsentDrafts?.dispose();
+      box.dispose();
+      resolveSend(false);
+      await flush();
+
+      expect(runtime.unsentDrafts?.batches).toEqual([]);
     }
   });
 

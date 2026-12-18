@@ -1925,7 +1925,25 @@ describe("DshChatView + SessionManager + DshClient 发包前 imageLimits 同步�
         expect(textarea2.value).toBe("关窗在途草稿");
         expect(inputInternal2.pendingImages).toEqual([imgA]);
         expect(content2.findByClass("dsh-unsent-draft-bar")).toHaveLength(0);
+
+        // 恢复后尚未发送就再次关闭视图，第三次重开仍可找回编辑区未发的正文与图片
         await view2.onClose();
+        expect(runtime.unsentDrafts?.batches).toEqual([{ text: "关窗在途草稿", images: [imgA] }]);
+
+        const leaf3 = new WorkspaceLeaf() as unknown as { app?: unknown };
+        leaf3.app = pluginApp;
+        const view3 = new DshChatView(leaf3 as never, runtime);
+        await view3.onOpen();
+        const content3 = view3.contentEl as unknown as MockElement;
+        const restoreBtn3 = content3.findByClass("dsh-unsent-draft-restore");
+        expect(restoreBtn3).toHaveLength(1);
+        restoreBtn3[0].dispatch("click");
+        expect(content3.findAll("textarea")[0].value).toBe("关窗在途草稿");
+        expect(
+          (view3 as unknown as { input: { pendingImages: ReadyImage[] } }).input.pendingImages
+        ).toEqual([imgA]);
+        runtime.unsentDrafts?.dispose();
+        await view3.onClose();
       }
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
