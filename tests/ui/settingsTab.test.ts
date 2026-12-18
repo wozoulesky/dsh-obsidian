@@ -14,6 +14,7 @@ function fakePlugin() {
         historyPageSize: 50,
         inlineEditSessionId: "",
         dshCredentialsPath: "",
+        dshCaCertPath: "",
         language: "auto" as LanguageSetting,
       } satisfies DshPluginSettings,
       save: async () => {},
@@ -132,7 +133,7 @@ describe("诊断连接按钮", () => {
   it("诊断发现新端口后立即调用 applyBaseUrl 热切换并提示无需重启", async () => {
     mockNotices.length = 0;
     resetMockSettingHandlers();
-    const applied: Array<{ url: string; notify?: boolean }> = [];
+    const applied: Array<{ url: string; notify?: boolean; autoDiscovered?: boolean }> = [];
     const plugin = {
       settings: {
         values: {
@@ -150,8 +151,8 @@ describe("诊断连接按钮", () => {
         client: { list: vi.fn(async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:19387"); }) },
       },
       findWorkingDshUrl: vi.fn(async () => "http://127.0.0.1:53123"),
-      applyBaseUrl: vi.fn(async (url: string, _i18n: I18n, opts?: { notify?: boolean }) => {
-        applied.push({ url, notify: opts?.notify });
+      applyBaseUrl: vi.fn(async (url: string, _i18n: I18n, opts?: { notify?: boolean; autoDiscovered?: boolean }) => {
+        applied.push({ url, notify: opts?.notify, autoDiscovered: opts?.autoDiscovered });
       }),
     };
     const tab = new DshSettingTab({} as never, plugin as never);
@@ -159,7 +160,7 @@ describe("诊断连接按钮", () => {
     const diagnoseClick = mockButtonOnClick.at(-1);
     expect(diagnoseClick).toBeDefined();
     await diagnoseClick?.();
-    expect(applied).toEqual([{ url: "http://127.0.0.1:53123", notify: false }]);
+    expect(applied).toEqual([{ url: "http://127.0.0.1:53123", notify: false, autoDiscovered: true }]);
     expect(mockNotices.at(-1)).toContain("53123");
     expect(mockNotices.at(-1)).not.toContain("重启");
   });
@@ -190,10 +191,154 @@ describe("诊断连接按钮", () => {
     expect(mockNotices.at(-1)).toContain("something unexpected");
   });
 
-  it("声明式定义里也带诊断项（1.13+ 路径不会漏掉该功能）", () => {
+  it("声明式定义里也带诊断项与 HTTPS CA 证书项（1.13+ 路径不会漏掉该功能）", () => {
     const tab = new DshSettingTab(null as never, fakePlugin() as never);
     const names = tab.getSettingDefinitions().map((d) => (d as { name?: string }).name);
     expect(names).toContain("诊断连接");
+    expect(names).toContain("HTTPS CA 根证书文件路径（留空默认）");
+  });
+
+  it("点击诊断前先调用 syncConnectionConfig 热同步设置，并在地址非 http/https 时直接给出不可达诊断", async () => {
+    resetMockSettingHandlers();
+    mockNotices.length = 0;
+    const events: string[] = [];
+    const plugin = {
+      settings: {
+        values: { ...fakePlugin().settings.values, dshUrl: "https://100.64.0.10:3080", dshCaCertPath: "/tmp/rootCA.pem" },
+        save: async () => {},
+        saveDebounced: () => {},
+        flush: async () => {},
+      },
+      syncConnectionConfig: vi.fn(async () => {
+        events.push("sync");
+      }),
+      findWorkingDshUrl: vi.fn(async () => null),
+      applyBaseUrl: vi.fn(async () => {}),
+      runtime: {
+        i18n: new I18n(),
+        client: {
+          list: vi.fn(async () => {
+            events.push("list");
+            return { ok: true, value: { items: [] } };
+          }),
+        },
+      },
+    };
+    const tab = new DshSettingTab(null as never, plugin as never);
+    tab.display();
+    await mockButtonOnClick[DIAGNOSE_BUTTON_INDEX]();
+
+    expect(events).toEqual(["sync", "list"]);
+    expect(mockNotices.at(-1)).toContain("连接正常");
+
+    // 非法 URL（例如漏写 https://）不测旧客户端，直接诊断为不可达
+    mockNotices.length = 0;
+    plugin.settings.values.dshUrl = "100.64.0.10:3080";
+    await mockButtonOnClick[DIAGNOSE_BUTTON_INDEX]();
+    expect(plugin.syncConnectionConfig).toHaveBeenCalledWith({ notifyInvalid: false });
+    expect(plugin.runtime.client.list).toHaveBeenCalledTimes(1);
+    expect(mockNotices.at(-1)).toContain("DSH 地址解析不了");
+  });
+
+  it("手动配置 https:// 回环且 TLS 失败时，诊断不调用本地发现降级到 http://", async () => {
+    resetMockSettingHandlers();
+    mockNotices.length = 0;
+    const plugin = pluginWithList(
+      async () => {
+        throw Object.assign(new Error("unable to verify the first certificate"), {
+          code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+        });
+      },
+      "http://127.0.0.1:3080"
+    );
+    const findSpy = vi.fn(async () => "http://127.0.0.1:3080");
+    plugin.findWorkingDshUrl = findSpy;
+    plugin.settings.values.dshUrl = "https://127.0.0.1:59999";
+
+    const tab = new DshSettingTab(null as never, plugin as never);
+    tab.display();
+    await mockButtonOnClick[DIAGNOSE_BUTTON_INDEX]();
+
+    expect(findSpy).not.toHaveBeenCalled();
+    expect(plugin.settings.values.dshUrl).toBe("https://127.0.0.1:59999");
+    expect(mockNotices.at(-1)).toContain("HTTPS 证书校验失败");
+  });
+
+  it("runDiagnosis 探测期间用户修改 dshUrl 或关闭设置面板时，丢弃过期发现结果（不覆盖新设置）", async () => {
+    resetMockSettingHandlers();
+    mockNotices.length = 0;
+
+    let resolveDiscovery!: (url: string | null) => void;
+    let discoveryEntered!: () => void;
+    const discoveryEnteredPromise = new Promise<void>((r) => (discoveryEntered = r));
+    const applySpy = vi.fn(async (url: string) => {
+      plugin.settings.values.dshUrl = url;
+    });
+    const plugin = {
+      ...pluginWithList(async () => {
+        throw new Error("connect ECONNREFUSED 127.0.0.1:3080");
+      }),
+      findWorkingDshUrl: vi.fn(
+        () =>
+          new Promise<string | null>((resolve) => {
+            discoveryEntered();
+            resolveDiscovery = resolve;
+          })
+      ),
+      applyBaseUrl: applySpy,
+    };
+
+    const tab = new DshSettingTab(null as never, plugin as never);
+    tab.display();
+    const diagPromise = mockButtonOnClick[DIAGNOSE_BUTTON_INDEX]();
+    await discoveryEnteredPromise;
+
+    // 场景 A：用户在发现完成前把地址改成了 HTTPS
+    tab.setControlValue("dshUrl", "https://127.0.0.1:8443");
+    resolveDiscovery("http://127.0.0.1:56516");
+    await diagPromise;
+
+    expect(applySpy).not.toHaveBeenCalled();
+    expect(plugin.settings.values.dshUrl).toBe("https://127.0.0.1:8443");
+    expect(mockNotices).toHaveLength(0);
+
+    // 场景 B：发现完成前关闭设置面板（hide）同样废弃过期结果
+    resetMockSettingHandlers();
+    mockNotices.length = 0;
+    plugin.settings.values.dshUrl = "http://127.0.0.1:3080";
+    const discoveryEntered2Promise = new Promise<void>((r) => (discoveryEntered = r));
+    const tab2 = new DshSettingTab(null as never, plugin as never);
+    tab2.display();
+    const diagPromise2 = mockButtonOnClick[DIAGNOSE_BUTTON_INDEX]();
+    await discoveryEntered2Promise;
+
+    tab2.hide();
+    resolveDiscovery("http://127.0.0.1:57777");
+    await diagPromise2;
+
+    expect(applySpy).not.toHaveBeenCalled();
+    expect(plugin.settings.values.dshUrl).toBe("http://127.0.0.1:3080");
+    expect(mockNotices).toHaveLength(0);
+
+    // 场景 C：探测期间仅修改 dshCredentialsPath 或 dshCaCertPath（dshUrl 未变）同样废弃过期结果
+    for (const field of ["dshCredentialsPath", "dshCaCertPath"] as const) {
+      resetMockSettingHandlers();
+      mockNotices.length = 0;
+      plugin.settings.values.dshUrl = "http://127.0.0.1:3080";
+      const enteredC = new Promise<void>((r) => (discoveryEntered = r));
+      const tabC = new DshSettingTab(null as never, plugin as never);
+      tabC.display();
+      const diagPromiseC = mockButtonOnClick[DIAGNOSE_BUTTON_INDEX]();
+      await enteredC;
+
+      tabC.setControlValue(field, `/tmp/new-${field}`);
+      resolveDiscovery("http://127.0.0.1:58888");
+      await diagPromiseC;
+
+      expect(applySpy).not.toHaveBeenCalled();
+      expect(plugin.settings.values[field]).toBe(`/tmp/new-${field}`);
+      expect(mockNotices).toHaveLength(0);
+    }
   });
 });
 
@@ -231,12 +376,12 @@ describe("设置写入路径（TASK-028 项 1）", () => {
     const tab = new DshSettingTab(null as never, plugin as never);
     tab.display();
 
-    expect(mockTextOnChange).toHaveLength(5); // 5 个文本输入（dshUrl / 提及上限 / 内联超时 / 历史页大小 / 凭据路径）
+    expect(mockTextOnChange).toHaveLength(6); // 6 个文本输入（dshUrl / 提及上限 / 内联超时 / 历史页大小 / 凭据路径 / CA 证书路径）
     for (const onChange of mockTextOnChange) {
       void onChange("1234");
       void onChange("1235");
     }
-    expect(calls.saveDebounced).toBe(10);
+    expect(calls.saveDebounced).toBe(12);
     expect(calls.save).toBe(0);
   });
 
@@ -255,13 +400,20 @@ describe("设置写入路径（TASK-028 项 1）", () => {
     expect(plugin.settings.values.inlineEditSessionId).toBe("");
   });
 
-  it("hide()：关闭面板时把挂起的防抖写入落盘，且不吞掉框架自身的隐藏逻辑", () => {
+  it("hide()：关闭面板时把挂起的防抖写入落盘，且不吞掉框架自身的隐藏逻辑；有 syncConnectionConfig 时热同步配置", () => {
     const { plugin, calls } = countingPlugin();
     const tab = new DshSettingTab(null as never, plugin as never);
     tab.setControlValue("dshUrl", "http://127.0.0.1:3200");
     tab.hide();
     expect(calls.flush).toBe(1);
     expect((tab as unknown as { hidden: number }).hidden).toBe(1); // super.hide() 仍被执行
+
+    const syncSpy = vi.fn(async () => true);
+    const syncingPlugin = Object.assign(countingPlugin().plugin, { syncConnectionConfig: syncSpy });
+    const tab2 = new DshSettingTab(null as never, syncingPlugin as never);
+    tab2.hide();
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    expect(syncSpy).toHaveBeenCalledWith({ notifyInvalid: true });
   });
 });
 

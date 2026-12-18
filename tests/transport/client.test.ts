@@ -661,6 +661,44 @@ describe("DshClient 错误路径", () => {
     const text = await postJson(`${baseUrl}/api/echo/ok`, JSON.stringify({ type: "client-request", rpcId: "r", method: "echo/ok", payload: { args: {} } }), 2000);
     expect(JSON.parse(text)).toMatchObject({ type: "server-response", rpcId: "r" });
   });
+
+  it("DshClient.call 在 cookieHeader / TLS 预解析阶段即受 timeoutMs 与 signal 约束，超时或中止后不再发 HTTP 请求", async () => {
+    const startCount = observed.length;
+    let releaseAuth!: (cookie: string) => void;
+    const hangingClient = makeClient({
+      timeoutMs: 120,
+      cookieHeader: () => new Promise<string>((r) => (releaseAuth = r)),
+    });
+    await expect(hangingClient.call("echo/ok", {})).rejects.toMatchObject({
+      name: "TransportFailure",
+      code: "transport/timeout",
+    });
+    releaseAuth("late-cookie");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(observed.length).toBe(startCount);
+
+    let releaseTls!: () => void;
+    const abortCtrl = new AbortController();
+    const tlsClient = new DshClient({
+      baseUrl,
+      timeoutMs: 5000,
+      cookieHeader: async () => FIXED_COOKIE,
+      tls: async () => {
+        await new Promise<void>((r) => (releaseTls = r));
+        return {};
+      },
+    });
+    const callPromise = tlsClient.call("echo/ok", {}, { signal: abortCtrl.signal });
+    await vi.waitFor(() => expect(typeof releaseTls).toBe("function"));
+    abortCtrl.abort();
+    await expect(callPromise).rejects.toMatchObject({
+      name: "TransportFailure",
+      code: "transport/connection-failed",
+    });
+    releaseTls();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(observed.length).toBe(startCount);
+  });
 });
 
 interface PromptRequestOnWire {
@@ -758,6 +796,423 @@ describe("DshClient.rebindBaseUrl（换端口需同时换 auth）", () => {
     // 一元调用走新地址（此端口无服务，只验 cookie 选择已切换：断言不会再用 cookie-A）
     expect(client.mux.muxUrl()).toContain(String(portB));
     server.close();
+  });
+
+  it("拒绝带 query / hash / 空 ? # / 内嵌凭据的 baseUrl，避免字符串拼接打到 / 而非 /api/...", async () => {
+    for (const bad of [
+      `${baseUrl}?token=1`,
+      `${baseUrl}?`,
+      `${baseUrl}/#frag`,
+      `${baseUrl}#`,
+      "http://user:pass@127.0.0.1:3080",
+      "ftp://127.0.0.1:3080",
+    ]) {
+      const client = new DshClient({ baseUrl: bad, cookieHeader: async () => "c" });
+      await expect(client.list()).rejects.toMatchObject({
+        name: "DshAuthError",
+        code: bad.startsWith("ftp:") ? AUTH_ERROR_CODES.baseUrlSchemeInvalid : AUTH_ERROR_CODES.baseUrlInvalid,
+      });
+      client.mux.stop();
+    }
+  });
+
+  it("call() 在等待 cookieHeader 期间遇到 rebindBaseUrl：立即中止在途请求，绝不把旧 Cookie 发往新服务", async () => {
+    const requestsA: Array<string | undefined> = [];
+    const requestsB: Array<string | undefined> = [];
+    const mkSrv = (bag: Array<string | undefined>) =>
+      createServer((req, res) => {
+        let body = "";
+        req.on("data", (c) => (body += String(c)));
+        req.on("end", () => {
+          bag.push(req.headers.cookie);
+          const parsed = JSON.parse(body) as { rpcId: string };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ type: "server-response", rpcId: parsed.rpcId, result: { ok: true, value: { items: [] } } }));
+        });
+      });
+    const srvA = mkSrv(requestsA);
+    const srvB = mkSrv(requestsB);
+    await new Promise<void>((r) => srvA.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => srvB.listen(0, "127.0.0.1", r));
+    const urlA = `http://127.0.0.1:${(srvA.address() as { port: number }).port}`;
+    const urlB = `http://127.0.0.1:${(srvB.address() as { port: number }).port}`;
+
+    let releaseCookieA!: () => void;
+    let cookieAStarted!: () => void;
+    const cookieAStartedPromise = new Promise<void>((r) => (cookieAStarted = r));
+    const cookieA = async () => {
+      cookieAStarted();
+      await new Promise<void>((r) => (releaseCookieA = r));
+      return "cookie-from-A";
+    };
+    const fakeStream = { rebindBaseUrl: vi.fn(), reconnectAfterAuthRotation: vi.fn() } as unknown as RemoteMuxTransport;
+    const client = new DshClient({ baseUrl: urlA, cookieHeader: cookieA, streamTransport: fakeStream });
+
+    try {
+      const inFlight = client.list();
+      await cookieAStartedPromise;
+
+      client.rebindBaseUrl(urlB, async () => "cookie-from-B");
+      releaseCookieA();
+
+      await expect(inFlight).rejects.toMatchObject({
+        name: "TransportFailure",
+        code: "transport/connection-failed",
+      });
+      expect(requestsA).toHaveLength(0);
+      expect(requestsB).toHaveLength(0);
+
+      expect((await client.list()).ok).toBe(true);
+      expect(requestsB).toEqual(["cookie-from-B"]);
+    } finally {
+      await new Promise<void>((r) => srvA.close(() => r()));
+      await new Promise<void>((r) => srvB.close(() => r()));
+    }
+  });
+
+  it("call() 在等待 401 响应期间遇到 rebindBaseUrl：不轮换新服认证、不向旧服重试", async () => {
+    const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+    const yaml = ["records:", "  client-connection/browser-session:", "    kind: grant", "    payload:", "      version: 1", `      secret: ${secretB64}`, ""].join("\n");
+    const reqCookiesA: string[] = [];
+    let hold401!: () => void;
+    let saw401Req!: () => void;
+    const saw401ReqPromise = new Promise<void>((r) => (saw401Req = r));
+    const srvA = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        reqCookiesA.push(String(req.headers.cookie ?? ""));
+        saw401Req();
+        hold401 = () => {
+          res.writeHead(401);
+          res.end("unauthorized");
+        };
+      });
+    });
+    const srvB = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { rpcId: string };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "server-response", rpcId: parsed.rpcId, result: { ok: true, value: { items: [] } } }));
+      });
+    });
+    await new Promise<void>((r) => srvA.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => srvB.listen(0, "127.0.0.1", r));
+    const urlA = `http://127.0.0.1:${(srvA.address() as { port: number }).port}`;
+    const urlB = `http://127.0.0.1:${(srvB.address() as { port: number }).port}`;
+
+    const authA = new DshCookieAuth({ baseUrl: urlA, readCredentialsFile: async () => yaml });
+    const authB = new DshCookieAuth({ baseUrl: urlB, readCredentialsFile: async () => yaml });
+    const invA = vi.spyOn(authA, "invalidateOnUnauthorized");
+    const invB = vi.spyOn(authB, "invalidateOnUnauthorized");
+    const fakeStream = { rebindBaseUrl: vi.fn(), reconnectAfterAuthRotation: vi.fn() } as unknown as RemoteMuxTransport;
+    const client = new DshClient({ baseUrl: urlA, auth: authA, streamTransport: fakeStream });
+
+    try {
+      const callA = client.list();
+      await saw401ReqPromise;
+
+      client.rebindBaseUrl(urlB, authB);
+      hold401();
+
+      await expect(callA).rejects.toBeInstanceOf(TransportFailure);
+      expect(reqCookiesA).toHaveLength(1);
+      expect(invA).not.toHaveBeenCalled();
+      expect(invB).not.toHaveBeenCalled();
+      expect(fakeStream.reconnectAfterAuthRotation).not.toHaveBeenCalled();
+
+      expect((await client.list()).ok).toBe(true);
+    } finally {
+      await new Promise<void>((r) => srvA.close(() => r()));
+      await new Promise<void>((r) => srvB.close(() => r()));
+    }
+  });
+
+  it("call() 请求已发出且旧服已返回完整结果期间遇到 rebindBaseUrl：保留已执行响应结果，不假报失败导致上层重复执行", async () => {
+    let hitSrvA!: () => void;
+    const hitSrvAPromise = new Promise<void>((r) => (hitSrvA = r));
+    let releaseSrvA!: () => void;
+    const callsA: string[] = [];
+    const callsB: string[] = [];
+
+    const srvA = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { rpcId: string; method: string };
+        callsA.push(parsed.method);
+        hitSrvA();
+        releaseSrvA = () => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              type: "server-response",
+              rpcId: parsed.rpcId,
+              result: { ok: true, value: { result: { kind: "success", text: "executed-once" } } },
+            })
+          );
+        };
+      });
+    });
+    const srvB = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { rpcId: string; method: string };
+        callsB.push(parsed.method);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            type: "server-response",
+            rpcId: parsed.rpcId,
+            result: { ok: true, value: { items: [] } },
+          })
+        );
+      });
+    });
+    await new Promise<void>((r) => srvA.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => srvB.listen(0, "127.0.0.1", r));
+    const urlA = `http://127.0.0.1:${(srvA.address() as { port: number }).port}`;
+    const urlB = `http://127.0.0.1:${(srvB.address() as { port: number }).port}`;
+    const fakeStream = { rebindBaseUrl: vi.fn(), reconnectAfterAuthRotation: vi.fn() } as unknown as RemoteMuxTransport;
+
+    try {
+      const client = new DshClient({ baseUrl: urlA, cookieHeader: async () => "cA", streamTransport: fakeStream });
+      const cmdPromise = client.executeCommand("s1", "/goal create test", []);
+      await hitSrvAPromise;
+
+      // 响应到达前重绑到 srvB：已经落盘执行的 srvA 响应必须保留并返回 ok，不再抛错触发上层重试
+      client.rebindBaseUrl(urlB, async () => "cB");
+      releaseSrvA();
+
+      const cmdRes = await cmdPromise;
+      expect(cmdRes).toEqual({ ok: true, value: { result: { kind: "success", text: "executed-once" } } });
+      expect(callsA).toEqual(["commands/execute"]);
+      expect(callsB).toEqual([]);
+
+      // 新请求正常走 srvB
+      expect((await client.list()).ok).toBe(true);
+      expect(callsB).toEqual(["session/list"]);
+    } finally {
+      await new Promise<void>((r) => srvA.close(() => r()));
+      await new Promise<void>((r) => srvB.close(() => r()));
+    }
+  });
+
+  it("call() 在每次 postJson 实际写包前（含首次等待 cookieHeader/TLS 与 401 旋转凭据重试前）同步执行 beforeDispatch 并可阻断发包", async () => {
+    const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+    const yaml = ["records:", "  client-connection/browser-session:", "    kind: grant", "    payload:", "      version: 1", `      secret: ${secretB64}`, ""].join("\n");
+    const observedMethods: string[] = [];
+    let attemptCount = 0;
+
+    const srv = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        attemptCount += 1;
+        const parsed = JSON.parse(body) as { rpcId: string; method: string };
+        observedMethods.push(parsed.method);
+        res.writeHead(401);
+        res.end("unauthorized");
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+    const fakeStream = { rebindBaseUrl: vi.fn(), reconnectAfterAuthRotation: vi.fn() } as unknown as RemoteMuxTransport;
+
+    try {
+      // 1) 首次等待 cookieHeader 期间收紧限制 → beforeDispatch 同步抛错，服务器收到 0 次请求
+      let maxAllowed = 2;
+      let cookieGateStarted!: () => void;
+      const cookieGateStartedPromise = new Promise<void>((r) => (cookieGateStarted = r));
+      let releaseCookie!: () => void;
+      const clientInit = new DshClient({
+        baseUrl: url,
+        cookieHeader: async () => {
+          cookieGateStarted();
+          await new Promise<void>((r) => (releaseCookie = r));
+          return "cookie-init";
+        },
+        streamTransport: fakeStream,
+      });
+
+      const pendingPrompt = clientInit.prompt(
+        {
+          sessionId: "s1",
+          mode: "queue",
+          content: [
+            { type: "image", mediaType: "image/png", data: "AA", name: "a.png" },
+            { type: "image", mediaType: "image/png", data: "BB", name: "b.png" },
+          ],
+        },
+        {
+          beforeDispatch: () => {
+            if (maxAllowed < 2) throw new Error("blocked-before-initial-post");
+          },
+        }
+      );
+      await cookieGateStartedPromise;
+      maxAllowed = 1;
+      releaseCookie();
+
+      await expect(pendingPrompt).rejects.toThrow("blocked-before-initial-post");
+      expect(attemptCount).toBe(0);
+
+      // 2) 首次 401 后在重试 TLS 解析阶段收紧限制 → 第 2 次发包前 beforeDispatch 同步阻断重试，仅收到首次 401 请求
+      maxAllowed = 2;
+      let tlsCalls = 0;
+      let retryTlsStarted!: () => void;
+      const retryTlsStartedPromise = new Promise<void>((r) => (retryTlsStarted = r));
+      let releaseRetryTls!: () => void;
+      const auth = new DshCookieAuth({ baseUrl: url, readCredentialsFile: async () => yaml });
+      const clientRetry = new DshClient({
+        baseUrl: url,
+        auth,
+        tls: async () => {
+          tlsCalls += 1;
+          if (tlsCalls === 2) {
+            retryTlsStarted();
+            await new Promise<void>((r) => (releaseRetryTls = r));
+          }
+          return {};
+        },
+        streamTransport: fakeStream,
+      });
+
+      const pendingCmd = clientRetry.executeCommand(
+        "s1",
+        "/goal",
+        [
+          { type: "image", mediaType: "image/png", data: "AA", name: "a.png" },
+          { type: "image", mediaType: "image/png", data: "BB", name: "b.png" },
+        ],
+        {
+          beforeDispatch: () => {
+            if (maxAllowed < 2) throw new Error("blocked-before-retry-post");
+          },
+        }
+      );
+      await retryTlsStartedPromise;
+      maxAllowed = 1;
+      releaseRetryTls();
+
+      await expect(pendingCmd).rejects.toThrow("blocked-before-retry-post");
+      expect(attemptCount).toBe(1);
+      expect(observedMethods).toEqual(["commands/execute"]);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  it("modelCatalog() 探测或缓存复用期间遇到 rebindBaseUrl：丢弃旧服滞后 200 响应并中止，切换后仅拉取新服目录", async () => {
+    const mkCatalogSrv = (modelId: string, holdFirst = false) => {
+      let releaseHeld: (() => void) | null = null;
+      let hitFirst!: () => void;
+      const firstHitPromise = new Promise<void>((r) => (hitFirst = r));
+      let count = 0;
+      const srv = createServer((req, res) => {
+        let body = "";
+        req.on("data", (c) => (body += String(c)));
+        req.on("end", () => {
+          count += 1;
+          const parsed = JSON.parse(body) as { rpcId: string };
+          const respond = () => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                type: "server-response",
+                rpcId: parsed.rpcId,
+                result: {
+                  ok: true,
+                  value: {
+                    default: { provider: "p", model: modelId },
+                    routableProviders: ["p"],
+                    groups: [{ id: "p", name: "P", models: [{ id: modelId, name: modelId }] }],
+                    failures: [],
+                  },
+                },
+              })
+            );
+          };
+          if (holdFirst && count === 1) {
+            releaseHeld = respond;
+            hitFirst();
+          } else {
+            respond();
+          }
+        });
+      });
+      return { srv, firstHitPromise, release: () => releaseHeld?.() };
+    };
+
+    const a1 = mkCatalogSrv("model-A1", true);
+    const b = mkCatalogSrv("model-B", false);
+    await new Promise<void>((r) => a1.srv.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => b.srv.listen(0, "127.0.0.1", r));
+    const urlA1 = `http://127.0.0.1:${(a1.srv.address() as { port: number }).port}`;
+    const urlB = `http://127.0.0.1:${(b.srv.address() as { port: number }).port}`;
+    const fakeStream = { rebindBaseUrl: vi.fn(), reconnectAfterAuthRotation: vi.fn() } as unknown as RemoteMuxTransport;
+
+    try {
+      // 1) 首次探测期间 rebind
+      const client = new DshClient({ baseUrl: urlA1, cookieHeader: async () => "cA", streamTransport: fakeStream });
+      const req1 = client.modelCatalog();
+      await a1.firstHitPromise;
+      client.rebindBaseUrl(urlB, async () => "cB");
+      a1.release();
+      await expect(req1).rejects.toMatchObject({ name: "TransportFailure", code: "transport/connection-failed" });
+      const resB1 = await client.modelCatalog();
+      expect(resB1.ok && resB1.value.default).toEqual({ provider: "p", model: "model-B" });
+
+      // 2) 已记住端点后的快速路径期间 rebind（count===1 快速 200 建缓存，count===2 阻塞期间 rebind）
+      let hitSecond!: () => void;
+      const hitSecondPromise = new Promise<void>((r) => (hitSecond = r));
+      let releaseSecond!: () => void;
+      let count2 = 0;
+      const cachedSrv = createServer((req, res) => {
+        let body = "";
+        req.on("data", (c) => (body += String(c)));
+        req.on("end", () => {
+          count2 += 1;
+          const parsed = JSON.parse(body) as { rpcId: string };
+          const reply = (m: string) => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                type: "server-response",
+                rpcId: parsed.rpcId,
+                result: { ok: true, value: { default: { provider: "p", model: m }, routableProviders: ["p"], groups: [], failures: [] } },
+              })
+            );
+          };
+          if (count2 === 1) reply("cached-A");
+          else {
+            releaseSecond = () => reply("stale-A-after-cache");
+            hitSecond();
+          }
+        });
+      });
+      await new Promise<void>((r) => cachedSrv.listen(0, "127.0.0.1", r));
+      try {
+        const cachedUrl = `http://127.0.0.1:${(cachedSrv.address() as { port: number }).port}`;
+        const clientCached = new DshClient({ baseUrl: cachedUrl, cookieHeader: async () => "c1", streamTransport: fakeStream });
+        expect((await clientCached.modelCatalog()).ok).toBe(true); // 建立 endpoint 缓存
+        const staleCachedReq = clientCached.modelCatalog();
+        await hitSecondPromise;
+        clientCached.rebindBaseUrl(urlB, async () => "cB");
+        releaseSecond();
+        await expect(staleCachedReq).rejects.toMatchObject({ name: "TransportFailure", code: "transport/connection-failed" });
+        const freshB = await clientCached.modelCatalog();
+        expect(freshB.ok && freshB.value.default).toEqual({ provider: "p", model: "model-B" });
+      } finally {
+        await new Promise<void>((r) => cachedSrv.close(() => r()));
+      }
+    } finally {
+      await new Promise<void>((r) => a1.srv.close(() => r()));
+      await new Promise<void>((r) => b.srv.close(() => r()));
+    }
   });
 });
 

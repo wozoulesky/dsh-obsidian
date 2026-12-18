@@ -17,6 +17,7 @@
  *   （批 4 用 follow snapshot 的 cursor 续传）。
  */
 import WebSocket from "ws";
+import type { SecureContext } from "tls";
 import type { DshCookieAuth } from "./auth";
 import { mintId, type RemoteStreamClientMessage, type RemoteStreamServerMessage } from "./types";
 import { clearTimer, setTimer } from "../utils/timers";
@@ -26,10 +27,29 @@ export type MuxState = "connected" | "reconnecting";
 
 /** 物理载体故障（连接断开/坏帧/停用）：可重试的流终止原因，与官方 RemoteStreamCarrierError 对应。 */
 export class RemoteStreamCarrierError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly code?: string,
+    readonly cause?: unknown
+  ) {
     super(message);
     this.name = "RemoteStreamCarrierError";
   }
+}
+
+function formatCarrierError(fallbackMessage: string, err?: unknown): RemoteStreamCarrierError {
+  if (err instanceof RemoteStreamCarrierError) return err;
+  if (err instanceof Error) {
+    const rawCode = (err as { code?: unknown }).code;
+    const code = typeof rawCode === "string" ? rawCode : undefined;
+    const baseMsg = err.message || fallbackMessage;
+    const msg = code && code.length > 0 && !baseMsg.includes(code) ? `${code}: ${baseMsg}` : baseMsg;
+    return new RemoteStreamCarrierError(msg, code, err);
+  }
+  if (err !== undefined) {
+    return new RemoteStreamCarrierError(describeUnknown(err), undefined, err);
+  }
+  return new RemoteStreamCarrierError(fallbackMessage);
 }
 
 /** 服务端 error 帧还原的逻辑流错误：按 code 判别（session/not-found 等），details 原样携带。 */
@@ -47,6 +67,8 @@ export interface RemoteMuxTransportOptions {
   auth?: DshCookieAuth;
   /** 测试注入：cookieHeader 函数（返回完整 Cookie 头值，不含 Cookie: 前缀）。 */
   cookieHeader?: () => Promise<string>;
+  /** 可选自定义 WSS TLS 解析器（注入 `ca` / `secureContext`）。 */
+  tls?: (wsUrl: string) => Promise<{ ca?: Array<string | Buffer>; secureContext?: SecureContext }>;
   /** 状态变化（去重后的转换）：main.ts 接状态栏。 */
   onState?: (state: MuxState) => void;
   /**
@@ -175,12 +197,15 @@ export class RemoteMuxTransport {
   private pendingConnect: Promise<WebSocket> | null = null;
   /** 与 pendingConnect 配对的唯一标识；finish() 用它判断自己是否是当前在途连接（避免 TDZ）。 */
   private pendingToken: object | null = null;
+  /** 所有在途连接尝试的中止钩子：rebind/stop 时立刻拒绝等待者并终止未完成握手的 socket。 */
+  private readonly inFlightAborters = new Set<(err: RemoteStreamCarrierError) => void>();
   private generation = 0;
   private readonly streams = new Map<string, StreamInbox>();
   private readonly backoffBaseMs: number;
   private readonly backoffMaxMs: number;
   /** 凭据来源。可变：换端口时 authority 变了，必须换新的 cookie 生产者（见 rebindBaseUrl）。 */
   private cookie: (() => Promise<string>) | undefined;
+  private tls: ((wsUrl: string) => Promise<{ ca?: Array<string | Buffer>; secureContext?: SecureContext }>) | undefined;
   private readonly onState: ((state: MuxState) => void) | undefined;
   private readonly onRefused: (() => void) | undefined;
   private readonly onUnauthorized: ((rejectedCookie?: string) => void) | undefined;
@@ -202,6 +227,7 @@ export class RemoteMuxTransport {
     this.onRefused = options.onRefused;
     const auth = options.auth;
     this.onUnauthorized = options.onUnauthorized ?? (auth ? (rejected) => auth.invalidateOnUnauthorized(rejected) : undefined);
+    this.tls = options.tls;
     if (options.cookieHeader) this.cookie = options.cookieHeader;
     else if (auth) this.cookie = () => auth.cookieHeader();
   }
@@ -237,7 +263,11 @@ export class RemoteMuxTransport {
    * 这里直接续上连接——调用方不该被要求"记得再调一次 start()"，
    * 漏调就会静默停在 reconnecting，正是本函数要消灭的那类故障。
    */
-  rebindBaseUrl(baseUrl: string, cookieHeader?: () => Promise<string>): void {
+  rebindBaseUrl(
+    baseUrl: string,
+    cookieHeader?: () => Promise<string>,
+    tls?: ((wsUrl: string) => Promise<{ ca?: Array<string | Buffer>; secureContext?: SecureContext }>) | null
+  ): void {
     const wasActive = !this.stopped;
     this.baseUrl = baseUrl;
     // 凭据来源必须一起换：cookie 名 = `dsh-auth-<sha256(authority)>`，authority 含端口，
@@ -245,6 +275,7 @@ export class RemoteMuxTransport {
     // 注意不能依赖构造期 `() => auth.cookieHeader()` 那个闭包：它捕获的是**旧 auth 对象**，
     // 换端口后旧 auth 的 authority 已经错了。
     if (cookieHeader) this.cookie = cookieHeader;
+    if (tls !== undefined) this.tls = tls ?? undefined;
     this.generation++; // 在途连接与帧全部失效
     const socket = this.socket;
     this.socket = null;
@@ -257,17 +288,50 @@ export class RemoteMuxTransport {
       clearTimer(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    const supersededErr = new RemoteStreamCarrierError("api gateway: Remote stream connection attempt superseded");
+    for (const abortAttempt of Array.from(this.inFlightAborters)) abortAttempt(supersededErr);
+    this.inFlightAborters.clear();
+    // 立即终止所有旧连接上的活跃流，避免 open()/streamIter() 永久挂起
+    this.failAll(new RemoteStreamCarrierError("api gateway: Remote stream transport rebound"));
     try {
       socket?.close(1000, "rebind");
     } catch {
       // 关旧连接是尽力而为：失败也不该阻断换地址
     }
-    if (wasActive) this.start();
+    if (wasActive) {
+      this.emitState("reconnecting");
+      this.start();
+    }
   }
 
   /** 物理 WS 地址：baseUrl http(s)→ws(s) + /api/remote.mux。 */
   muxUrl(): string {
-    return this.baseUrl.replace(/\/+$/, "").replace(/^http/, "ws") + "/api/remote.mux";
+    let u: URL;
+    try {
+      u = new URL(this.baseUrl);
+    } catch (err) {
+      throw new RemoteStreamCarrierError(
+        `auth/base-url-invalid: baseUrl is not a parseable URL: ${JSON.stringify(this.baseUrl)}`,
+        "auth/base-url-invalid",
+        err
+      );
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") {
+      throw new RemoteStreamCarrierError(
+        `auth/base-url-scheme-invalid: baseUrl must be an http/https address: ${JSON.stringify(this.baseUrl)}`,
+        "auth/base-url-scheme-invalid"
+      );
+    }
+    if (u.username !== "" || u.password !== "" || u.search !== "" || u.hash !== "" || /[?#]/u.test(this.baseUrl)) {
+      throw new RemoteStreamCarrierError(
+        `auth/base-url-invalid: baseUrl must not include credentials, query string, or hash fragment: ${JSON.stringify(this.baseUrl)}`,
+        "auth/base-url-invalid"
+      );
+    }
+    u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+    const basePath = u.pathname.replace(/\/+$/u, "");
+    u.pathname = `${basePath}/api/remote.mux`;
+    return u.toString();
   }
 
   /**
@@ -311,8 +375,16 @@ export class RemoteMuxTransport {
     this.socket = null;
     this.pendingConnect = null;
     this.pendingToken = null;
-    this.failAll(new RemoteStreamCarrierError("api gateway: Remote stream transport stopped"));
-    socket?.close(1000, "disposed");
+    this.lastState = null;
+    const stopErr = new RemoteStreamCarrierError("api gateway: Remote stream transport stopped");
+    for (const abortAttempt of Array.from(this.inFlightAborters)) abortAttempt(stopErr);
+    this.inFlightAborters.clear();
+    this.failAll(stopErr);
+    try {
+      socket?.close(1000, "disposed");
+    } catch {
+      // 关旧连接是尽力而为
+    }
   }
 
   /**
@@ -333,13 +405,13 @@ export class RemoteMuxTransport {
     if (!this.socket || this.socket.readyState !== WS_OPEN) this.start();
     let opened = false;
     let sentCancel = false;
+    let openedSocket: WebSocket | null = null;
     const sendCancel = () => {
       if (sentCancel || !opened) return;
       sentCancel = true;
-      const socket = this.socket;
-      if (socket && socket.readyState === WS_OPEN) {
+      if (openedSocket && this.socket === openedSocket && openedSocket.readyState === WS_OPEN) {
         try {
-          socket.send(JSON.stringify({ type: "cancel", streamId } satisfies RemoteStreamClientMessage));
+          openedSocket.send(JSON.stringify({ type: "cancel", streamId } satisfies RemoteStreamClientMessage));
         } catch {
           /* 尽力而为：取消帧失败由物理层关闭兜底 */
         }
@@ -360,6 +432,7 @@ export class RemoteMuxTransport {
       ]);
       if (signal?.aborted) throw abortError(signal.reason);
       if (socket.readyState !== WS_OPEN) throw new RemoteStreamCarrierError("api gateway: Remote stream socket closed before opening");
+      openedSocket = socket;
       socket.send(
         JSON.stringify({ type: "open", streamId, endpoint, payload } satisfies RemoteStreamClientMessage)
       );
@@ -400,9 +473,22 @@ export class RemoteMuxTransport {
     this.emitState("reconnecting");
     const promise = new Promise<WebSocket>((resolve, reject) => {
       let settled = false;
+      let inFlightSocket: WebSocket | null = null;
+      const abortAttempt = (err: RemoteStreamCarrierError) => {
+        finish(() => reject(err));
+        if (inFlightSocket && inFlightSocket.readyState !== WS_OPEN) {
+          try {
+            inFlightSocket.terminate();
+          } catch {
+            // 尽力终止被取代的握手 socket
+          }
+        }
+      };
+      this.inFlightAborters.add(abortAttempt);
       const finish = (fn: () => void) => {
         if (settled) return;
         settled = true;
+        this.inFlightAborters.delete(abortAttempt);
         // 不能写成 `this.pendingConnect === promise`：`finish` 可能在下面这行 `const promise`
         // 初始化完成之前就被同步调用（例如 `new WebSocket()` 同步抛错），此时访问 `promise`
         // 会抛 TDZ 的 ReferenceError，把真正的原因（URL 非法等）掩盖掉。
@@ -416,7 +502,9 @@ export class RemoteMuxTransport {
       /** 无 socket 的失败路径：拒绝在途等待者并调度退避重试（凭据稍后可能出现，DshCookieAuth 失败后自动重读）。 */
       const failWithoutSocket = (err: Error) => {
         finish(() => reject(err));
-        this.scheduleReconnect();
+        if (gen === this.generation && !this.stopped) {
+          this.scheduleReconnect();
+        }
       };
       void (async () => {
         let headers: { cookie?: string } | undefined;
@@ -434,12 +522,43 @@ export class RemoteMuxTransport {
           finish(() => reject(new RemoteStreamCarrierError("api gateway: Remote stream connection attempt superseded")));
           return;
         }
-        let socket: WebSocket;
+        let url: string;
         try {
-          socket = new WebSocket(this.muxUrl(), { handshakeTimeout: 5000, headers: headers ?? {} });
+          url = this.muxUrl();
+        } catch (err) {
+          failWithoutSocket(formatCarrierError("WebSocket URL invalid", err));
+          return;
+        }
+        let tlsOpts: { ca?: Array<string | Buffer>; secureContext?: SecureContext } | undefined;
+        if (this.tls) {
+          try {
+            tlsOpts = await this.tls(url);
+          } catch (err) {
+            failWithoutSocket(formatCarrierError("api gateway: Remote stream TLS setup failed", err));
+            return;
+          }
+          if (gen !== this.generation || this.stopped) {
+            finish(() => reject(new RemoteStreamCarrierError("api gateway: Remote stream connection attempt superseded")));
+            return;
+          }
+        }
+        let socket: WebSocket;
+        let socketError: unknown;
+        try {
+          const wsOptions: WebSocket.ClientOptions & { secureContext?: SecureContext } = {
+            handshakeTimeout: 5000,
+            headers: headers ?? {},
+            ...(tlsOpts?.secureContext
+              ? { secureContext: tlsOpts.secureContext }
+              : tlsOpts?.ca
+                ? { ca: tlsOpts.ca }
+                : {}),
+          };
+          socket = new WebSocket(url, wsOptions);
+          inFlightSocket = socket;
         } catch (err) {
           failWithoutSocket(
-            new RemoteStreamCarrierError(`WebSocket construction failed: ${err instanceof Error ? err.message : String(err)}`)
+            formatCarrierError(`WebSocket construction failed: ${err instanceof Error ? err.message : String(err)}`, err)
           );
           return;
         }
@@ -460,11 +579,20 @@ export class RemoteMuxTransport {
         });
         socket.on("message", (data, isBinary) => this.receive(socket, data, isBinary));
         socket.on("close", () => {
-          if (gen !== this.generation) return;
-          finish(() => reject(new RemoteStreamCarrierError("api gateway: Remote stream WebSocket closed before opening")));
-          this.onLost(socket);
+          if (gen !== this.generation) {
+            finish(() => reject(new RemoteStreamCarrierError("api gateway: Remote stream connection attempt superseded")));
+            return;
+          }
+          const closeErr = formatCarrierError(
+            "api gateway: Remote stream WebSocket closed before opening",
+            socketError
+          );
+          finish(() => reject(closeErr));
+          this.onLost(socket, socketError);
         });
         socket.on("error", (err) => {
+          socketError = err;
+          if (gen !== this.generation || this.stopped) return;
           /* WS 握手被服务端 401 拒绝（ws 报 Unexpected server response: 401）：作废缓存以便下次重连换签 */
           if (err instanceof Error && /\b401\b/.test(err.message)) {
             this.onUnauthorized?.(sentCookie);
@@ -513,9 +641,9 @@ export class RemoteMuxTransport {
   }
 
   /** 物理连接丢失：fail 所有活跃流 + 状态切 reconnecting + 退避重连。 */
-  private onLost(socket: WebSocket): void {
+  private onLost(socket: WebSocket, cause?: unknown): void {
     if (this.socket === socket) this.socket = null;
-    this.failAll(new RemoteStreamCarrierError("api gateway: Remote stream WebSocket closed"));
+    this.failAll(formatCarrierError("api gateway: Remote stream WebSocket closed", cause));
     this.emitState("reconnecting");
     this.scheduleReconnect();
   }

@@ -15,22 +15,42 @@ import {
   syncEffortSelect,
   syncModelSelect,
 } from "./modelSelect";
-import { buildPromptContent, toCommandAttachments, type ReadyImage } from "./imageAttach";
+import {
+  buildPromptContent,
+  FALLBACK_IMAGE_LIMITS,
+  formatImageRejection,
+  toCommandAttachments,
+  validateImageBatch,
+  type ImageRejection,
+  type ReadyImage,
+} from "./imageAttach";
 import { formatDshActionError } from "../core/diagnose";
 import { describeConnectionBanner, describeEmptyState } from "./emptyState";
 import { classifyCommandResult } from "../core/commands";
 import { goalPanelSignature, goalPanelState, goalRefOf, goalSummaryText } from "./goalPanel";
 import { contextUsageText, renderReasoning, tokenUsageText, writeMetrics, writeTodos, type Translate } from "./sessionStatus";
 import { describeNode } from "./nodeRender";
+import { awaitSaveBounded } from "../settings";
 import type { I18n } from "../i18n";
 import { clearTimer, setTimer } from "../utils/timers";
 import type { DshRuntime } from "../main";
 import type { MuxState } from "../transport/muxStream";
 import type { SessionView, ViewNode } from "../core/eventFold";
 import type { PendingApproval, PendingQuestion } from "../core/approvalCenter";
-import type { AskUserQuestionAnswerItem, CommandDescriptor, GoalProjection, ModelCatalog } from "../transport/types";
+import type { AskUserQuestionAnswerItem, CommandDescriptor, GoalProjection, ImageAttachmentLimits, ModelCatalog } from "../transport/types";
 
 export const VIEW_TYPE_DSH_CHAT = "dsh-chat";
+
+class PreDispatchAbortError extends Error {
+  constructor(
+    readonly reason:
+      | { kind: "connection-changed" }
+      | { kind: "image-limit"; rejection: ImageRejection; limits: ImageAttachmentLimits }
+  ) {
+    super(reason.kind);
+    this.name = "PreDispatchAbortError";
+  }
+}
 
 /**
  * 钉底写入值：赋一个必然超过最大滚动量的值，由浏览器钳到最大值——
@@ -66,6 +86,8 @@ export class DshChatView extends ItemView {
   private frameTimer: ReturnType<typeof setTimeout> | null = null;
   private approvalModalOpen = false;
   private questionModalOpen = false;
+  private activeApprovalModal: { eventId: string; modal: ApprovalModal } | null = null;
+  private activeQuestionModal: { eventId: string; modal: QuestionModal } | null = null;
   private disposers: (() => void)[] = [];
   /** 消息节点 DOM 缓存：key=`${sessionId}:${node.id}`，避免流式时全量重建/重渲染 Markdown。 */
   private nodeCache = new Map<string, NodeCacheEntry>();
@@ -84,6 +106,10 @@ export class DshChatView extends ItemView {
   private syncSessionsPromise: Promise<void> | null = null;
   private retryingConnect = false;
   private catalogLoading = false;
+  private catalogReqSeq = 0;
+  private commandsReqSeq = 0;
+  private commandsLoadingSessionId: string | null = null;
+  private lastConnectionToken: string | null = null;
   private lastMuxState: MuxState | null = null;
   private closed = false;
   private pendingPrependAnchor: { scrollHeight: number; scrollTop: number } | null = null;
@@ -251,6 +277,7 @@ export class DshChatView extends ItemView {
       }
     }
     this.lastMuxState = this.runtime.muxState;
+    this.lastConnectionToken = this.currentConnectionToken();
     this.renderConnectionBanner();
     this.renderEmptyState(this.view);
     this.render();
@@ -261,6 +288,9 @@ export class DshChatView extends ItemView {
     this.maybeShowNextApproval();
     // 宿主级模型目录（TASK-030 项 1）：与是否已有会话无关，打开面板即拉一次；失败静默隐藏选择区
     void this.loadModelCatalog();
+    if (this.runtime.muxState === "connected") {
+      this.maybeReloadCommands();
+    }
   }
 
   async onClose(): Promise<void> {
@@ -274,10 +304,18 @@ export class DshChatView extends ItemView {
     this.pendingPrependAnchor = null;
     this.loadingSession = false;
     this.loadingSessionEpoch += 1;
-    this.syncSessionEpoch += 1;
-    this.syncingSessions = false;
-    this.pendingSessionSync = false;
-    this.syncSessionsPromise = null;
+    this.catalogReqSeq += 1;
+    this.catalogLoading = false;
+    this.invalidateCommandsRequest();
+    this.invalidateSessionSync();
+    const openApproval = this.activeApprovalModal;
+    this.activeApprovalModal = null;
+    this.approvalModalOpen = false;
+    openApproval?.modal.close();
+    const openQuestion = this.activeQuestionModal;
+    this.activeQuestionModal = null;
+    this.questionModalOpen = false;
+    openQuestion?.modal.close();
     // input 在 onOpen 中创建：onOpen 提前抛错时 onClose 仍可能被调用，故用可选链防御
     this.input?.dispose();
     for (const dispose of this.disposers) dispose();
@@ -290,23 +328,34 @@ export class DshChatView extends ItemView {
    * `view.open(state)`，若与我们的方法撞名会把视图状态对象 `{}` 当 sessionId 传给
    * `session.history`，导致 "invalid payload for session.history"。改名并防御非字符串入参。
    */
-  private async openConversation(sessionId: string): Promise<void> {
-    if (typeof sessionId !== "string" || sessionId.length === 0 || this.closed) return;
+  private async openConversation(sessionId: string): Promise<boolean> {
+    if (typeof sessionId !== "string" || sessionId.length === 0 || this.closed) return false;
     const epoch = ++this.loadingSessionEpoch;
+    const connectionToken = this.currentConnectionToken();
     this.loadingSession = true;
     this.scheduleFrame();
     try {
       await this.runtime.manager.openSession(sessionId);
-      if (this.closed || epoch !== this.loadingSessionEpoch) return;
+      if (this.closed || epoch !== this.loadingSessionEpoch || this.currentConnectionToken() !== connectionToken) {
+        return false;
+      }
       this.loadingSession = false;
       this.scheduleFrame();
       this.renderHeader();
-      void this.loadCommands(sessionId); // 命令清单随会话加载（联想与路由都需要）
+      this.invalidateCommandsRequest();
+      if (this.runtime.manager.currentId === sessionId) {
+        void this.loadCommands(sessionId); // 仅当目标会话仍为当前激活会话时再拉命令清单
+        return true;
+      }
+      return false;
     } catch (err) {
       if (!this.closed && epoch === this.loadingSessionEpoch) {
         this.renderHeader();
-        new Notice(formatDshActionError("chat.openFailed", err, this.translate));
+        if (this.currentConnectionToken() === connectionToken) {
+          new Notice(formatDshActionError("chat.openFailed", err, this.translate));
+        }
       }
+      return false;
     } finally {
       if (epoch === this.loadingSessionEpoch) {
         this.loadingSession = false;
@@ -321,13 +370,45 @@ export class DshChatView extends ItemView {
     return sessionId === undefined ? null : this.runtime.manager.cachedCommands(sessionId);
   }
 
+  private invalidateCommandsRequest(): void {
+    this.commandsReqSeq += 1;
+    this.commandsLoadingSessionId = null;
+  }
+
+  private maybeReloadCommands(): void {
+    const currentId = this.runtime.manager.currentId;
+    if (!currentId || this.loadingSession) return;
+    if (this.cachedCommands() !== null) return;
+    void this.loadCommands(currentId);
+  }
+
+  private reloadCurrentCommands(): void {
+    this.invalidateCommandsRequest();
+    (this.runtime.manager as { invalidateCommands?: () => void }).invalidateCommands?.();
+    this.input?.refreshSuggest();
+    const currentId = this.runtime.manager.currentId;
+    if (!currentId || this.loadingSession) return;
+    void this.loadCommands(currentId);
+  }
+
   /** 拉取命令清单（失败静默：联想退回内置兜底清单，不打扰用户）。 */
   private async loadCommands(sessionId: string): Promise<void> {
+    if (typeof sessionId !== "string" || sessionId.length === 0 || this.closed) return;
+    if (this.commandsLoadingSessionId === sessionId) return;
+    const seq = ++this.commandsReqSeq;
+    this.commandsLoadingSessionId = sessionId;
+    const token = this.currentConnectionToken();
     try {
       await this.runtime.manager.loadCommands(sessionId);
-      this.input.refreshSuggest(); // 弹层开着时立刻用真实清单重绘
+      if (this.closed || seq !== this.commandsReqSeq || this.currentConnectionToken() !== token) return;
+      this.input?.refreshSuggest(); // 弹层开着时立刻用真实清单重绘
     } catch (err) {
+      if (this.closed || seq !== this.commandsReqSeq || this.currentConnectionToken() !== token) return;
       console.error("[dsh-bridge] 命令清单拉取失败:", err);
+    } finally {
+      if (seq === this.commandsReqSeq) {
+        this.commandsLoadingSessionId = null;
+      }
     }
   }
 
@@ -350,54 +431,117 @@ export class DshChatView extends ItemView {
   private async send(text: string, images: readonly ReadyImage[] = []): Promise<boolean> {
     const route = routeInput(text);
     if (route.kind === "clear") {
-      await this.handleClear();
-      return true;
+      return this.handleClear();
     }
     const sessionId = this.runtime.manager.currentId;
     if (!sessionId) {
       new Notice(this.runtime.i18n.t("chat.pleaseCreateSession"));
       return false;
     }
+    const connectionToken = this.currentConnectionToken();
     if (route.kind === "command") {
-      const outcome = await this.runCommandLine(sessionId, text, images);
+      const outcome = await this.runCommandLine(sessionId, text, images, connectionToken);
       if (outcome !== "not-a-command") return outcome === "ok";
-      // 未命中命令：继续按普通消息发送（例如 "/tmp/foo 看看" 这类正文）
+      if (this.closed || this.currentConnectionToken() !== connectionToken) {
+        if (!this.closed) {
+          new Notice(this.runtime.i18n.t("chat.connectionChanged"));
+        }
+        return false;
+      }
+      // 未命中命令且连接未变更：继续按普通消息发送（例如 "/tmp/foo 看看" 这类正文）
     }
-    return this.sendPrompt(sessionId, text, images);
+    return this.sendPrompt(sessionId, text, images, connectionToken);
+  }
+
+  private targetSessionImageLimits(sessionId: string): ImageAttachmentLimits {
+    return this.runtime.store.getView(sessionId)?.imageLimits ?? FALLBACK_IMAGE_LIMITS;
+  }
+
+  private assertReadyToDispatch(
+    sessionId: string,
+    images: readonly ReadyImage[],
+    connectionToken: string
+  ): void {
+    if (this.closed || this.currentConnectionToken() !== connectionToken) {
+      throw new PreDispatchAbortError({ kind: "connection-changed" });
+    }
+    if (images.length > 0) {
+      const limits = this.targetSessionImageLimits(sessionId);
+      const rejection = validateImageBatch([], images, limits);
+      if (rejection !== null) {
+        throw new PreDispatchAbortError({ kind: "image-limit", rejection, limits });
+      }
+    }
+  }
+
+  private notifyDispatchFailure(actionErrorKey: string, err: unknown, connectionToken: string): void {
+    if (this.closed) return;
+    if (err instanceof PreDispatchAbortError) {
+      if (err.reason.kind === "image-limit") {
+        new Notice(formatImageRejection(err.reason.rejection, err.reason.limits, this.translate));
+      } else {
+        new Notice(this.runtime.i18n.t("chat.connectionChanged"));
+      }
+    } else if (this.currentConnectionToken() !== connectionToken) {
+      new Notice(this.runtime.i18n.t("chat.connectionChanged"));
+    } else {
+      new Notice(formatDshActionError(actionErrorKey, err, this.translate));
+    }
   }
 
   /** 执行斜杠命令；返回 `not-a-command` 表示服务端不认识这行（调用方回退为普通 prompt）。 */
-  private async runCommandLine(sessionId: string, line: string, images: readonly ReadyImage[] = []): Promise<"ok" | "failed" | "not-a-command"> {
+  private async runCommandLine(
+    sessionId: string,
+    line: string,
+    images: readonly ReadyImage[] = [],
+    connectionToken: string = this.currentConnectionToken()
+  ): Promise<"ok" | "failed" | "not-a-command"> {
     const name = line.trim().split(/\s/u)[0] ?? line;
     try {
+      this.assertReadyToDispatch(sessionId, images, connectionToken);
       // 附件随命令提交：`/goal`、`/plan` 声明了 input.attachments（真机实测），
       // 不收附件的命令由 host 明确报错——插件不猜。
-      const res = await this.runtime.manager.runCommand(sessionId, line, toCommandAttachments(images));
+      const res = await this.runtime.manager.runCommand(sessionId, line, toCommandAttachments(images), {
+        beforeDispatch: () => this.assertReadyToDispatch(sessionId, images, connectionToken),
+      });
       const outcome = classifyCommandResult(res);
-      if (outcome === "fallback") return "not-a-command"; // 词法成立但名字未注册：按普通消息处理
+      if (outcome === "fallback") {
+        // 服务端未命中任何命令：若期间连接已变，send() 会阻断回退到新连接 prompt
+        return "not-a-command";
+      }
       if (outcome === "failed") {
-        if (!res.ok) new Notice(this.formatRpcError("chat.commandSendFailed", res.error));
-        else if (res.value !== undefined && res.value.result.kind === "error") {
-          // 命令存在但执行失败：提示失败原因，**不**把命令行当正文重发
-          new Notice(this.runtime.i18n.t("chat.commandFailed", { name, text: res.value.result.text }));
+        if (!this.closed) {
+          if (!res.ok) new Notice(this.formatRpcError("chat.commandSendFailed", res.error));
+          else if (res.value !== undefined && res.value.result.kind === "error") {
+            // 命令存在但执行失败：提示失败原因，**不**把命令行当正文重发
+            new Notice(this.runtime.i18n.t("chat.commandFailed", { name, text: res.value.result.text }));
+          }
         }
         return "failed";
       }
+      // 服务端已确定执行该命令并传回成功响应：即便期间连接重绑也应确认已执行，避免恢复草稿导致重复执行
       const resultText = res.ok && res.value !== undefined ? res.value.result.text : undefined;
-      new Notice(
-        resultText === undefined
-          ? this.runtime.i18n.t("chat.commandDone", { name })
-          : this.runtime.i18n.t("chat.commandDoneWithText", { name, text: truncate(resultText, 200) })
-      );
+      if (!this.closed) {
+        new Notice(
+          resultText === undefined
+            ? this.runtime.i18n.t("chat.commandDone", { name })
+            : this.runtime.i18n.t("chat.commandDoneWithText", { name, text: truncate(resultText, 200) })
+        );
+      }
       return "ok";
     } catch (err) {
-      new Notice(formatDshActionError("chat.commandSendFailed", err, this.translate));
+      this.notifyDispatchFailure("chat.commandSendFailed", err, connectionToken);
       return "failed";
     }
   }
 
   /** 普通 prompt：解析 @提及 → 组装 content（文本 + 图片）→ session/prompt。 */
-  private async sendPrompt(sessionId: string, text: string, images: readonly ReadyImage[]): Promise<boolean> {
+  private async sendPrompt(
+    sessionId: string,
+    text: string,
+    images: readonly ReadyImage[],
+    connectionToken: string = this.currentConnectionToken()
+  ): Promise<boolean> {
     const clearPendingPlan = (): void => {
       const view = this.view;
       if (view && view.plan.pending) {
@@ -405,33 +549,83 @@ export class DshChatView extends ItemView {
         this.scheduleFrame();
       }
     };
+    const isConnectionStale = (): boolean => this.closed || this.currentConnectionToken() !== connectionToken;
     try {
-      const resolved = await resolveMentions(text, (path) => this.readVaultFile(path), this.runtime.settings.values.mentionMaxChars);
+      const resolved = await resolveMentions(
+        text,
+        async (path) => {
+          if (isConnectionStale()) return null;
+          return this.readVaultFile(path);
+        },
+        this.runtime.settings.values.mentionMaxChars
+      );
+      this.assertReadyToDispatch(sessionId, images, connectionToken);
       const content = buildPromptContent(resolved, images);
-      const res = await this.runtime.manager.promptContent(sessionId, content, "queue");
+      const res = await this.runtime.manager.promptContent(sessionId, content, "queue", {
+        beforeDispatch: () => this.assertReadyToDispatch(sessionId, images, connectionToken),
+      });
       if (!res.ok) {
-        new Notice(this.formatRpcError("chat.sendFailed", res.error));
+        if (!this.closed) {
+          new Notice(this.formatRpcError("chat.sendFailed", res.error));
+        }
         clearPendingPlan(); // 服务端拒绝时本地 pending 标记要回滚，否则「计划模式切换中…」永久卡住
         return false;
       }
       return true;
     } catch (err) {
-      new Notice(formatDshActionError("chat.sendFailed", err, this.translate));
+      this.notifyDispatchFailure("chat.sendFailed", err, connectionToken);
       clearPendingPlan();
       return false;
     }
   }
 
   /** /clear：建立全新会话（顶替当前会话，上下文清空，历史保留在 DSH 会话列表），并重置内联编辑专用会话。 */
-  private async handleClear(): Promise<void> {
+  private async handleClear(): Promise<boolean> {
+    if (this.closed) return false;
+    const connectionToken = this.currentConnectionToken();
+    const cancelOnConnectionChange = (): false => {
+      if (!this.closed) {
+        new Notice(this.runtime.i18n.t("chat.actionCancelledByConnectionChange"));
+      }
+      return false;
+    };
     try {
       const id = await this.runtime.manager.newSession();
+      if (this.closed) return false;
+      if (this.currentConnectionToken() !== connectionToken) return cancelOnConnectionChange();
+      const prevInlineEditSessionId = this.runtime.settings.values.inlineEditSessionId;
       this.runtime.settings.values.inlineEditSessionId = "";
-      await this.runtime.settings.save().catch(() => undefined);
-      await this.openConversation(id);
-      if (!this.closed) new Notice(this.runtime.i18n.t("chat.clearDone"));
+      const saveOutcome = await awaitSaveBounded(this.runtime.settings.save());
+      if (this.closed) return false;
+      if (this.currentConnectionToken() !== connectionToken) return cancelOnConnectionChange();
+      if (saveOutcome.status === "failed") {
+        if (this.runtime.settings.values.inlineEditSessionId === "") {
+          this.runtime.settings.values.inlineEditSessionId = prevInlineEditSessionId;
+        }
+        new Notice(formatDshActionError("chat.clearFailed", saveOutcome.error, this.translate));
+        return false;
+      }
+      const opened = await this.openConversation(id);
+      if (this.closed) return false;
+      if (this.currentConnectionToken() !== connectionToken) return cancelOnConnectionChange();
+      if (!opened) {
+        if (prevInlineEditSessionId && this.runtime.settings.values.inlineEditSessionId === "") {
+          this.runtime.settings.values.inlineEditSessionId = prevInlineEditSessionId;
+          void awaitSaveBounded(this.runtime.settings.save());
+        }
+        return false;
+      }
+      new Notice(this.runtime.i18n.t("chat.clearDone"));
+      return true;
     } catch (err) {
-      if (!this.closed) new Notice(formatDshActionError("chat.clearFailed", err, this.translate));
+      if (!this.closed) {
+        if (this.currentConnectionToken() !== connectionToken) {
+          new Notice(this.runtime.i18n.t("chat.actionCancelledByConnectionChange"));
+        } else {
+          new Notice(formatDshActionError("chat.clearFailed", err, this.translate));
+        }
+      }
+      return false;
     }
   }
 
@@ -482,13 +676,26 @@ export class DshChatView extends ItemView {
     const newBtn = row.createEl("button", { text: this.runtime.i18n.t("chat.new"), attr: { type: "button" } });
     newBtn.addEventListener("click", () => {
       void (async () => {
+        if (this.closed) return;
+        const connectionToken = this.currentConnectionToken();
         try {
           const id = await this.runtime.manager.newSession();
           if (this.closed) return;
+          if (this.currentConnectionToken() !== connectionToken) {
+            new Notice(this.runtime.i18n.t("chat.actionCancelledByConnectionChange"));
+            return;
+          }
           await this.openConversation(id);
+          if (!this.closed && this.currentConnectionToken() !== connectionToken) {
+            new Notice(this.runtime.i18n.t("chat.actionCancelledByConnectionChange"));
+          }
         } catch (err) {
           if (!this.closed) {
-            new Notice(formatDshActionError("chat.newSessionFailed", err, this.translate));
+            if (this.currentConnectionToken() !== connectionToken) {
+              new Notice(this.runtime.i18n.t("chat.actionCancelledByConnectionChange"));
+            } else {
+              new Notice(formatDshActionError("chat.newSessionFailed", err, this.translate));
+            }
           }
         }
       })();
@@ -583,24 +790,77 @@ export class DshChatView extends ItemView {
     this.effortSelect = effortSelect;
   }
 
+  private currentConnectionToken(): string {
+    const pluginExt = this.runtime.plugin as { getConnectionConfigEpoch?: () => number } | undefined;
+    const pluginEpoch =
+      typeof pluginExt?.getConnectionConfigEpoch === "function" ? pluginExt.getConnectionConfigEpoch() : 0;
+    const managerExt = this.runtime.manager as { connectionEpoch?: number };
+    const managerEpoch = typeof managerExt.connectionEpoch === "number" ? managerExt.connectionEpoch : 0;
+    const clientExt = this.runtime.client as { bindingEpoch?: number; baseUrlForTest?: string } | undefined;
+    const clientEpoch = typeof clientExt?.bindingEpoch === "number" ? clientExt.bindingEpoch : 0;
+    const clientBaseUrl = clientExt?.baseUrlForTest ?? "";
+    const settingsBaseUrl =
+      this.runtime.settings?.dshUrl ??
+      (this.runtime.settings?.values as { dshUrl?: string } | undefined)?.dshUrl ??
+      "";
+    return `${pluginEpoch}:${managerEpoch}:${clientEpoch}:${clientBaseUrl}:${settingsBaseUrl}`;
+  }
+
+  private invalidateSessionSync(): void {
+    this.syncSessionEpoch += 1;
+    this.syncingSessions = false;
+    this.pendingSessionSync = false;
+    this.syncSessionsPromise = null;
+  }
+
+  private syncConnectionTokenTransition(): boolean {
+    const nextToken = this.currentConnectionToken();
+    const connectionChanged = this.lastConnectionToken !== null && nextToken !== this.lastConnectionToken;
+    this.lastConnectionToken = nextToken;
+    if (!connectionChanged) return false;
+    this.invalidateModelCatalog();
+    this.invalidateCommandsRequest();
+    this.invalidateSessionSync();
+    if (!this.runtime.manager.currentId && this.loadingSession) {
+      this.loadingSessionEpoch += 1;
+      this.loadingSession = false;
+    }
+    return true;
+  }
+
+  private invalidateModelCatalog(): void {
+    this.catalogReqSeq += 1;
+    this.catalogLoading = false;
+    if (this.catalog !== null) {
+      this.catalog = null;
+      this.modelSig = null;
+      this.scheduleFrame();
+    }
+  }
+
   /** 拉取宿主模型目录（失败静默隐藏选择区：不因为一个可选功能打扰用户）。 */
   private async loadModelCatalog(): Promise<void> {
     if (this.catalogLoading || this.closed) return;
+    const seq = ++this.catalogReqSeq;
+    const token = this.currentConnectionToken();
     this.catalogLoading = true;
     try {
       const res = await this.runtime.manager.modelCatalog();
-      if (this.closed) return;
+      if (this.closed || seq !== this.catalogReqSeq || this.currentConnectionToken() !== token) return;
       if (!res.ok) throw new Error(res.error.message);
       this.catalog = res.value;
       this.modelSig = null; // 目录变化 → 强制下一次同步重建选项
       this.scheduleFrame();
     } catch (err) {
-      if (this.closed) return;
+      if (this.closed || seq !== this.catalogReqSeq || this.currentConnectionToken() !== token) return;
       console.error("[dsh-bridge] 模型目录拉取失败:", err);
       this.catalog = null;
+      this.modelSig = null;
       this.scheduleFrame();
     } finally {
-      this.catalogLoading = false;
+      if (seq === this.catalogReqSeq) {
+        this.catalogLoading = false;
+      }
     }
   }
 
@@ -865,14 +1125,19 @@ export class DshChatView extends ItemView {
 
   private renderConnectionState(): void {
     if (this.closed) return;
+    const connectionChanged = this.syncConnectionTokenTransition();
     const muxState = this.runtime.muxState;
-    if (muxState === "connected" && this.lastMuxState !== "connected" && this.catalog === null) {
+    const becameConnected = muxState === "connected" && (this.lastMuxState !== "connected" || connectionChanged);
+    if (becameConnected && this.catalog === null) {
       void this.loadModelCatalog();
     }
     this.lastMuxState = muxState;
     this.renderHeader();
     if (muxState === "connected" && (this.runtime.manager.sessions.length === 0 || !this.runtime.manager.currentId)) {
       void this.syncSessionsOnConnect();
+    }
+    if (becameConnected) {
+      this.reloadCurrentCommands();
     }
     this.renderConnectionBanner();
     this.renderEmptyState(this.view);
@@ -925,11 +1190,17 @@ export class DshChatView extends ItemView {
     this.retryingConnect = true;
     this.syncRetryButtons();
     try {
+      const commandsSeqBefore = this.commandsReqSeq;
       const ok = await this.runtime.retryConnection();
       if (this.closed) return;
+      this.syncConnectionTokenTransition();
       if (ok) {
         if (this.catalog === null) void this.loadModelCatalog();
+        if (this.commandsReqSeq === commandsSeqBefore) {
+          this.reloadCurrentCommands();
+        }
         await this.syncSessionsOnConnect();
+        if (!this.closed) this.maybeReloadCommands();
       }
     } finally {
       this.retryingConnect = false;
@@ -1158,18 +1429,40 @@ export class DshChatView extends ItemView {
   }
 
   maybeShowNextApproval(): void {
-    if (this.closed || !this.isPanelVisible()) return;
+    if (this.closed) return;
+    const activeApproval = this.activeApprovalModal;
+    if (
+      activeApproval &&
+      !this.runtime.approvals.pendingApprovals.some((a) => a.eventId === activeApproval.eventId)
+    ) {
+      this.activeApprovalModal = null;
+      this.approvalModalOpen = false;
+      activeApproval.modal.close();
+    }
+    const activeQuestion = this.activeQuestionModal;
+    if (
+      activeQuestion &&
+      !this.runtime.approvals.pendingQuestions.some((q) => q.eventId === activeQuestion.eventId)
+    ) {
+      this.activeQuestionModal = null;
+      this.questionModalOpen = false;
+      activeQuestion.modal.close();
+    }
+    if (!this.isPanelVisible()) return;
     const current = this.runtime.manager.currentId;
     const p = this.runtime.approvals.pendingApprovals.find((a) => a.sessionId === current) ?? this.runtime.approvals.pendingApprovals[0];
     if (p && !this.approvalModalOpen) {
       this.approvalModalOpen = true;
       const sessionLabel = p.sessionId !== current ? this.runtime.manager.sessionTitle(p.sessionId) : undefined;
-      new ApprovalModal(
+      const modal = new ApprovalModal(
         this.app,
         p,
         this.runtime.approvals,
         (resolved) => {
-          this.approvalModalOpen = false;
+          if (this.activeApprovalModal?.modal === modal) {
+            this.activeApprovalModal = null;
+            this.approvalModalOpen = false;
+          }
           const stillPending = this.runtime.approvals.pendingApprovals.some((a) => a.eventId === p.eventId);
           if (resolved || !stillPending) {
             queueMicrotask(() => {
@@ -1179,18 +1472,23 @@ export class DshChatView extends ItemView {
         },
         this.runtime.i18n,
         sessionLabel
-      ).open();
+      );
+      this.activeApprovalModal = { eventId: p.eventId, modal };
+      modal.open();
     }
     const q = this.runtime.approvals.pendingQuestions.find((x) => x.sessionId === current) ?? this.runtime.approvals.pendingQuestions[0];
     if (q && !this.questionModalOpen) {
       this.questionModalOpen = true;
       const sessionLabel = q.sessionId !== current ? this.runtime.manager.sessionTitle(q.sessionId) : undefined;
-      new QuestionModal(
+      const modal = new QuestionModal(
         this.app,
         q,
         this.runtime.approvals,
         (resolved) => {
-          this.questionModalOpen = false;
+          if (this.activeQuestionModal?.modal === modal) {
+            this.activeQuestionModal = null;
+            this.questionModalOpen = false;
+          }
           const stillPending = this.runtime.approvals.pendingQuestions.some((x) => x.eventId === q.eventId);
           if (resolved || !stillPending) {
             queueMicrotask(() => {
@@ -1200,7 +1498,9 @@ export class DshChatView extends ItemView {
         },
         this.runtime.i18n,
         sessionLabel
-      ).open();
+      );
+      this.activeQuestionModal = { eventId: q.eventId, modal };
+      modal.open();
     }
   }
 }

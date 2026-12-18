@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DshClient } from "../../src/transport/client";
-import { RemoteStreamError } from "../../src/transport/muxStream";
+import { RemoteStreamCarrierError, RemoteStreamError } from "../../src/transport/muxStream";
 import { SessionStore } from "../../src/core/store";
 import { SessionManager } from "../../src/core/sessionManager";
 import type { DshSettings } from "../../src/settings";
@@ -29,6 +29,10 @@ function makeStream<T>() {
         const take = () => {
           const item = queue.shift();
           if (!item) {
+            if (returned) {
+              resolve({ done: true, value: undefined as never });
+              return;
+            }
             waiters.push(take);
             return;
           }
@@ -102,7 +106,7 @@ function notStubbed(name: string): never {
 
 function makeManager(
   fake: Partial<FakeClient> = {},
-  settingsOverride: Partial<DshSettings> = {},
+  settingsOverride: Partial<DshSettings["values"]> = {},
   vaultPath = "C:\\vault",
   extraDeps: { onInterruptedTurnDropped?: (sessionId: string) => void } = {}
 ) {
@@ -129,7 +133,7 @@ function makeManager(
     ...fake,
   } as unknown as DshClient;
   const store = new SessionStore();
-  const settings = { values: { historyPageSize: 50, ...settingsOverride } } as unknown as DshSettings;
+  const settings = { values: { historyPageSize: 50, ...settingsOverride }, save: async () => {} } as unknown as DshSettings;
   return {
     client,
     store,
@@ -1013,6 +1017,440 @@ describe("本地错误码 + 英文兜底（P1-3）", () => {
       expect(res.error.code).toBe("invalid-content"); // 既有码保持稳定
       expect(res.error.message.length).toBeGreaterThan(0);
       expect(res.error.message).not.toMatch(HAN);
+    }
+  });
+});
+
+describe("SessionManager.refresh 代次竞态防护", () => {
+  it("resetCapabilities 后旧服务的慢 refresh 响应晚到时被丢弃，不覆盖新服务列表", async () => {
+    let resolveSlowOld!: (value: { ok: true; value: { items: SessionSummary[] } }) => void;
+    let callCount = 0;
+    const { manager } = makeManager({
+      list: () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise((resolve) => {
+            resolveSlowOld = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true as const,
+          value: {
+            items: [
+              {
+                sessionId: "new-server-s2",
+                updatedAt: 20,
+                running: false,
+                blank: false,
+                cwd: "C:\\vault",
+                projections: { asOfSeq: 1, values: { title: "新服务会话" } },
+              },
+            ],
+          },
+        });
+      },
+    });
+
+    const slowOldPromise = manager.refresh();
+    manager.resetCapabilities();
+    await manager.refresh();
+    expect(manager.sessions.map((s) => s.sessionId)).toEqual(["new-server-s2"]);
+
+    resolveSlowOld({
+      ok: true,
+      value: {
+        items: [
+          {
+            sessionId: "old-server-s1",
+            updatedAt: 99,
+            running: false,
+            blank: false,
+            cwd: "C:\\vault",
+            projections: { asOfSeq: 1, values: { title: "旧服务会话" } },
+          },
+        ],
+      },
+    });
+    await slowOldPromise;
+
+    expect(manager.sessions.map((s) => s.sessionId)).toEqual(["new-server-s2"]);
+    expect(manager.sessionTitle("old-server-s1")).toBe("chat.sessionFallback");
+    expect(manager.sessionTitle("new-server-s2")).toBe("新服务会话");
+  });
+
+  it("resetCapabilities 后旧服务的滞后失败静默丢弃，不抛陈旧异常", async () => {
+    let rejectSlowOld!: (err: Error) => void;
+    const { manager } = makeManager({
+      list: () =>
+        new Promise((_, reject) => {
+          rejectSlowOld = reject;
+        }),
+    });
+
+    const slowOldPromise = manager.refresh();
+    manager.resetCapabilities();
+    rejectSlowOld(new Error("old server timed out"));
+    await expect(slowOldPromise).resolves.toBeUndefined();
+  });
+
+  it("resyncSession：session/not-found 时清理 currentId、inlineEditSessionId 与 store 并返回 not-found；传输断线返回 failed", async () => {
+    let mode: "snapshot" | "carrier-err" | "not-found" = "snapshot";
+    const { manager, store } = makeManager(
+      {
+        openStream: async (_ep, args) => {
+          if (mode === "carrier-err") throw new RemoteStreamCarrierError("transient carrier drop");
+          if (mode === "not-found") throw new RemoteStreamError("session/not-found", "session missing");
+          const sid = (args as { request?: { address?: { sessionId?: string } } })?.request?.address?.sessionId ?? "s1";
+          const s = makeStream<unknown>();
+          s.push(snapshot({ header: { version: 1, id: sid, createdAt: 1 } }));
+          return s.iterator;
+        },
+      },
+      { inlineEditSessionId: "s-inline" }
+    );
+    const settingsObj = (manager as unknown as { deps: { settings: { values: { inlineEditSessionId?: string }; save: () => Promise<void> } } }).deps.settings;
+    const saveCalls: number[] = [];
+    settingsObj.save = async () => {
+      saveCalls.push(1);
+    };
+
+    await manager.openSession("s1");
+    store.applyFollowSnapshot("s-inline", snapshot({ header: { version: 1, id: "s-inline", createdAt: 1 } }));
+    expect(manager.currentId).toBe("s1");
+    expect(store.getView("s1")).toBeDefined();
+    expect(store.getView("s-inline")).toBeDefined();
+
+    mode = "carrier-err";
+    await expect(manager.resyncSession("s1")).resolves.toBe("failed");
+    expect(manager.currentId).toBe("s1");
+    expect(store.getView("s1")).toBeDefined();
+
+    mode = "not-found";
+    await expect(manager.resyncSession("s1")).resolves.toBe("not-found");
+    expect(manager.currentId).toBeUndefined();
+    expect(store.getView("s1")).toBeUndefined();
+    expect(settingsObj.values.inlineEditSessionId).toBe("s-inline");
+
+    await expect(manager.resyncSession("s-inline")).resolves.toBe("not-found");
+    expect(settingsObj.values.inlineEditSessionId).toBe("");
+    expect(store.getView("s-inline")).toBeUndefined();
+    expect(saveCalls).toHaveLength(1);
+  });
+
+  it("loadCommands：resetCapabilities 或并发新请求到达后，滞后旧响应不得覆盖最新命令缓存", async () => {
+    const queue: Array<(v: { ok: true; value: Array<{ name: string; description: string }> }) => void> = [];
+    const { manager } = makeManager({
+      listCommands: () =>
+        new Promise((resolve) => {
+          queue.push(resolve);
+        }),
+    });
+
+    const p1 = manager.loadCommands("s1");
+    const p2 = manager.loadCommands("s1");
+    expect(queue).toHaveLength(2);
+    queue[1]({ ok: true, value: [{ name: "new-cmd", description: "latest" }] });
+    await p2;
+    expect(manager.cachedCommands("s1")?.map((c) => c.name)).toEqual(["new-cmd"]);
+
+    queue[0]({ ok: true, value: [{ name: "old-cmd", description: "stale" }] });
+    await p1;
+    expect(manager.cachedCommands("s1")?.map((c) => c.name)).toEqual(["new-cmd"]);
+
+    const p3 = manager.loadCommands("s1");
+    expect(queue).toHaveLength(3);
+    manager.resetCapabilities();
+    expect(manager.cachedCommands("s1")).toBeNull();
+    queue[2]({ ok: true, value: [{ name: "stale-after-reset", description: "stale" }] });
+    await p3;
+    expect(manager.cachedCommands("s1")).toBeNull();
+
+    const p4 = manager.loadCommands("s1");
+    expect(queue).toHaveLength(4);
+    manager.invalidateCommands();
+    expect(manager.cachedCommands("s1")).toBeNull();
+    queue[3]({ ok: true, value: [{ name: "stale-after-invalidate", description: "stale" }] });
+    await p4;
+    expect(manager.cachedCommands("s1")).toBeNull();
+  });
+
+  it("resetForServerSwitch 清空持久化 inlineEditSessionId 并触发 settings.save", async () => {
+    const { manager, store } = makeManager(
+      {
+        openStream: async () => {
+          const s = makeStream<unknown>();
+          s.push(snapshot({ header: { version: 1, id: "s1", createdAt: 1 } }));
+          return s.iterator;
+        },
+      },
+      { inlineEditSessionId: "inline-old" }
+    );
+    const settingsObj = (manager as unknown as { deps: { settings: { values: { inlineEditSessionId?: string }; save: () => Promise<void> } } }).deps.settings;
+    let saves = 0;
+    settingsObj.save = async () => {
+      saves += 1;
+    };
+
+    await manager.openSession("s1");
+    expect(manager.currentId).toBe("s1");
+    expect(store.getView("s1")).toBeDefined();
+
+    manager.resetForServerSwitch();
+    expect(manager.currentId).toBeUndefined();
+    expect(manager.sessions).toEqual([]);
+    expect(store.getView("s1")).toBeUndefined();
+    expect(settingsObj.values.inlineEditSessionId).toBe("");
+    expect(saves).toBe(1);
+  });
+
+  it("resyncSession 不取消在途 openSession('s-b')；后台 inline 会话同步与无 currentId 时的 openSession 并行兼容", async () => {
+    const streamA = makeStream<SessionFollowFrame>();
+    const streamB = makeStream<SessionFollowFrame>();
+    const streamInline = makeStream<SessionFollowFrame>();
+    const { manager, store } = makeManager(
+      {
+        openStream: async (_ep, args) => {
+          const sid = (args as { request?: { address?: { sessionId?: string } } })?.request?.address?.sessionId;
+          if (sid === "s-a") return streamA.iterator;
+          if (sid === "s-b") return streamB.iterator;
+          return streamInline.iterator;
+        },
+      },
+      { inlineEditSessionId: "s-inline" }
+    );
+
+    const openA = manager.openSession("s-a");
+    streamA.push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+    await openA;
+    expect(manager.currentId).toBe("s-a");
+
+    // 1) s-b 正在打开等待首帧时，对 s-a 调用 resyncSession：不得取消 s-b，resync 返回 failed，s-b 最终成功切换
+    const openB = manager.openSession("s-b");
+    expect(manager.pendingOpenSessionId).toBe("s-b");
+    await expect(manager.resyncSession("s-a")).resolves.toBe("failed");
+
+    streamB.push(snapshot({ header: { version: 1, id: "s-b", createdAt: 2 }, projections: { asOfSeq: 1, values: { title: "会话 B" } } }));
+    await openB;
+    expect(manager.currentId).toBe("s-b");
+    expect(manager.pendingOpenSessionId).toBeUndefined();
+    expect(store.getView("s-b")?.title).toBe("会话 B");
+
+    // 2) currentId 为空且 openSession('s-b') 在途时，后台 inline 会话 resyncSession('s-inline') 可并行完成且不取消 s-b
+    manager.currentId = undefined;
+    const streamB2 = makeStream<SessionFollowFrame>();
+    const streamInline2 = makeStream<SessionFollowFrame>();
+    let bRound = 0;
+    (manager as unknown as { deps: { client: { openStream: FakeClient["openStream"] } } }).deps.client.openStream = async (_ep, args) => {
+      const sid = (args as { request?: { address?: { sessionId?: string } } })?.request?.address?.sessionId;
+      if (sid === "s-b") {
+        bRound += 1;
+        return bRound >= 1 ? streamB2.iterator : streamB.iterator;
+      }
+      return streamInline2.iterator;
+    };
+    const openB2 = manager.openSession("s-b");
+    const resyncInline = manager.resyncSession("s-inline");
+    streamInline2.push(snapshot({ header: { version: 1, id: "s-inline", createdAt: 3 }, projections: { asOfSeq: 1, values: { title: "内联" } } }));
+    streamB2.push(snapshot({ header: { version: 1, id: "s-b", createdAt: 4 }, projections: { asOfSeq: 1, values: { title: "会话 B2" } } }));
+    await expect(resyncInline).resolves.toBe("ok");
+    await openB2;
+    expect(manager.currentId).toBe("s-b");
+    expect(store.getView("s-b")?.title).toBe("会话 B2");
+    expect(store.getView("s-inline")?.title).toBe("内联");
+  });
+
+  it("并发 resyncSession 合并（含前景升级为内联）、无效首帧清理 followControllers 及先结束内联后切换完成时回收", async () => {
+    // 1) 同会话并发 resyncSession（inline + non-inline）：仅开一条底层流，互不取消，双双返回 ok
+    {
+      const streams: Array<ReturnType<typeof makeStream<SessionFollowFrame>>> = [];
+      const { manager } = makeManager({
+        openStream: async () => {
+          const s = makeStream<SessionFollowFrame>();
+          streams.push(s);
+          return s.iterator;
+        },
+      });
+      manager.currentId = "s-a";
+      const rInline = manager.resyncSession("s-a", { inline: true });
+      const rFg = manager.resyncSession("s-a");
+      expect(streams).toHaveLength(1);
+
+      streams[0].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+      await expect(Promise.all([rInline, rFg])).resolves.toEqual(["ok", "ok"]);
+      expect(manager.hasActiveFollow("s-a")).toBe(true);
+
+      // 反向顺序：普通 resync 先发、内联 resync 随后加入并升级标记，即使此时开始 openSession('s-b') 也不误中止 s-a
+      const rFg2 = manager.resyncSession("s-a");
+      const rInline2 = manager.resyncSession("s-a", { inline: true });
+      expect(streams).toHaveLength(2);
+      const openB = manager.openSession("s-b");
+      expect(streams).toHaveLength(3);
+
+      streams[1].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 2 } }));
+      await expect(Promise.all([rFg2, rInline2])).resolves.toEqual(["ok", "ok"]);
+      streams[2].push(snapshot({ header: { version: 1, id: "s-b", createdAt: 3 } }));
+      await openB;
+    }
+
+    // 2) 首帧为空或非 snapshot 时返回 failed 且清理句柄（hasActiveFollow 必须为 false）
+    {
+      const ended = makeStream<SessionFollowFrame>();
+      const wrongFrame = makeStream<SessionFollowFrame>();
+      let n = 0;
+      const { manager } = makeManager({
+        openStream: async () => {
+          n += 1;
+          return (n === 1 ? ended : wrongFrame).iterator;
+        },
+      });
+      const pEnd = manager.resyncSession("s-bad");
+      ended.end();
+      await expect(pEnd).resolves.toBe("failed");
+      expect(manager.hasActiveFollow("s-bad")).toBe(false);
+
+      const pWrong = manager.resyncSession("s-bad");
+      wrongFrame.push(eventFrame(1));
+      await expect(pWrong).resolves.toBe("failed");
+      expect(manager.hasActiveFollow("s-bad")).toBe(false);
+    }
+
+    // 3) 内联编辑在 openSession('s-b') 完成前提前结束：等待 s-b 期间不误断 s-a；s-b 成功后立即回收 A，s-fail 失败则保留 s-a；
+    //    非内联切换失败同样自动重连恢复原 currentId('s-a') 的活跃流
+    {
+      const streamsA: Array<ReturnType<typeof makeStream<SessionFollowFrame>>> = [];
+      const streamB = makeStream<SessionFollowFrame>();
+      const streamFail = makeStream<SessionFollowFrame>();
+      const streamFail2 = makeStream<SessionFollowFrame>();
+      const failStreams = [streamFail, streamFail2];
+      let failIdx = 0;
+      const { manager, store } = makeManager({
+        openStream: async (_ep, args) => {
+          const sid = (args as { request?: { address?: { sessionId?: string } } })?.request?.address?.sessionId;
+          if (sid === "s-a") {
+            const st = makeStream<SessionFollowFrame>();
+            streamsA.push(st);
+            return st.iterator;
+          }
+          if (sid === "s-b") return streamB.iterator;
+          return failStreams[failIdx++]!.iterator;
+        },
+      });
+
+      const openA = manager.openSession("s-a");
+      streamsA[0].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+      await openA;
+
+      // 3a) 编辑先结束，s-fail 首帧失败：s-a 仍是 currentId，流始终保活并继续接收实时事件
+      manager.setActiveInlineSession("s-a");
+      const openFailInline = manager.openSession("s-fail");
+      expect(manager.hasActiveFollow("s-a")).toBe(true);
+      manager.setActiveInlineSession(undefined);
+      expect(manager.hasActiveFollow("s-a")).toBe(true);
+
+      streamFail.end();
+      await expect(openFailInline).rejects.toThrow(/ended before the first frame/);
+      expect(manager.currentId).toBe("s-a");
+      expect(manager.hasActiveFollow("s-a")).toBe(true);
+      streamsA[0].push(eventFrame(12));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(store.getView("s-a")?.lastSeq).toBe(12);
+
+      // 3b) 编辑先结束，s-b 首帧最终成功：一旦 s-b 提交接管，s-a 旧流立即被回收
+      manager.setActiveInlineSession("s-a");
+      const openB = manager.openSession("s-b");
+      manager.setActiveInlineSession(undefined);
+      expect(manager.hasActiveFollow("s-a")).toBe(true);
+
+      streamB.push(snapshot({ header: { version: 1, id: "s-b", createdAt: 2 } }));
+      await openB;
+      expect(manager.currentId).toBe("s-b");
+      expect(manager.hasActiveFollow("s-a")).toBe(false);
+      expect(manager.hasActiveFollow("s-b")).toBe(true);
+
+      // 3c) 非内联模式下切换期间（B 首帧未提交前）保留已提交 currentId('s-a') 的实时流，后手切换可中止挂起的未提交打开；
+      //     若 s-a 流在等待期间意外中断且 B 失败，则仍自动 resyncSession('s-a') 恢复
+      const streamC = makeStream<SessionFollowFrame>();
+      const streamHang = makeStream<SessionFollowFrame>();
+      const { manager: mgr2, store: store2 } = makeManager({
+        openStream: async (_ep, args, signal) => {
+          const sid = (args as { request?: { address?: { sessionId?: string } } })?.request?.address?.sessionId;
+          const target =
+            sid === "s-a"
+              ? (() => {
+                  const st = makeStream<SessionFollowFrame>();
+                  streamsA.push(st);
+                  return st;
+                })()
+              : sid === "s-c"
+                ? streamC
+                : sid === "s-hang"
+                  ? streamHang
+                  : failStreams[1]!;
+          signal?.addEventListener("abort", () => void target.iterator.return?.(), { once: true });
+          return target.iterator;
+        },
+      });
+      const baseCount = streamsA.length;
+      const openA2 = mgr2.openSession("s-a");
+      streamsA[baseCount].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+      await openA2;
+
+      const openHang = mgr2.openSession("s-hang");
+      // B 未提交前：currentId 仍是 s-a，s-a 实时流保持活跃并能继续折叠事件
+      expect(mgr2.currentId).toBe("s-a");
+      expect(mgr2.hasActiveFollow("s-a")).toBe(true);
+      streamsA[baseCount].push(eventFrame(15));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(store2.getView("s-a")?.lastSeq).toBe(15);
+
+      // 切换至 s-c 抢占未提交的 s-hang：s-hang 流立即被中止，s-a 在 s-c 提交后才被回收
+      const openC = mgr2.openSession("s-c");
+      expect(mgr2.hasActiveFollow("s-hang")).toBe(false);
+      await Promise.resolve();
+      expect(streamHang.isReturned()).toBe(true);
+      expect(mgr2.hasActiveFollow("s-a")).toBe(true);
+      streamC.push(snapshot({ header: { version: 1, id: "s-c", createdAt: 3 } }));
+      await openC;
+      await openHang;
+      expect(mgr2.currentId).toBe("s-c");
+      expect(mgr2.hasActiveFollow("s-a")).toBe(false);
+      expect(mgr2.hasActiveFollow("s-c")).toBe(true);
+
+      // 若 s-a 实时流在切换 s-fail 等待期间恰好掉线且 s-fail 失败：仍自动触发 resyncSession('s-a') 恢复
+      const openA3 = mgr2.openSession("s-a");
+      streamsA[baseCount + 1].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+      await openA3;
+      const openFailNonInline = mgr2.openSession("s-fail");
+      streamsA[baseCount + 1].fail(new Error("transient s-a drop"));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(mgr2.hasActiveFollow("s-a")).toBe(false);
+      failStreams[1]!.end();
+      await expect(openFailNonInline).rejects.toThrow(/ended before the first frame/);
+      expect(mgr2.currentId).toBe("s-a");
+      expect(streamsA.length).toBeGreaterThanOrEqual(baseCount + 3);
+      streamsA[baseCount + 2].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(mgr2.hasActiveFollow("s-a")).toBe(true);
+
+      // 3d) waitForPendingOpen / waitOpenThenResync 支持 AbortSignal 立即退订，挂起 openSession 不累积等待监听
+      const streamHangForever = makeStream<SessionFollowFrame>();
+      const { manager: mgr3 } = makeManager({
+        openStream: async () => streamHangForever.iterator,
+      });
+      void mgr3.openSession("s-hang-forever");
+      expect(mgr3.pendingOpenSessionId).toBe("s-hang-forever");
+      for (let i = 0; i < 5; i++) {
+        const ac = new AbortController();
+        const p = mgr3.resyncSession("s-hang-forever", { inline: true, signal: ac.signal });
+        expect(mgr3.pendingOpenWaiterCount).toBe(1);
+        ac.abort();
+        await expect(p).resolves.toBe("failed");
+        expect(mgr3.pendingOpenWaiterCount).toBe(0);
+      }
+      mgr3.resetForServerSwitch();
+      expect(mgr3.pendingOpenWaiterCount).toBe(0);
     }
   });
 });

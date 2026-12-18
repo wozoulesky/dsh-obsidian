@@ -9,7 +9,7 @@
  * 杜绝「同一规则两处实现、改一处漏一处」。
  */
 import { describe, expect, it } from "vitest";
-import { isLoopbackUrl, sameUrl } from "../../src/core/diagnose";
+import { canDiscoverLocalHttpUrl, isLoopbackUrl, isValidHttpUrl, sameUrl } from "../../src/core/diagnose";
 
 describe("sameUrl", () => {
   it("结尾斜杠差异视为同一入口（落盘值与发现值的常见差异）", () => {
@@ -65,5 +65,39 @@ describe("isLoopbackUrl", () => {
     expect(() => isLoopbackUrl("not-a-url")).not.toThrow();
     expect(isLoopbackUrl("not-a-url")).toBe(false);
     expect(isLoopbackUrl("")).toBe(false);
+  });
+});
+
+describe("isValidHttpUrl & canDiscoverLocalHttpUrl", () => {
+  it("isValidHttpUrl 只接受无鉴权信息、无 query/hash 的 http/https URL", () => {
+    expect(isValidHttpUrl("http://127.0.0.1:3080")).toBe(true);
+    expect(isValidHttpUrl("https://100.64.0.10:3080")).toBe(true);
+    expect(isValidHttpUrl("https://dsh.example.com/sub")).toBe(true);
+
+    expect(isValidHttpUrl("100.64.0.10:3080")).toBe(false);
+    expect(isValidHttpUrl("ws://127.0.0.1:3080")).toBe(false);
+    expect(isValidHttpUrl("https://127.0.0.1:3080?x=1")).toBe(false);
+    expect(isValidHttpUrl("https://127.0.0.1:3080?")).toBe(false);
+    expect(isValidHttpUrl("https://127.0.0.1:3080/#frag")).toBe(false);
+    expect(isValidHttpUrl("https://127.0.0.1:3080#")).toBe(false);
+    expect(isValidHttpUrl("https://user:pass@127.0.0.1:3080")).toBe(false);
+    expect(isValidHttpUrl("not-a-url")).toBe(false);
+  });
+
+  it("canDiscoverLocalHttpUrl 仅允许合法的明文 http:// 回环地址，绝不放行 https:// 回环", () => {
+    expect(canDiscoverLocalHttpUrl("http://127.0.0.1:3080")).toBe(true);
+    expect(canDiscoverLocalHttpUrl("http://127.0.0.1:3080/")).toBe(true);
+    expect(canDiscoverLocalHttpUrl("http://localhost:3080")).toBe(true);
+    expect(canDiscoverLocalHttpUrl("http://[::1]:3080")).toBe(true);
+
+    expect(canDiscoverLocalHttpUrl("http://localhost:3080/a")).toBe(false);
+    expect(canDiscoverLocalHttpUrl("https://127.0.0.1:3080")).toBe(false);
+    expect(canDiscoverLocalHttpUrl("https://localhost:3080")).toBe(false);
+    expect(canDiscoverLocalHttpUrl("https://[::1]:3080")).toBe(false);
+    expect(canDiscoverLocalHttpUrl("http://127.0.0.1:3080?x=1")).toBe(false);
+    expect(canDiscoverLocalHttpUrl("http://127.0.0.1:3080?")).toBe(false);
+    expect(canDiscoverLocalHttpUrl("http://127.0.0.1:3080#")).toBe(false);
+    expect(canDiscoverLocalHttpUrl("http://100.64.0.10:3080")).toBe(false);
+    expect(canDiscoverLocalHttpUrl("not-a-url")).toBe(false);
   });
 });

@@ -1,5 +1,7 @@
 import { App, Modal, Notice, PluginSettingTab, Setting, type SettingDefinitionItem } from "obsidian";
-import { probeDshConnection } from "../core/diagnose";
+import { canDiscoverLocalHttpUrl, isValidHttpUrl, probeDshConnection } from "../core/diagnose";
+import { AUTH_ERROR_CODES, DshAuthError } from "../transport/auth";
+import { awaitSaveBounded } from "../settings";
 import { builtinStrings, resolveLanguageSetting, type I18nParams } from "../i18n";
 import type DshPlugin from "../main";
 
@@ -39,8 +41,14 @@ class ConfirmOverwriteI18nModal extends Modal {
 }
 
 export class DshSettingTab extends PluginSettingTab {
+  private diagnosisSeq = 0;
+
   constructor(app: App, private plugin: DshPlugin) {
     super(app, plugin);
+  }
+
+  private invalidateDiagnosis(): void {
+    this.diagnosisSeq += 1;
   }
 
   /**
@@ -49,18 +57,65 @@ export class DshSettingTab extends PluginSettingTab {
    * 失败则把 401/404/ECONNREFUSED 归类成可执行结论（见 core/diagnose.ts）。
    */
   private async runDiagnosis(): Promise<void> {
+    const seq = ++this.diagnosisSeq;
     const t = (key: string, params?: I18nParams) => this.plugin.runtime.i18n.t(key, params);
-    const outcome = await probeDshConnection(() => this.plugin.runtime.client.list());
+    const pluginExt = this.plugin as {
+      syncConnectionConfig?: (opts?: { notifyInvalid?: boolean }) => Promise<unknown>;
+      getConnectionConfigEpoch?: () => number;
+    };
+    const syncFn = pluginExt.syncConnectionConfig;
+    const hasSync = typeof syncFn === "function";
+    if (hasSync) {
+      await syncFn.call(this.plugin, { notifyInvalid: false });
+      if (seq !== this.diagnosisSeq) return;
+    }
+    const readSnapshot = () => ({
+      url: (this.plugin.settings.values.dshUrl ?? "").trim(),
+      creds: this.plugin.settings.values.dshCredentialsPath ?? "",
+      ca: this.plugin.settings.values.dshCaCertPath ?? "",
+      epoch:
+        typeof pluginExt.getConnectionConfigEpoch === "function"
+          ? pluginExt.getConnectionConfigEpoch.call(this.plugin)
+          : undefined,
+    });
+    const snapshot = readSnapshot();
+    const isStale = (): boolean => {
+      if (seq !== this.diagnosisSeq) return true;
+      const cur = readSnapshot();
+      return (
+        cur.url !== snapshot.url ||
+        cur.creds !== snapshot.creds ||
+        cur.ca !== snapshot.ca ||
+        cur.epoch !== snapshot.epoch
+      );
+    };
+    const configuredUrl = snapshot.url;
+    const outcome = await probeDshConnection(() => {
+      if (hasSync && !isValidHttpUrl(configuredUrl)) {
+        return Promise.reject(
+          new DshAuthError(
+            AUTH_ERROR_CODES.baseUrlInvalid,
+            `baseUrl must be an http/https address: ${JSON.stringify(configuredUrl)}`
+          )
+        );
+      }
+      return this.plugin.runtime.client.list();
+    });
+    if (isStale()) return;
     if (outcome.ok) {
       new Notice(t("settings.diagnoseOk"));
       return;
     }
     // 诊断失败先别急着下结论：更常见的是「地址填错了入口」或桌面端重启换了随机端口。
-    // 探测命中后立即调用 applyBaseUrl 原地热切换并落盘，无需重启 Obsidian。
-    // 覆盖 onload 探测的盲区：Obsidian 先启动、DSH 后启动时，onload 那一次什么也探不到。
-    const detected = await this.plugin.findWorkingDshUrl(this.plugin.settings.values.dshUrl, true);
+    // 探测命中后立即调用 applyBaseUrl 原地热切换并落盘，无需重启 Obsidian（仅限明文 http:// 回环）。
+    const normalizedUrl = configuredUrl.replace(/\/+$/, "");
+    const detected = canDiscoverLocalHttpUrl(normalizedUrl)
+      ? await this.plugin.findWorkingDshUrl(normalizedUrl, true)
+      : null;
+    if (isStale()) return;
     if (detected !== null) {
-      await this.plugin.applyBaseUrl(detected, this.plugin.runtime.i18n, { notify: false });
+      await this.plugin.applyBaseUrl(detected, this.plugin.runtime.i18n, { notify: false, autoDiscovered: true });
+      if (seq !== this.diagnosisSeq) return;
       new Notice(t("settings.dshUrlDetected", { url: detected }));
       return;
     }
@@ -115,11 +170,11 @@ export class DshSettingTab extends PluginSettingTab {
     const next = resolveLanguageSetting(rawValue);
     if (this.plugin.settings.values.language === next) return;
     this.plugin.settings.values.language = next;
-    try {
-      await this.plugin.settings.save();
-    } catch (err) {
-      console.error("[dsh-bridge] 保存语言设置失败:", err);
-    }
+    await awaitSaveBounded(
+      this.plugin.settings.save().catch((err) => {
+        console.error("[dsh-bridge] 保存语言设置失败:", err);
+      })
+    );
     if (typeof this.plugin.reloadLanguage === "function") {
       await this.plugin.reloadLanguage();
     }
@@ -171,6 +226,11 @@ export class DshSettingTab extends PluginSettingTab {
         name: t("settings.credentialsPathName"),
         desc: t("settings.credentialsPathDesc"),
         control: { type: "text", key: "dshCredentialsPath", defaultValue: s.values.dshCredentialsPath },
+      },
+      {
+        name: t("settings.caCertPathName"),
+        desc: t("settings.caCertPathDesc"),
+        control: { type: "text", key: "dshCaCertPath", defaultValue: s.values.dshCaCertPath },
       },
       {
         name: t("settings.resetSessionName"),
@@ -240,6 +300,9 @@ export class DshSettingTab extends PluginSettingTab {
     } else {
       values[key] = typeof value === "string" ? value.trim() : value;
     }
+    if (key === "dshUrl" || key === "dshCredentialsPath" || key === "dshCaCertPath") {
+      this.invalidateDiagnosis();
+    }
     // 逐键输入走防抖：每敲一个字符写一次 data.json 是纯浪费（见 DshSettings.saveDebounced）。
     // 重置内联会话等「写完即生效」的路径仍用 save()，见下方按钮与声明式 render。
     this.plugin.settings.saveDebounced();
@@ -250,8 +313,18 @@ export class DshSettingTab extends PluginSettingTab {
    * 否则「改完最后一项就直接关设置」会丢掉那次改动（防抖窗口内的写入还没发出去）。
    */
   hide(): void {
+    this.invalidateDiagnosis();
     super.hide();
-    void this.plugin.settings.flush().catch((err) => console.error("[dsh-bridge] 设置落盘失败:", err));
+    const syncFn = (
+      this.plugin as { syncConnectionConfig?: (opts?: { notifyInvalid?: boolean }) => Promise<unknown> }
+    ).syncConnectionConfig;
+    if (typeof syncFn === "function") {
+      void Promise.resolve(syncFn.call(this.plugin, { notifyInvalid: true })).catch((err) =>
+        console.error("[dsh-bridge] 应用连接设置失败:", err)
+      );
+    } else {
+      void this.plugin.settings.flush().catch((err) => console.error("[dsh-bridge] 设置落盘失败:", err));
+    }
   }
 
   /** 1.13 以下版本回退到命令式 UI（声明式定义非空时框架不再调用本方法）。 */
@@ -268,6 +341,7 @@ export class DshSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName(t("settings.dshUrlName")).setDesc(t("settings.dshUrlDesc")).addText((text) =>
       text.setValue(s.values.dshUrl).onChange(async (v) => {
         s.values.dshUrl = v.trim();
+        this.invalidateDiagnosis();
         s.saveDebounced();
       })
     );
@@ -305,6 +379,15 @@ export class DshSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName(t("settings.credentialsPathName")).setDesc(t("settings.credentialsPathDesc")).addText((text) =>
       text.setValue(s.values.dshCredentialsPath).onChange(async (v) => {
         s.values.dshCredentialsPath = v.trim();
+        this.invalidateDiagnosis();
+        s.saveDebounced();
+      })
+    );
+
+    new Setting(containerEl).setName(t("settings.caCertPathName")).setDesc(t("settings.caCertPathDesc")).addText((text) =>
+      text.setValue(s.values.dshCaCertPath).onChange(async (v) => {
+        s.values.dshCaCertPath = v.trim();
+        this.invalidateDiagnosis();
         s.saveDebounced();
       })
     );

@@ -24,6 +24,7 @@ The plugin is a client, not a runtime: it needs a local DSH to talk to (see Prer
   - **Version ≥ 1.7.2**: required for sidebar layout APIs (`revealLeaf`, etc.).
   - **Desktop only (`isDesktopOnly: true`)**: the plugin reads the local signing secret from `~/.dsh/.credentials.yaml` to authenticate with DSH, which requires desktop Node filesystem access (unavailable on mobile).
   - **Works with DSH desktop app and `dsh web`**: both share the same `~/.dsh/.credentials.yaml` auth secret, and `3080` (`dsh web` default) is checked automatically. The desktop app is verified end-to-end on real hardware; `dsh web` uses the same protocol path but hasn't been separately end-to-end tested yet (see Compatibility below).
+- **Remote / non-loopback hosts & HTTPS (e.g. Tailscale IP)**: automatic port discovery intentionally scans only local loopback (`http://127.0.0.1`). If your DSH `webserver` listens on a non-loopback address (such as `https://100.64.0.10:3080`) or uses `https://`, set **DSH URL** manually in Settings (changes take effect immediately when closing Settings, clicking **Diagnose connection**, or clicking **Reconnect**). If your server uses a self-signed, `mkcert`, or private CA certificate, set **HTTPS CA root certificate path** in Settings (for `mkcert`, point to `rootCA.pem` from `mkcert -CAROOT`, not a leaf-only `cert.pem`) or set `NODE_EXTRA_CA_CERTS`; the certificate is appended to the default trust store for both `https` RPCs and `wss` streams.
 
 ## Features
 
@@ -126,6 +127,7 @@ npm test       # unit tests
 | Before 0.1.2 (e.g. `0.1.0-rc.6`) | ≤ 0.1.4 | ❌ **Not supported** — returns 401/404. Upgrade DSH, or stay on plugin 0.1.4 |
 | Newer than 0.3.0 (0.3.1+ / 0.4+) | latest plugin | ⚠️ **Unverified** — DSH evolves endpoints and message formats across releases; if the panel breaks after upgrading DSH, check for a plugin update first |
 
-**Direct filesystem access (disclosed for community review):** The plugin uses Node `fs` strictly **read-only** outside the vault root (vault APIs cannot access these paths), with zero writes, zero telemetry/exfiltration, and zero `child_process` / external commands, for two purposes:
+**Direct filesystem access (disclosed for community review):** The plugin uses Node `fs` strictly **read-only** outside the vault root (vault APIs cannot access these paths), with zero writes, zero telemetry/exfiltration, and zero `child_process` / external commands, for three purposes:
 1. **Authentication (`~/.dsh/.credentials.yaml` / `$DSH_HOME/.credentials.yaml`, or user-configured path):** Reads the local DSH signing secret solely to sign browser-session cookies for your configured DSH address (localhost by default); never logs or transmits the secret itself.
 2. **Local port discovery fallback:** Reads Linux `/proc/net/tcp` and `/proc/net/tcp6` (to inspect localhost listening ports without spawning `lsof`/`ss`) and legacy DSH `0.2.1` desktop Chromium `Cookies` / `Network/Cookies` files (under the OS Electron user data directory for `@deepseek-ai/dsh-desktop`) solely to locate the active local DSH port.
+3. **Custom HTTPS CA certificate (optional user-configured path or `$NODE_EXTRA_CA_CERTS`):** Accessed strictly read-only, and **only** when connecting to an `https://` DSH URL with a custom CA path (or `NODE_EXTRA_CA_CERTS`) configured, solely to verify the user's TLS server certificate.

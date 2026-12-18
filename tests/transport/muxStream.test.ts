@@ -636,6 +636,65 @@ describe("RemoteMuxTransport rebindBaseUrl（DSH 换端口后热切换）", () =
     await waitFor(() => transport.state === "connected", 3000, "reconnected after rebind");
     transport.stop();
   });
+
+  it("rebindBaseUrl（含同地址热重载）立即以 RemoteStreamCarrierError 终止在途活跃流与未完成握手等待者，并重新经历 reconnecting→connected", async () => {
+    const states: string[] = [];
+    const transport = new RemoteMuxTransport(`http://127.0.0.1:${port}`, {
+      backoffBaseMs: 15,
+      backoffMaxMs: 30,
+      cookieHeader: async () => "cookie-1",
+      onState: (s) => states.push(s),
+    });
+    transport.start();
+    await waitFor(() => transport.state === "connected", 3000, "connected before rebind");
+
+    const openIter = transport.open<{ seq: number }>("session/control", {})[Symbol.asyncIterator]();
+    const first = openIter.next();
+    await waitFor(() => received.some((m) => m.type === "open"), 2000, "open frame sent");
+    const openFrame1 = received.find((m) => m.type === "open") as { streamId: string };
+    serverSend(sockets.at(-1)!, { type: "item", streamId: openFrame1.streamId, value: { seq: 1 } });
+    await expect(first).resolves.toEqual({ done: false, value: { seq: 1 } });
+
+    // 第二次 next() 正在等待后续帧时触发同地址 rebind（模拟 CA 热重载）
+    const pendingNext = openIter.next();
+    const rejection = expect(pendingNext).rejects.toBeInstanceOf(RemoteStreamCarrierError);
+    const statesLenBeforeRebind = states.length;
+    transport.rebindBaseUrl(`http://127.0.0.1:${port}`, async () => "cookie-2");
+
+    // 活跃流立即以 RemoteStreamCarrierError 结束，绝不挂起
+    await rejection;
+    await waitFor(() => transport.state === "connected" && states.length >= statesLenBeforeRebind + 2, 3000, "reconnecting then connected");
+    expect(states.slice(statesLenBeforeRebind)).toEqual(["reconnecting", "connected"]);
+
+    // 重连后可以重新开流并收到新连接帧
+    const openCountBefore = received.filter((m) => m.type === "open").length;
+    const iterAfter = transport.open<{ seq: number }>("session/control", {})[Symbol.asyncIterator]();
+    const nextAfter = iterAfter.next();
+    await waitFor(() => received.filter((m) => m.type === "open").length > openCountBefore, 2000, "new open frame");
+    const openFrame2 = received.filter((m) => m.type === "open").at(-1) as { streamId: string };
+    serverSend(sockets.at(-1)!, { type: "item", streamId: openFrame2.streamId, value: { seq: 2 } });
+    await expect(nextAfter).resolves.toEqual({ done: false, value: { seq: 2 } });
+
+    // 测试握手挂起期间 rebind：等待者同样立即被拒绝，不挂起
+    let releaseSlowCookie!: () => void;
+    let slowCookieEntered!: () => void;
+    const enteredPromise = new Promise<void>((r) => (slowCookieEntered = r));
+    transport.rebindBaseUrl(`http://127.0.0.1:${port}`, async () => {
+      slowCookieEntered();
+      await new Promise<void>((r) => (releaseSlowCookie = r));
+      return "cookie-3";
+    });
+    const preOpenIter = transport.open("session/follow", {})[Symbol.asyncIterator]();
+    const preOpenPromise = preOpenIter.next();
+    const preOpenRej = expect(preOpenPromise).rejects.toBeInstanceOf(RemoteStreamCarrierError);
+    await enteredPromise;
+
+    transport.rebindBaseUrl(`http://127.0.0.1:${port}`, async () => "cookie-4");
+    await preOpenRej;
+    releaseSlowCookie();
+    await waitFor(() => transport.state === "connected", 3000, "connected after pre-open rebind");
+    transport.stop();
+  });
 });
 
 /**
@@ -758,6 +817,31 @@ describe("WS 握手 401 恢复（设备被注销）", () => {
       transport.stop();
       authWss.close();
       await new Promise<void>((r) => httpServer.close(() => r()));
+    }
+  });
+});
+
+describe("RemoteMuxTransport muxUrl() 构造与非法 URL 校验", () => {
+  it("支持 http/https + 可选前缀路径，拒绝 query/hash/非 http(s) 协议", async () => {
+    expect(new RemoteMuxTransport("https://100.64.0.10:3080/prefix/").muxUrl()).toBe(
+      "wss://100.64.0.10:3080/prefix/api/remote.mux"
+    );
+
+    for (const bad of [
+      "https://127.0.0.1:3080?x=1",
+      "https://127.0.0.1:3080?",
+      "https://127.0.0.1:3080/#frag",
+      "https://127.0.0.1:3080#",
+      "ftp://127.0.0.1:3080",
+    ]) {
+      const transport = new RemoteMuxTransport(bad, { backoffBaseMs: 20, backoffMaxMs: 50 });
+      expect(() => transport.muxUrl()).toThrowError(RemoteStreamCarrierError);
+      const iter = transport.open("session/control", {})[Symbol.asyncIterator]();
+      await expect(iter.next()).rejects.toMatchObject({
+        name: "RemoteStreamCarrierError",
+        code: bad.startsWith("ftp:") ? "auth/base-url-scheme-invalid" : "auth/base-url-invalid",
+      });
+      transport.stop();
     }
   });
 });

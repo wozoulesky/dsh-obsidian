@@ -11,7 +11,7 @@
  * 用假计时器（vi.useFakeTimers）驱动，避免真实 setTimeout 的抖动。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_SETTINGS, DshSettings } from "../src/settings";
+import { awaitSaveBounded, DEFAULT_SETTINGS, DshSettings } from "../src/settings";
 
 function makeSettings(loaded: Record<string, unknown> = {}) {
   const writes: unknown[] = [];
@@ -35,8 +35,20 @@ describe("DshSettings.load", () => {
     await settings.load();
     expect(settings.values.historyPageSize).toBe(5);
     expect(settings.values.mentionMaxChars).toBe(DEFAULT_SETTINGS.mentionMaxChars);
+    expect(settings.values.dshCaCertPath).toBe("");
     expect(settings.values.language).toBe("auto");
     expect(settings.dshUrl).toBe("http://loaded:3080"); // 访问器去掉尾部斜杠
+  });
+
+  it("非字符串路径字段在加载时自动归一化为空串，合法路径原样保留", async () => {
+    const malformed = makeSettings({ dshCredentialsPath: 123, dshCaCertPath: null });
+    await malformed.settings.load();
+    expect(malformed.settings.values.dshCredentialsPath).toBe("");
+    expect(malformed.settings.values.dshCaCertPath).toBe("");
+
+    const valid = makeSettings({ dshCaCertPath: "/Users/alice/rootCA.pem" });
+    await valid.settings.load();
+    expect(valid.settings.values.dshCaCertPath).toBe("/Users/alice/rootCA.pem");
   });
 
   it("language 保留合法值（auto/zh/en），非法持久化值自动归一化回 auto", async () => {
@@ -144,5 +156,72 @@ describe("DshSettings.saveDebounced / flush / save", () => {
     await settings.flush();
     expect(writes).toHaveLength(1);
     expect(writes[0]).toMatchObject({ dshUrl: "http://failed" });
+  });
+
+  it("慢速旧 save() 在途期间若修改设置并再次 save()，严格串行落盘且磁盘最终态必为最新设置", async () => {
+    vi.useRealTimers();
+    const writes: Array<Record<string, unknown>> = [];
+    let releaseFirst!: () => void;
+    let firstStarted!: () => void;
+    const firstStartedPromise = new Promise<void>((r) => (firstStarted = r));
+    let callCount = 0;
+    const settings = new DshSettings({
+      loadData: async () => ({}),
+      saveData: async (data) => {
+        callCount += 1;
+        if (callCount === 1) {
+          firstStarted();
+          await new Promise<void>((r) => (releaseFirst = r));
+        }
+        writes.push({ ...(data as Record<string, unknown>) });
+      },
+    });
+
+    settings.values.dshUrl = "http://old:3080";
+    settings.values.inlineEditSessionId = "s-old";
+    const firstSave = settings.save();
+    await firstStartedPromise;
+
+    // 第一次写入尚未完成时切换服务器并保存最新设置
+    settings.values.dshUrl = "https://new:8443";
+    settings.values.inlineEditSessionId = "";
+    const secondSave = settings.save();
+    await Promise.resolve();
+    expect(callCount).toBe(1); // 严格串行：第二次写入排队等待第一次完成后再读最新快照
+    expect(writes).toHaveLength(0);
+
+    releaseFirst();
+    await Promise.all([firstSave, secondSave]);
+    expect(callCount).toBe(2);
+    expect(writes).toHaveLength(2);
+    expect(writes[0]).toMatchObject({ dshUrl: "http://old:3080", inlineEditSessionId: "s-old" });
+    expect(writes[1]).toMatchObject({ dshUrl: "https://new:8443", inlineEditSessionId: "" });
+  });
+});
+
+describe("awaitSaveBounded", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("区分窗口内成功（saved）、明确失败（failed）与超时后转后台（pending）", async () => {
+    vi.useFakeTimers();
+
+    await expect(awaitSaveBounded(Promise.resolve(), 100)).resolves.toEqual({ status: "saved" });
+
+    const boom = new Error("disk read-only");
+    await expect(awaitSaveBounded(Promise.reject(boom), 100)).resolves.toEqual({ status: "failed", error: boom });
+
+    let rejectLate!: (err: unknown) => void;
+    const hung = new Promise<void>((_, reject) => {
+      rejectLate = reject;
+    });
+    const pendingPromise = awaitSaveBounded(hung, 50);
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(pendingPromise).resolves.toEqual({ status: "pending" });
+
+    // 迟到的拒绝应被静默吸收，不得触发未捕获拒绝
+    rejectLate(new Error("late failure"));
+    await Promise.resolve();
   });
 });

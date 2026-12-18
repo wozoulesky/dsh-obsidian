@@ -1,13 +1,22 @@
+import { createServer } from "http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApprovalModal, DshChatView, QuestionModal } from "../../src/ui/chatView";
-import { I18n } from "../../src/i18n";
+import { DEFAULT_STRINGS, I18n } from "../../src/i18n";
 import { SessionStore } from "../../src/core/store";
+import { SessionManager } from "../../src/core/sessionManager";
+import { DshSettings } from "../../src/settings";
+import { DshClient } from "../../src/transport/client";
+import { DshCookieAuth, encodeBase64Url } from "../../src/transport/auth";
+import type { RemoteMuxTransport } from "../../src/transport/muxStream";
+import { FALLBACK_IMAGE_LIMITS, type ReadyImage } from "../../src/ui/imageAttach";
+import { UnsentDraftStore } from "../../src/ui/inputBox";
 import type { DshRuntime } from "../../src/main";
 import type { MuxState } from "../../src/transport/muxStream";
 import type { PendingApproval, PendingQuestion } from "../../src/core/approvalCenter";
-import type { AskUserQuestionAnswerItem } from "../../src/transport/types";
+import type { AskUserQuestionAnswerItem, CommandDescriptor, ModelCatalog, RpcResult } from "../../src/transport/types";
 import {
   MockElement,
+  TFile,
   WorkspaceLeaf,
   mockButtonOnClick,
   mockModals,
@@ -241,14 +250,17 @@ function createChatViewHarness(opts: ChatViewHarnessOptions = {}) {
       });
     }),
     loadOlder: vi.fn(async (_id: string) => false),
-    loadCommands: vi.fn(async (_id: string) => []),
-    cachedCommands: vi.fn(() => null),
+    loadCommands: vi.fn(async (_id: string): Promise<CommandDescriptor[]> => []),
+    cachedCommands: vi.fn((): CommandDescriptor[] | null => null),
+    invalidateCommands: vi.fn(() => {}),
     newSession: vi.fn(async () => "s-new"),
     cancel: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
-    modelCatalog: vi.fn(async () => ({
-      ok: true as const,
-      value: { default: { provider: "ds", model: "chat" }, routableProviders: [], groups: [], failures: [] },
-    })),
+    modelCatalog: vi.fn(
+      async (): Promise<RpcResult<ModelCatalog>> => ({
+        ok: true as const,
+        value: { default: { provider: "ds", model: "chat" }, routableProviders: [], groups: [], failures: [] },
+      })
+    ),
     selectModel: vi.fn(),
     promptContent: vi.fn(),
     runCommand: vi.fn(),
@@ -284,7 +296,8 @@ function createChatViewHarness(opts: ChatViewHarnessOptions = {}) {
       offref: vi.fn(),
       getFiles: vi.fn(() => []),
       getAllFolders: vi.fn(() => []),
-      getAbstractFileByPath: vi.fn(() => null),
+      getAbstractFileByPath: vi.fn((_path?: string) => null as unknown),
+      cachedRead: vi.fn(async (_file?: unknown) => "secret vault note"),
       adapter: { list: vi.fn(async () => ({ files: [], folders: [] })) },
     },
     workspace: {
@@ -344,6 +357,7 @@ function createChatViewHarness(opts: ChatViewHarnessOptions = {}) {
   return {
     view,
     runtime,
+    pluginApp,
     store,
     manager,
     approvals,
@@ -1030,5 +1044,909 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
     expect(textarea.placeholder).toContain("Give DSH a task");
 
     await view.onClose();
+  });
+
+  it("服务重绑后立即清空旧模型目录缓存并在新连接就绪时重新拉取新服目录", async () => {
+    const { view, runtime, manager, emitConnectionChange } = createChatViewHarness({
+      muxState: "connected",
+      sessions: [{ sessionId: "s1", updatedAt: 1 }],
+      currentId: "s1",
+    });
+    const makeCat = (id: string) => ({
+      ok: true as const,
+      value: {
+        default: { provider: "p", model: id },
+        routableProviders: ["p"],
+        groups: [{ id: "p", name: "Provider", models: [{ id, name: id }] }],
+        failures: [],
+      },
+    });
+    manager.modelCatalog.mockResolvedValueOnce(makeCat("model-A"));
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 0;
+
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    const content = view.contentEl as unknown as MockElement;
+    const modelRow = content.findByClass("dsh-model-row")[0];
+    const modelSelect = content.findByClass("dsh-model-select")[0];
+    expect(modelRow.hasClass("dsh-hidden")).toBe(false);
+    expect(modelSelect.options.map((o) => (o as unknown as MockElement).text)).toEqual(["model-A · Provider"]);
+
+    // 模拟切换连接配置（断开重连中，epoch/url 改变）：应立即清掉旧目录，不继续展示 model-A
+    runtime.muxState = "reconnecting";
+    (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://100.64.0.10:8443";
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 1;
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(modelRow.hasClass("dsh-hidden")).toBe(true);
+
+    // 新连接就绪：自动拉取并渲染 model-B
+    manager.modelCatalog.mockResolvedValueOnce(makeCat("model-B"));
+    runtime.muxState = "connected";
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(modelRow.hasClass("dsh-hidden")).toBe(false);
+    expect(modelSelect.options.map((o) => (o as unknown as MockElement).text)).toEqual(["model-B · Provider"]);
+
+    await view.onClose();
+  });
+
+  it("modelCatalog 在途延迟返回时遇到服务切换：立即允许新服拉取且丢弃旧服滞后响应", async () => {
+    const { view, runtime, manager, emitConnectionChange } = createChatViewHarness({
+      muxState: "connected",
+      sessions: [{ sessionId: "s1", updatedAt: 1 }],
+      currentId: "s1",
+    });
+    const makeCat = (id: string) => ({
+      ok: true as const,
+      value: {
+        default: { provider: "p", model: id },
+        routableProviders: ["p"],
+        groups: [{ id: "p", name: "Provider", models: [{ id, name: id }] }],
+        failures: [],
+      },
+    });
+    let resolveSlowA!: (v: ReturnType<typeof makeCat>) => void;
+    manager.modelCatalog
+      .mockImplementationOnce(() => new Promise((r) => (resolveSlowA = r)))
+      .mockResolvedValueOnce(makeCat("model-B"));
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 0;
+
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(50);
+
+    // 旧服请求尚在途中，用户切换到服务 B 并连接成功
+    (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://100.64.0.10:8443";
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 1;
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(200);
+
+    const content = view.contentEl as unknown as MockElement;
+    const modelSelect = content.findByClass("dsh-model-select")[0];
+    expect(modelSelect.options.map((o) => (o as unknown as MockElement).text)).toEqual(["model-B · Provider"]);
+
+    // 旧服延迟返回 model-A：必须被丢弃，不得覆盖 model-B
+    resolveSlowA(makeCat("model-A"));
+    await vi.advanceTimersByTimeAsync(200);
+    expect(modelSelect.options.map((o) => (o as unknown as MockElement).text)).toEqual(["model-B · Provider"]);
+
+    await view.onClose();
+  });
+
+  it("跨服切换清空 currentId 与 store 后，新服务会话到达自动打开新会话（避免停留在空白旧页）", async () => {
+    const { view, runtime, manager, store, sessions, emitConnectionChange } = createChatViewHarness({
+      sessions: [{ sessionId: "old-s1", updatedAt: 1 }],
+      currentId: "old-s1",
+    });
+    store.applyFollowSnapshot("old-s1", {
+      type: "snapshot",
+      header: { version: 1, id: "old-s1", createdAt: 1 },
+      cursor: 0,
+      records: [],
+      hasMore: false,
+      projections: { asOfSeq: 1, values: { title: "旧服会话" } },
+    });
+    (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://100.64.0.1:8443";
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 0;
+
+    await view.onOpen();
+    expect(manager.openSession).not.toHaveBeenCalled();
+
+    // 模拟跨服切换（syncConnectionConfig 清空 currentId/store，随后新服列表到位）
+    sessions.length = 0;
+    sessions.push({ sessionId: "new-s1", updatedAt: 10 });
+    manager.currentId = undefined;
+    store.clearAll();
+    (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://100.64.0.2:8443";
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 1;
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(manager.openSession).toHaveBeenCalledWith("new-s1");
+    expect(manager.currentId).toBe("new-s1");
+    const select = (view.contentEl as unknown as MockElement).findAll("select")[0];
+    expect(select.value).toBe("new-s1");
+
+    await view.onClose();
+  });
+
+  it("普通 WS 断线重连（含已有命令缓存与在途旧请求滞后失败）及同服 CA 重绑时自动失效并重拉斜杠命令", async () => {
+    let cached: CommandDescriptor[] | null = [{ name: "old-cmd", description: "old" }];
+    const { view, runtime, manager, store, emitConnectionChange } = createChatViewHarness({
+      sessions: [{ sessionId: "s1", updatedAt: 1 }],
+      currentId: "s1",
+      muxState: "reconnecting",
+    });
+    store.applyFollowSnapshot("s1", {
+      type: "snapshot",
+      header: { version: 1, id: "s1", createdAt: 1 },
+      cursor: 0,
+      records: [],
+      hasMore: false,
+      projections: { asOfSeq: 1, values: { title: "当前会话" } },
+    });
+    let cmdSeq = 0;
+    let activeCmdSeq = 0;
+    manager.cachedCommands.mockImplementation(() => cached);
+    manager.invalidateCommands.mockImplementation(() => {
+      cmdSeq += 1;
+      cached = null;
+    });
+
+    let rejectSlow!: (err: Error) => void;
+    manager.loadCommands
+      .mockImplementationOnce(async () => {
+        const mySeq = ++cmdSeq;
+        activeCmdSeq = mySeq;
+        const list = [{ name: "new-cmd", description: "after ws reconnect" }];
+        if (mySeq === activeCmdSeq) cached = list;
+        return list;
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise<CommandDescriptor[]>((_, reject) => {
+            rejectSlow = reject;
+          })
+      )
+      .mockImplementationOnce(async () => {
+        const mySeq = ++cmdSeq;
+        activeCmdSeq = mySeq;
+        const list = [{ name: "recovered-cmd", description: "fresh after in-flight failure" }];
+        if (mySeq === activeCmdSeq) cached = list;
+        return list;
+      });
+    (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://100.64.0.10:8443";
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 0;
+
+    await view.onOpen();
+    expect(manager.loadCommands).not.toHaveBeenCalled();
+
+    // 1) 普通 WS 恢复连接（connectionEpoch 不变，且重连前 cached 已有 old-cmd）：必须使旧缓存失效并重拉 new-cmd
+    runtime.muxState = "connected";
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(manager.invalidateCommands).toHaveBeenCalledTimes(1);
+    expect(manager.loadCommands).toHaveBeenCalledTimes(1);
+    expect(cached?.map((c) => c.name)).toEqual(["new-cmd"]);
+
+    // 2) 同服 CA 重绑（connectionEpoch 变更）发起第 2 次请求且尚在途挂起，此时再次 WS 断线重连：
+    //    不得因同 sessionId 去重跳过；第 3 次请求立即发出并落地 recovered-cmd，且第 2 次滞后失败不得阻断
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 1;
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(manager.loadCommands).toHaveBeenCalledTimes(2);
+
+    runtime.muxState = "reconnecting";
+    emitConnectionChange();
+    runtime.muxState = "connected";
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(manager.loadCommands).toHaveBeenCalledTimes(3);
+    expect(cached?.map((c) => c.name)).toEqual(["recovered-cmd"]);
+
+    rejectSlow(new Error("stale request rejected"));
+    await vi.advanceTimersByTimeAsync(200);
+    expect(cached?.map((c) => c.name)).toEqual(["recovered-cmd"]);
+
+    await view.onClose();
+  });
+
+  it("openSession 因并发代次提前退出未切换 currentId 时，不加载目标会话命令且标题下拉回正", async () => {
+    const { view, manager, store } = createChatViewHarness({
+      sessions: [
+        { sessionId: "s1", updatedAt: 2 },
+        { sessionId: "s2", updatedAt: 1 },
+      ],
+      currentId: "s1",
+    });
+    store.applyFollowSnapshot("s1", {
+      type: "snapshot",
+      header: { version: 1, id: "s1", createdAt: 1 },
+      cursor: 0,
+      records: [],
+      hasMore: false,
+      projections: { asOfSeq: 1, values: { title: "会话一" } },
+    });
+
+    await view.onOpen();
+    manager.loadCommands.mockClear();
+
+    // 模拟 openSession("s2") 返回时实际 currentId 仍停留在 "s1"（例如在途打开被竞态取消）
+    manager.openSession.mockResolvedValueOnce(undefined);
+    const select = (view.contentEl as unknown as MockElement).findAll("select")[0];
+    select.value = "s2";
+    select.dispatch("change");
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(manager.openSession).toHaveBeenCalledWith("s2");
+    expect(manager.loadCommands).not.toHaveBeenCalled();
+    expect(manager.currentId).toBe("s1");
+    expect(select.value).toBe("s1");
+
+    // 正常切换使 currentId === "s2" 后，必须加载 "s2" 的命令清单
+    select.value = "s2";
+    select.dispatch("change");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(manager.currentId).toBe("s2");
+    expect(manager.loadCommands).toHaveBeenCalledTimes(1);
+    expect(manager.loadCommands).toHaveBeenCalledWith("s2");
+    expect(select.value).toBe("s2");
+
+    await view.onClose();
+  });
+
+  it("发送含 @file: 消息或未注册斜杠命令回退普通消息期间若连接切换（connectionEpoch / baseUrl 变更），取消向新服务端发送笔记正文、提示用户并回填输入框草稿", async () => {
+    const { view, manager, runtime, pluginApp, store } = createChatViewHarness({
+      sessions: [{ sessionId: "s-server-a", updatedAt: 1 }],
+      currentId: "s-server-a",
+    });
+    (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://server-a:8443";
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 0;
+
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(50);
+
+    const textarea = (view.contentEl as unknown as MockElement).findAll("textarea")[0];
+    expect(textarea).toBeDefined();
+
+    // Case A: 普通消息读取 @file:notes/secret.md 挂起期间切换服务端 -> 不发送 promptContent，提示并回填草稿
+    let releaseRead!: (text: string) => void;
+    pluginApp.vault.getAbstractFileByPath.mockImplementation((path?: string) =>
+      path === "notes/secret.md" ? new TFile() : null
+    );
+    pluginApp.vault.cachedRead.mockImplementationOnce(
+      () => new Promise<string>((resolve) => (releaseRead = resolve))
+    );
+
+    mockNotices.length = 0;
+    textarea.value = "请总结 @file:notes/secret.md";
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(pluginApp.vault.cachedRead).toHaveBeenCalledTimes(1);
+
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 1;
+    (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://server-b:8443";
+    releaseRead("机密笔记正文");
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(manager.promptContent).not.toHaveBeenCalled();
+    expect(mockNotices).toContain(DEFAULT_STRINGS["chat.connectionChanged"]);
+    expect(textarea.value).toBe("请总结 @file:notes/secret.md");
+
+    // Case B: 斜杠命令在服务端判定期间切换服务端并回退为普通消息 -> 不读取文件、不发送 promptContent，提示并回填草稿
+    let releaseCmd!: (res: RpcResult<undefined>) => void;
+    manager.runCommand.mockImplementationOnce(
+      () => new Promise<RpcResult<undefined>>((resolve) => (releaseCmd = resolve))
+    );
+    mockNotices.length = 0;
+    pluginApp.vault.cachedRead.mockClear();
+    textarea.value = "/unknown @file:notes/secret.md";
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(manager.runCommand).toHaveBeenCalledTimes(1);
+
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 2;
+    releaseCmd({ ok: true, value: undefined });
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(pluginApp.vault.cachedRead).not.toHaveBeenCalled();
+    expect(manager.promptContent).not.toHaveBeenCalled();
+    expect(mockNotices).toContain(DEFAULT_STRINGS["chat.connectionChanged"]);
+    expect(textarea.value).toBe("/unknown @file:notes/secret.md");
+
+    // Case C: 发送因连接切换失败时若用户已开始输入下一条内容，保留新输入并在恢复条暂存旧草稿
+    let releaseReadC!: (text: string) => void;
+    pluginApp.vault.cachedRead.mockImplementationOnce(
+      () => new Promise<string>((resolve) => (releaseReadC = resolve))
+    );
+    mockNotices.length = 0;
+    textarea.value = "请总结 @file:notes/secret.md";
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(10);
+    textarea.value = "下一条新草稿";
+
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 3;
+    releaseReadC("机密笔记正文");
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(manager.promptContent).not.toHaveBeenCalled();
+    expect(mockNotices).toContain(DEFAULT_STRINGS["chat.connectionChanged"]);
+    expect(textarea.value).toBe("下一条新草稿");
+    const restoreButtons = (view.contentEl as unknown as MockElement).findByClass("dsh-unsent-draft-restore");
+    expect(restoreButtons).toHaveLength(1);
+    restoreButtons[0].dispatch("click");
+    expect(textarea.value).toBe("请总结 @file:notes/secret.md\n下一条新草稿");
+    expect((view.contentEl as unknown as MockElement).findByClass("dsh-unsent-draft-bar")).toHaveLength(0);
+
+    // Case D: /clear 与「新建」按钮在连接切换/失败时不静默吞掉操作，且 /clear 会保留输入便于重试
+    let releaseNewClear!: (id: string) => void;
+    manager.newSession.mockImplementationOnce(
+      () => new Promise<string>((resolve) => (releaseNewClear = resolve))
+    );
+    manager.openSession.mockClear();
+    mockNotices.length = 0;
+    textarea.value = "/clear";
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(10);
+
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 4;
+    releaseNewClear("s-old-server");
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(manager.openSession).not.toHaveBeenCalled();
+    expect(mockNotices).toContain(DEFAULT_STRINGS["chat.actionCancelledByConnectionChange"]);
+    expect(mockNotices).not.toContain(DEFAULT_STRINGS["chat.clearDone"]);
+    expect(textarea.value).toBe("/clear");
+
+    // 同一连接下 /clear 执行失败也应返还输入并提示清空失败
+    mockNotices.length = 0;
+    manager.newSession.mockRejectedValueOnce(new Error("clear rpc failed"));
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(mockNotices.some((msg) => msg.includes("清空会话失败"))).toBe(true);
+    expect(textarea.value).toBe("/clear");
+
+    // 同一连接下 /clear 写盘明确失败时，不得假报成功：回滚 inlineEditSessionId、不切会话、返还 /clear 并提示失败
+    mockNotices.length = 0;
+    manager.openSession.mockClear();
+    runtime.settings.values.inlineEditSessionId = "s-inline-old";
+    (runtime.settings.save as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("disk failed"));
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(manager.openSession).not.toHaveBeenCalled();
+    expect(mockNotices.some((msg) => msg.includes("清空会话失败") && msg.includes("disk failed"))).toBe(true);
+    expect(mockNotices).not.toContain(DEFAULT_STRINGS["chat.clearDone"]);
+    expect(runtime.settings.values.inlineEditSessionId).toBe("s-inline-old");
+    expect(textarea.value).toBe("/clear");
+
+    // 若前序写盘挂起超时（>100ms 而非抛错），仍放行切会话并提示清空完成（后台 writeChain 继续写最新快照）
+    mockNotices.length = 0;
+    manager.openSession.mockClear();
+    runtime.settings.values.inlineEditSessionId = "s-inline-old";
+    (runtime.settings.save as ReturnType<typeof vi.fn>).mockImplementationOnce(() => new Promise<void>(() => {}));
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(manager.openSession).toHaveBeenCalled();
+    expect(mockNotices).toContain(DEFAULT_STRINGS["chat.clearDone"]);
+    expect(runtime.settings.values.inlineEditSessionId).toBe("");
+
+    // 头部「新建」按钮在新建途中遇连接切换也应给出取消提示
+    let releaseHeaderNew!: (id: string) => void;
+    manager.newSession.mockImplementationOnce(
+      () => new Promise<string>((resolve) => (releaseHeaderNew = resolve))
+    );
+    manager.openSession.mockClear();
+    mockNotices.length = 0;
+    const newBtn = (view.contentEl as unknown as MockElement)
+      .findAll("button")
+      .find((btn) => btn.text === DEFAULT_STRINGS["chat.new"]);
+    expect(newBtn).toBeDefined();
+    newBtn!.dispatch("click");
+    await vi.advanceTimersByTimeAsync(10);
+
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 5;
+    releaseHeaderNew("s-header-old-server");
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(manager.openSession).not.toHaveBeenCalled();
+    expect(mockNotices).toContain(DEFAULT_STRINGS["chat.actionCancelledByConnectionChange"]);
+
+    // Case E: 已提交且服务端已返回成功结果时遇到连接切换（如 /goal 或 prompt 响应返回前刚重绑），
+    // 不得假报失败并恢复草稿导致用户重试重复执行；但“未命中命令(fallback)”仍必须阻断向新连接发 prompt
+    let releaseGoal!: (res: RpcResult<{ result: { kind: "success"; text: string } }>) => void;
+    manager.runCommand.mockImplementationOnce(
+      () => new Promise<RpcResult<{ result: { kind: "success"; text: string } }>>((resolve) => (releaseGoal = resolve))
+    );
+    mockNotices.length = 0;
+    textarea.value = "/goal 完成测试";
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(10);
+
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 6;
+    releaseGoal({ ok: true, value: { result: { kind: "success", text: "created" } } });
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(textarea.value).toBe("");
+    expect((view.contentEl as unknown as MockElement).findByClass("dsh-unsent-draft-bar")).toHaveLength(0);
+    expect(mockNotices).not.toContain(DEFAULT_STRINGS["chat.connectionChanged"]);
+    expect(mockNotices.some((msg) => msg.includes("/goal") && msg.includes("已执行"))).toBe(true);
+
+    let releasePrompt!: (res: RpcResult<{ accepted: true }>) => void;
+    manager.promptContent.mockImplementationOnce(
+      () => new Promise<RpcResult<{ accepted: true }>>((resolve) => (releasePrompt = resolve))
+    );
+    mockNotices.length = 0;
+    textarea.value = "已执行的普通消息";
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(10);
+
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 7;
+    releasePrompt({ ok: true, value: { accepted: true } });
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(textarea.value).toBe("");
+    expect((view.contentEl as unknown as MockElement).findByClass("dsh-unsent-draft-bar")).toHaveLength(0);
+    expect(mockNotices).not.toContain(DEFAULT_STRINGS["chat.connectionChanged"]);
+
+    // Case F: Enter 提交时通过 imageLimits 校验，但在异步读取 @file: 期间目标会话的 imageLimits 变严（2→1），
+    // 实际发包前必须针对目标会话最新限制拦截，不调用 promptContent、只提示一次，并完整保留文本与全部图片
+    const targetSessionId = manager.currentId!;
+    store.applyFollowSnapshot(targetSessionId, {
+      type: "snapshot",
+      header: { version: 1, id: targetSessionId, createdAt: 1 },
+      cursor: 1,
+      records: [],
+      hasMore: false,
+      projections: {
+        asOfSeq: 1,
+        values: {
+          title: "图片限制测试",
+          imageLimits: { ...FALLBACK_IMAGE_LIMITS, maxImagesPerMessage: 2 },
+        },
+      },
+    });
+    const inputInternal = (
+      view as unknown as { input: { pendingImages: ReadyImage[]; renderChips(): void; unsentDraft: string | null; unsentImages: readonly ReadyImage[] } }
+    ).input;
+    const imgA: ReadyImage = { path: "a.png", mediaType: "image/png", data: "AAAA", byteLength: 10 };
+    const imgB: ReadyImage = { path: "b.png", mediaType: "image/png", data: "BBBB", byteLength: 10 };
+    inputInternal.pendingImages = [imgA, imgB];
+    inputInternal.renderChips();
+
+    let releaseImageNote!: (text: string) => void;
+    pluginApp.vault.cachedRead.mockImplementationOnce(
+      () => new Promise<string>((resolve) => (releaseImageNote = resolve))
+    );
+    manager.promptContent.mockClear();
+    mockNotices.length = 0;
+
+    textarea.value = "请看图 @file:notes/secret.md";
+    textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(manager.promptContent).not.toHaveBeenCalled();
+
+    // 异步读文件期间目标会话限制收紧为最多 1 张
+    store.applyControlFrame({
+      type: "projection",
+      sessionId: targetSessionId,
+      seq: 2,
+      key: "imageLimits",
+      value: { ...FALLBACK_IMAGE_LIMITS, maxImagesPerMessage: 1 },
+    });
+    releaseImageNote("笔记内容");
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(manager.promptContent).not.toHaveBeenCalled();
+    const limitNotices = mockNotices.filter((msg) => msg === "一次最多发送 1 张图片");
+    expect(limitNotices).toHaveLength(1);
+    expect(textarea.value).toBe("");
+    expect(inputInternal.pendingImages).toHaveLength(0);
+    expect(inputInternal.unsentDraft).toBe("请看图 @file:notes/secret.md");
+    expect(inputInternal.unsentImages).toEqual([imgA, imgB]);
+
+    await view.onClose();
+  });
+});
+
+describe("DshChatView + SessionManager + DshClient 发包前 imageLimits 同步复核", () => {
+  beforeEach(() => {
+    vi.useRealTimers();
+    mockModals.length = 0;
+    mockNotices.length = 0;
+    resetMockSettingHandlers();
+  });
+
+  it("在凭据获取与 401 重试 TLS 等待期间目标会话收紧 imageLimits：阻断实际 HTTP 发包并完整保留草稿与图片", async () => {
+    const requests: string[] = [];
+    const srv = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += String(c)));
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { rpcId: string; method: string };
+        requests.push(parsed.method);
+        if (parsed.method === "commands/execute") {
+          res.writeHead(401);
+          res.end("unauthorized");
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            type: "server-response",
+            rpcId: parsed.rpcId,
+            result: { ok: true, value: { accepted: true } },
+          })
+        );
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+    try {
+      const store = new SessionStore();
+      store.applyFollowSnapshot("s1", {
+        type: "snapshot",
+        header: { version: 1, id: "s1", createdAt: 1 },
+        cursor: 1,
+        records: [],
+        hasMore: false,
+        projections: {
+          asOfSeq: 1,
+          values: {
+            title: "全链路限制测试",
+            imageLimits: { ...FALLBACK_IMAGE_LIMITS, maxImagesPerMessage: 2 },
+          },
+        },
+      });
+      const i18n = new I18n();
+      const settings = new DshSettings({ loadData: async () => ({}), saveData: async () => {} });
+      await settings.load();
+      const fakeStream = { rebindBaseUrl: vi.fn(), reconnectAfterAuthRotation: vi.fn() } as unknown as RemoteMuxTransport;
+
+      // 1) session/prompt 在 cookieHeader 异步挂起期间收紧限制（2→1）：服务器收到 0 次请求，完整保留文本与双图
+      {
+        let cookieStarted!: () => void;
+        const cookieStartedPromise = new Promise<void>((r) => (cookieStarted = r));
+        let releaseCookie!: () => void;
+        const client = new DshClient({
+          baseUrl: url,
+          cookieHeader: async () => {
+            cookieStarted();
+            await new Promise<void>((r) => (releaseCookie = r));
+            return "cookie-a";
+          },
+          streamTransport: fakeStream,
+        });
+        const manager = new SessionManager({
+          client,
+          store,
+          vaultPath: "/vault",
+          settings,
+          t: (k, p) => i18n.t(k, p),
+        });
+        manager.currentId = "s1";
+        vi.spyOn(manager, "refresh").mockResolvedValue(undefined);
+        vi.spyOn(manager, "modelCatalog").mockResolvedValue({
+          ok: true,
+          value: { default: { provider: "p", model: "m" }, routableProviders: [], groups: [], failures: [] },
+        });
+        vi.spyOn(manager, "loadCommands").mockResolvedValue([]);
+
+        const pluginApp = {
+          vault: {
+            on: vi.fn(() => ({})),
+            offref: vi.fn(),
+            getFiles: vi.fn(() => []),
+            getAllFolders: vi.fn(() => []),
+            getAbstractFileByPath: vi.fn(() => null),
+            cachedRead: vi.fn(async () => ""),
+            adapter: { list: vi.fn(async () => ({ files: [], folders: [] })) },
+          },
+          workspace: { on: vi.fn(() => ({})), offref: vi.fn() },
+        };
+        const runtime = {
+          plugin: { app: pluginApp },
+          settings,
+          i18n,
+          muxState: "connected" as const,
+          mux: { serviceDown: false },
+          store,
+          manager,
+          client,
+          approvals: { pendingApprovals: [], pendingQuestions: [], onChange: () => () => {} },
+          onConnectionChange: () => () => {},
+          retryConnection: vi.fn(async () => false),
+        } as unknown as DshRuntime;
+
+        const leaf = new WorkspaceLeaf() as unknown as { app?: unknown };
+        leaf.app = pluginApp;
+        const view = new DshChatView(leaf as never, runtime);
+        await view.onOpen();
+
+        const textarea = (view.contentEl as unknown as MockElement).findAll("textarea")[0];
+        const inputInternal = (
+          view as unknown as {
+            input: {
+              pendingImages: ReadyImage[];
+              renderChips(): void;
+              unsentDraft: string | null;
+              unsentImages: readonly ReadyImage[];
+            };
+          }
+        ).input;
+        const imgA: ReadyImage = { path: "a.png", mediaType: "image/png", data: "AA", byteLength: 10 };
+        const imgB: ReadyImage = { path: "b.png", mediaType: "image/png", data: "BB", byteLength: 10 };
+        inputInternal.pendingImages = [imgA, imgB];
+        inputInternal.renderChips();
+        textarea.value = "看图说明";
+        textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+
+        await cookieStartedPromise;
+        store.applyControlFrame({
+          type: "projection",
+          sessionId: "s1",
+          seq: 2,
+          key: "imageLimits",
+          value: { ...FALLBACK_IMAGE_LIMITS, maxImagesPerMessage: 1 },
+        });
+        releaseCookie();
+        await vi.waitFor(() => {
+          expect(mockNotices).toContain("一次最多发送 1 张图片");
+        });
+
+        expect(requests).toHaveLength(0);
+        expect(mockNotices.filter((m) => m === "一次最多发送 1 张图片")).toHaveLength(1);
+        expect(inputInternal.unsentDraft).toBe("看图说明");
+        expect(inputInternal.unsentImages).toEqual([imgA, imgB]);
+        await view.onClose();
+      }
+
+      // 2) 带图斜杠命令遇到首次 401 后，在重试 TLS 解析期间限制收紧（2→1）：阻断重试发包，保留文本与双图
+      {
+        store.applyControlFrame({
+          type: "projection",
+          sessionId: "s1",
+          seq: 3,
+          key: "imageLimits",
+          value: { ...FALLBACK_IMAGE_LIMITS, maxImagesPerMessage: 2 },
+        });
+        mockNotices.length = 0;
+        const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+        const yaml = ["records:", "  client-connection/browser-session:", "    kind: grant", "    payload:", "      version: 1", `      secret: ${secretB64}`, ""].join("\n");
+        const auth = new DshCookieAuth({ baseUrl: url, readCredentialsFile: async () => yaml });
+        let tlsCalls = 0;
+        let retryTlsStarted!: () => void;
+        const retryTlsStartedPromise = new Promise<void>((r) => (retryTlsStarted = r));
+        let releaseRetryTls!: () => void;
+        const client = new DshClient({
+          baseUrl: url,
+          auth,
+          tls: async () => {
+            tlsCalls += 1;
+            if (tlsCalls === 2) {
+              retryTlsStarted();
+              await new Promise<void>((r) => (releaseRetryTls = r));
+            }
+            return {};
+          },
+          streamTransport: fakeStream,
+        });
+        const manager = new SessionManager({
+          client,
+          store,
+          vaultPath: "/vault",
+          settings,
+          t: (k, p) => i18n.t(k, p),
+        });
+        manager.currentId = "s1";
+        vi.spyOn(manager, "refresh").mockResolvedValue(undefined);
+        vi.spyOn(manager, "modelCatalog").mockResolvedValue({
+          ok: true,
+          value: { default: { provider: "p", model: "m" }, routableProviders: [], groups: [], failures: [] },
+        });
+        vi.spyOn(manager, "loadCommands").mockResolvedValue([]);
+
+        const pluginApp = {
+          vault: {
+            on: vi.fn(() => ({})),
+            offref: vi.fn(),
+            getFiles: vi.fn(() => []),
+            getAllFolders: vi.fn(() => []),
+            getAbstractFileByPath: vi.fn(() => null),
+            cachedRead: vi.fn(async () => ""),
+            adapter: { list: vi.fn(async () => ({ files: [], folders: [] })) },
+          },
+          workspace: { on: vi.fn(() => ({})), offref: vi.fn() },
+        };
+        const runtime = {
+          plugin: { app: pluginApp },
+          settings,
+          i18n,
+          muxState: "connected" as const,
+          mux: { serviceDown: false },
+          store,
+          manager,
+          client,
+          approvals: { pendingApprovals: [], pendingQuestions: [], onChange: () => () => {} },
+          onConnectionChange: () => () => {},
+          retryConnection: vi.fn(async () => false),
+        } as unknown as DshRuntime;
+
+        const leaf = new WorkspaceLeaf() as unknown as { app?: unknown };
+        leaf.app = pluginApp;
+        const view = new DshChatView(leaf as never, runtime);
+        await view.onOpen();
+
+        const textarea = (view.contentEl as unknown as MockElement).findAll("textarea")[0];
+        const inputInternal = (
+          view as unknown as {
+            input: {
+              pendingImages: ReadyImage[];
+              renderChips(): void;
+              unsentDraft: string | null;
+              unsentImages: readonly ReadyImage[];
+            };
+          }
+        ).input;
+        const imgA: ReadyImage = { path: "a.png", mediaType: "image/png", data: "AA", byteLength: 10 };
+        const imgB: ReadyImage = { path: "b.png", mediaType: "image/png", data: "BB", byteLength: 10 };
+        inputInternal.pendingImages = [imgA, imgB];
+        inputInternal.renderChips();
+        textarea.value = "/goal 看图";
+        textarea.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+
+        await retryTlsStartedPromise;
+        store.applyControlFrame({
+          type: "projection",
+          sessionId: "s1",
+          seq: 4,
+          key: "imageLimits",
+          value: { ...FALLBACK_IMAGE_LIMITS, maxImagesPerMessage: 1 },
+        });
+        releaseRetryTls();
+        await vi.waitFor(() => {
+          expect(mockNotices).toContain("一次最多发送 1 张图片");
+        });
+
+        expect(requests).toEqual(["commands/execute"]);
+        expect(mockNotices.filter((m) => m === "一次最多发送 1 张图片")).toHaveLength(1);
+        expect(inputInternal.unsentDraft).toBe("/goal 看图");
+        expect(inputInternal.unsentImages).toEqual([imgA, imgB]);
+        await view.onClose();
+      }
+
+      // 3) 关闭 ChatView 时正在等待凭据，随后放行凭据但因视图已关闭被同步阻断 → 重新打开 ChatView 可立即恢复在途失败草稿与图片
+      {
+        store.applyControlFrame({
+          type: "projection",
+          sessionId: "s1",
+          seq: 5,
+          key: "imageLimits",
+          value: { ...FALLBACK_IMAGE_LIMITS, maxImagesPerMessage: 2 },
+        });
+        const requestsBefore = requests.length;
+        let cookieStarted!: () => void;
+        const cookieStartedPromise = new Promise<void>((r) => (cookieStarted = r));
+        let releaseCookie!: () => void;
+        const client = new DshClient({
+          baseUrl: url,
+          cookieHeader: async () => {
+            cookieStarted();
+            await new Promise<void>((r) => (releaseCookie = r));
+            return "cookie-closed";
+          },
+          streamTransport: fakeStream,
+        });
+        const manager = new SessionManager({
+          client,
+          store,
+          vaultPath: "/vault",
+          settings,
+          t: (k, p) => i18n.t(k, p),
+        });
+        manager.currentId = "s1";
+        vi.spyOn(manager, "refresh").mockResolvedValue(undefined);
+        vi.spyOn(manager, "modelCatalog").mockResolvedValue({
+          ok: true,
+          value: { default: { provider: "p", model: "m" }, routableProviders: [], groups: [], failures: [] },
+        });
+        vi.spyOn(manager, "loadCommands").mockResolvedValue([]);
+
+        const pluginApp = {
+          vault: {
+            on: vi.fn(() => ({})),
+            offref: vi.fn(),
+            getFiles: vi.fn(() => []),
+            getAllFolders: vi.fn(() => []),
+            getAbstractFileByPath: vi.fn(() => null),
+            cachedRead: vi.fn(async () => ""),
+            adapter: { list: vi.fn(async () => ({ files: [], folders: [] })) },
+          },
+          workspace: { on: vi.fn(() => ({})), offref: vi.fn() },
+        };
+        const runtime = {
+          plugin: { app: pluginApp },
+          settings,
+          i18n,
+          muxState: "connected" as const,
+          mux: { serviceDown: false },
+          store,
+          manager,
+          client,
+          unsentDrafts: new UnsentDraftStore(),
+          approvals: { pendingApprovals: [], pendingQuestions: [], onChange: () => () => {} },
+          onConnectionChange: () => () => {},
+          retryConnection: vi.fn(async () => false),
+        } as unknown as DshRuntime;
+
+        const leaf1 = new WorkspaceLeaf() as unknown as { app?: unknown };
+        leaf1.app = pluginApp;
+        const view1 = new DshChatView(leaf1 as never, runtime);
+        await view1.onOpen();
+
+        const textarea1 = (view1.contentEl as unknown as MockElement).findAll("textarea")[0];
+        const inputInternal1 = (
+          view1 as unknown as {
+            input: { pendingImages: ReadyImage[]; renderChips(): void };
+          }
+        ).input;
+        const imgA: ReadyImage = { path: "close-a.png", mediaType: "image/png", data: "CC", byteLength: 10 };
+        inputInternal1.pendingImages = [imgA];
+        inputInternal1.renderChips();
+        textarea1.value = "关窗在途草稿";
+        textarea1.dispatch("keydown", { key: "Enter", shiftKey: false, isComposing: false, preventDefault: vi.fn() });
+
+        await cookieStartedPromise;
+        await view1.onClose();
+        releaseCookie();
+        await vi.waitFor(() => {
+          expect(runtime.unsentDrafts?.batches).toHaveLength(1);
+        });
+        expect(requests).toHaveLength(requestsBefore);
+
+        // 重开全新 ChatView：立即展示暂存草稿与图片，点击恢复即可回到输入框继续编辑发送
+        const leaf2 = new WorkspaceLeaf() as unknown as { app?: unknown };
+        leaf2.app = pluginApp;
+        const view2 = new DshChatView(leaf2 as never, runtime);
+        await view2.onOpen();
+
+        const content2 = view2.contentEl as unknown as MockElement;
+        const restoreBtn = content2.findByClass("dsh-unsent-draft-restore");
+        expect(restoreBtn).toHaveLength(1);
+        restoreBtn[0].dispatch("click");
+
+        const textarea2 = content2.findAll("textarea")[0];
+        const inputInternal2 = (
+          view2 as unknown as {
+            input: { pendingImages: ReadyImage[] };
+          }
+        ).input;
+        expect(textarea2.value).toBe("关窗在途草稿");
+        expect(inputInternal2.pendingImages).toEqual([imgA]);
+        expect(content2.findByClass("dsh-unsent-draft-bar")).toHaveLength(0);
+
+        // 恢复后尚未发送就再次关闭视图，第三次重开仍可找回编辑区未发的正文与图片
+        await view2.onClose();
+        expect(runtime.unsentDrafts?.batches).toEqual([{ text: "关窗在途草稿", images: [imgA] }]);
+
+        const leaf3 = new WorkspaceLeaf() as unknown as { app?: unknown };
+        leaf3.app = pluginApp;
+        const view3 = new DshChatView(leaf3 as never, runtime);
+        await view3.onOpen();
+        const content3 = view3.contentEl as unknown as MockElement;
+        const restoreBtn3 = content3.findByClass("dsh-unsent-draft-restore");
+        expect(restoreBtn3).toHaveLength(1);
+        restoreBtn3[0].dispatch("click");
+        expect(content3.findAll("textarea")[0].value).toBe("关窗在途草稿");
+        expect(
+          (view3 as unknown as { input: { pendingImages: ReadyImage[] } }).input.pendingImages
+        ).toEqual([imgA]);
+        runtime.unsentDrafts?.dispose();
+        await view3.onClose();
+      }
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
   });
 });

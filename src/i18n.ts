@@ -46,6 +46,8 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "chat.openFailed": "打开会话失败：{message}",
   "chat.pleaseCreateSession": "请先创建会话",
   "chat.sendFailed": "发送失败：{message}",
+  "chat.connectionChanged": "DSH 连接配置已变更，消息未发送",
+  "chat.actionCancelledByConnectionChange": "DSH 连接配置已变更，操作已取消",
   "chat.newSessionFailed": "新建会话失败：{message}",
   "chat.stopFailed": "停止失败：{message}",
   "chat.loadFailed": "加载失败：{message}",
@@ -139,6 +141,8 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "input.imageTooMany": "一次最多发送 {count} 张图片",
   "input.imageTooLarge": "图片过大（单张上限 {size}）",
   "input.imageTotalTooLarge": "图片总量过大（单条消息上限 {size}），请分次发送",
+  "input.unsentDraft": "未发送草稿：{preview}",
+  "input.restoreDraft": "恢复草稿",
 
   // 内联编辑
   "inline.promptNoSelection": "请先在编辑器中选择要修改的文本。",
@@ -155,6 +159,8 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "inline.turnNoText": "回合已结束，但未产生可用的替换文本",
   "inline.noResult": "DSH 没有产生可用的替换文本",
   "inline.timeout": "内联编辑超时（{seconds}s），已放弃",
+  "inline.connectionChanged": "DSH 连接配置已变更，本次内联编辑已中止",
+  "inline.followFailed": "无法建立内联编辑会话事件流，请检查 DSH 连接后重试",
   "inline.doneTitle": "内联编辑完成",
   "inline.largeDiffConfirm": "内容较大，已跳过词级预览。确认替换所选内容？",
 
@@ -163,7 +169,7 @@ export const DEFAULT_STRINGS: Record<string, string> = {
 
   // 设置
   "settings.dshUrlName": "DSH 地址",
-  "settings.dshUrlDesc": "本地 DSH 服务地址。一般不用手填——插件会自动探测可用地址（桌面版每次启动会分配随机端口；dsh web 命令默认 http://127.0.0.1:3080）；高级用户可在此手动指定。兼容 DSH 0.1.2 线、0.1.5 线、0.2 线与 0.3 线（已在 0.3.0-rc.1 验证）；0.1.2 之前的版本会报 401/404，详见 README 的 DSH 版本兼容性矩阵",
+  "settings.dshUrlDesc": "DSH 服务地址。本机使用一般不用手填——插件会自动探测回环地址（桌面版每次启动会分配随机端口；dsh web 命令默认 http://127.0.0.1:3080）；若使用非回环地址（如 Tailscale IP）或 https://，请在此手动指定。兼容 DSH 0.1.2 线、0.1.5 线、0.2 线与 0.3 线（已在 0.3.0-rc.1 验证）；0.1.2 之前的版本会报 401/404，详见 README 的 DSH 版本兼容性矩阵",
   "settings.dshUrlAutoSwitched": "DSH 地址已自动切换：检测到 DSH 在 {url}（设置里的 {previous} 连不上）",
   "settings.dshUrlDetected": "检测到 DSH 在 {url}，已自动切换并生效",
   "settings.mentionMaxCharsName": "@提及文件内容上限（字符）",
@@ -173,6 +179,8 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "settings.historyPageSizeDesc": "每次拉取会话历史的条数",
   "settings.credentialsPathName": "DSH 凭据文件路径（留空自动）",
   "settings.credentialsPathDesc": "默认自动查找 $DSH_HOME/.credentials.yaml，取不到则用 ~/.dsh/.credentials.yaml。若 DSH 用了自定义 home 且连不上，在此填完整路径",
+  "settings.caCertPathName": "HTTPS CA 根证书文件路径（留空默认）",
+  "settings.caCertPathDesc": "仅在连接 https:// 且服务端使用自签、mkcert 或内网私有证书时填写（会追加到默认信任库；留空时若存在环境变量 NODE_EXTRA_CA_CERTS 也会自动读取）。注意：mkcert 请填 mkcert -CAROOT 目录下的 rootCA.pem，不要只填单站点的 cert.pem 或私钥",
   "settings.resetSessionName": "重置内联编辑专用会话",
   "settings.resetSessionDesc": "下次内联编辑将创建全新会话",
   "settings.resetButton": "重置",
@@ -204,6 +212,8 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "diag.notRunning": "本机 DSH 似乎没有在运行（连接被拒绝）——确认 DSH 已启动；若刚启动请稍候，或点「诊断」重新探测",
   "diag.unreachable": "DSH 地址解析不了——确认 DSH 已启动；若刚启动请稍候，或点「诊断」重新探测（地址一般不用手填，插件会自动探测）",
   "diag.notResponding": "DSH 无响应（请求超时）——确认 DSH 进程是否卡住，或端口是否被别的程序占用",
+  "diag.tlsFailed": "HTTPS 证书校验失败——若 DSH 使用 mkcert 或自签证书，请在下方填写「HTTPS CA 根证书文件路径」（mkcert 填 rootCA.pem）；若提示主机名或 IP 不匹配，请确认服务端证书包含当前访问的 IP 或域名",
+  "diag.caInvalid": "自定义 CA 证书文件不可用——请检查下方「HTTPS CA 根证书文件路径」是否存在、有读取权限，且内容为根 CA 或完整证书链 PEM（不要误填私钥或单站点叶子证书）",
   "diag.versionMismatch": "本机 DSH 版本过旧（接口返回 404）——本插件支持 DSH 0.1.2 线、0.1.5 线、0.2 线与 0.3 线，请升级 DSH（见 README 的 DSH 版本兼容性矩阵）",
   "diag.authFailed": "认证失败（401）——可能是 DSH 版本与插件不匹配，或凭据文件读不到；可在下方指定「DSH 凭据文件路径」，并参见 README 的兼容性矩阵",
 
@@ -249,6 +259,8 @@ export const EN_STRINGS: Record<string, string> = {
   "chat.openFailed": "Failed to open session: {message}",
   "chat.pleaseCreateSession": "Create a session first",
   "chat.sendFailed": "Send failed: {message}",
+  "chat.connectionChanged": "DSH connection configuration changed; message was not sent",
+  "chat.actionCancelledByConnectionChange": "DSH connection configuration changed; operation was cancelled",
   "chat.newSessionFailed": "Failed to create session: {message}",
   "chat.stopFailed": "Failed to stop: {message}",
   "chat.loadFailed": "Failed to load: {message}",
@@ -340,6 +352,8 @@ export const EN_STRINGS: Record<string, string> = {
   "input.imageTooMany": "You can send at most {count} images at a time",
   "input.imageTooLarge": "Image too large (limit {size} per image)",
   "input.imageTotalTooLarge": "Images too large in total (limit {size} per message), please send them in batches",
+  "input.unsentDraft": "Unsent draft: {preview}",
+  "input.restoreDraft": "Restore draft",
 
   // Inline edit
   "inline.promptNoSelection": "Select the text you want to change in the editor first.",
@@ -356,6 +370,8 @@ export const EN_STRINGS: Record<string, string> = {
   "inline.turnNoText": "The turn ended without producing usable replacement text",
   "inline.noResult": "DSH didn't produce usable replacement text",
   "inline.timeout": "Inline edit timed out after {seconds}s and was abandoned",
+  "inline.connectionChanged": "DSH connection settings changed, so this inline edit was cancelled",
+  "inline.followFailed": "Couldn't open the inline edit event stream. Check the DSH connection and try again",
   "inline.doneTitle": "Inline edit finished",
   "inline.largeDiffConfirm": "The content is large, so the word-level preview was skipped. Replace the selected content?",
 
@@ -364,7 +380,7 @@ export const EN_STRINGS: Record<string, string> = {
 
   // Settings
   "settings.dshUrlName": "DSH URL",
-  "settings.dshUrlDesc": "Local DSH service URL. You usually don't need to fill this in — the plugin auto-detects the address (the desktop app is assigned a random port on each launch; the dsh web command defaults to http://127.0.0.1:3080). Advanced users can specify it manually. Supports DSH 0.1.2, 0.1.5, 0.2 and 0.3 lines (verified on 0.3.0-rc.1); versions before 0.1.2 return 401/404 — see the DSH version compatibility matrix in the README",
+  "settings.dshUrlDesc": "DSH service URL. For local use you usually don't need to fill this in — the plugin auto-detects loopback addresses (the desktop app is assigned a random port on each launch; the dsh web command defaults to http://127.0.0.1:3080). For non-loopback hosts (such as a Tailscale IP) or https://, specify the URL manually here. Supports DSH 0.1.2, 0.1.5, 0.2 and 0.3 lines (verified on 0.3.0-rc.1); versions before 0.1.2 return 401/404 — see the DSH version compatibility matrix in the README",
   "settings.dshUrlAutoSwitched": "DSH URL switched automatically: DSH found at {url} (the configured {previous} is unreachable)",
   "settings.dshUrlDetected": "Detected DSH at {url} and switched immediately",
   "settings.mentionMaxCharsName": "Mentioned file content limit (characters)",
@@ -374,6 +390,8 @@ export const EN_STRINGS: Record<string, string> = {
   "settings.historyPageSizeDesc": "Number of session history entries fetched per page",
   "settings.credentialsPathName": "DSH credentials file path (blank = auto)",
   "settings.credentialsPathDesc": "By default the plugin looks for $DSH_HOME/.credentials.yaml, then ~/.dsh/.credentials.yaml. If DSH uses a custom home and can't connect, enter the full path here",
+  "settings.caCertPathName": "HTTPS CA root certificate path (blank = default)",
+  "settings.caCertPathDesc": "Only needed for https:// with a self-signed, mkcert, or private CA certificate (appended to the default trust store; falls back to NODE_EXTRA_CA_CERTS when left blank). For mkcert, enter rootCA.pem from \"mkcert -CAROOT\" rather than a leaf-only cert.pem or private key",
   "settings.resetSessionName": "Reset the inline-edit session",
   "settings.resetSessionDesc": "The next inline edit will create a brand-new session",
   "settings.resetButton": "Reset",
@@ -405,6 +423,8 @@ export const EN_STRINGS: Record<string, string> = {
   "diag.notRunning": "DSH doesn't seem to be running on this machine (connection refused) — confirm DSH is started; if it just started, wait a moment or click Diagnose to probe again",
   "diag.unreachable": "The DSH URL can't be resolved — confirm DSH is started; if it just started, wait a moment or click Diagnose to probe again (you usually don't need to set the URL by hand; the plugin auto-detects it)",
   "diag.notResponding": "DSH isn't responding (request timed out) — check whether the DSH process is stuck or the port is taken by another program",
+  "diag.tlsFailed": "HTTPS certificate verification failed — if DSH uses mkcert or a self-signed certificate, set \"HTTPS CA root certificate path\" below (use rootCA.pem for mkcert); if the error mentions a hostname/IP mismatch, make sure the server certificate covers the target IP or domain",
+  "diag.caInvalid": "Custom CA certificate file is unusable — check that \"HTTPS CA root certificate path\" below exists, is readable, and contains a root CA or fullchain PEM certificate (not a private key or leaf-only certificate)",
   "diag.versionMismatch": "Local DSH is too old (the API returned 404) — this plugin supports DSH 0.1.2, 0.1.5, 0.2 and 0.3 lines; please upgrade DSH (see the DSH version compatibility matrix in the README)",
   "diag.authFailed": "Authentication failed (401) — likely a DSH/plugin version mismatch, or the credentials file can't be read; set the \"DSH credentials file path\" below and see the compatibility matrix in the README",
 
