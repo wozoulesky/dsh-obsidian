@@ -5,7 +5,7 @@ import { SessionStore } from "../../src/core/store";
 import type { DshRuntime } from "../../src/main";
 import type { MuxState } from "../../src/transport/muxStream";
 import type { PendingApproval, PendingQuestion } from "../../src/core/approvalCenter";
-import type { AskUserQuestionAnswerItem } from "../../src/transport/types";
+import type { AskUserQuestionAnswerItem, ModelCatalog, RpcResult } from "../../src/transport/types";
 import {
   MockElement,
   WorkspaceLeaf,
@@ -245,10 +245,12 @@ function createChatViewHarness(opts: ChatViewHarnessOptions = {}) {
     cachedCommands: vi.fn(() => null),
     newSession: vi.fn(async () => "s-new"),
     cancel: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
-    modelCatalog: vi.fn(async () => ({
-      ok: true as const,
-      value: { default: { provider: "ds", model: "chat" }, routableProviders: [], groups: [], failures: [] },
-    })),
+    modelCatalog: vi.fn(
+      async (): Promise<RpcResult<ModelCatalog>> => ({
+        ok: true as const,
+        value: { default: { provider: "ds", model: "chat" }, routableProviders: [], groups: [], failures: [] },
+      })
+    ),
     selectModel: vi.fn(),
     promptContent: vi.fn(),
     runCommand: vi.fn(),
@@ -1028,6 +1030,94 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
     expect(textAfter).not.toContain("执行中");
     const textarea = content.findAll("textarea")[0] as unknown as { placeholder?: string };
     expect(textarea.placeholder).toContain("Give DSH a task");
+
+    await view.onClose();
+  });
+
+  it("服务重绑后立即清空旧模型目录缓存并在新连接就绪时重新拉取新服目录", async () => {
+    const { view, runtime, manager, emitConnectionChange } = createChatViewHarness({
+      muxState: "connected",
+      sessions: [{ sessionId: "s1", updatedAt: 1 }],
+      currentId: "s1",
+    });
+    const makeCat = (id: string) => ({
+      ok: true as const,
+      value: {
+        default: { provider: "p", model: id },
+        routableProviders: ["p"],
+        groups: [{ id: "p", name: "Provider", models: [{ id, name: id }] }],
+        failures: [],
+      },
+    });
+    manager.modelCatalog.mockResolvedValueOnce(makeCat("model-A"));
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 0;
+
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(200);
+
+    const content = view.contentEl as unknown as MockElement;
+    const modelRow = content.findByClass("dsh-model-row")[0];
+    const modelSelect = content.findByClass("dsh-model-select")[0];
+    expect(modelRow.hasClass("dsh-hidden")).toBe(false);
+    expect(modelSelect.options.map((o) => (o as unknown as MockElement).text)).toEqual(["model-A · Provider"]);
+
+    // 模拟切换连接配置（断开重连中，epoch/url 改变）：应立即清掉旧目录，不继续展示 model-A
+    runtime.muxState = "reconnecting";
+    (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://100.64.0.10:8443";
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 1;
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(modelRow.hasClass("dsh-hidden")).toBe(true);
+
+    // 新连接就绪：自动拉取并渲染 model-B
+    manager.modelCatalog.mockResolvedValueOnce(makeCat("model-B"));
+    runtime.muxState = "connected";
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(modelRow.hasClass("dsh-hidden")).toBe(false);
+    expect(modelSelect.options.map((o) => (o as unknown as MockElement).text)).toEqual(["model-B · Provider"]);
+
+    await view.onClose();
+  });
+
+  it("modelCatalog 在途延迟返回时遇到服务切换：立即允许新服拉取且丢弃旧服滞后响应", async () => {
+    const { view, runtime, manager, emitConnectionChange } = createChatViewHarness({
+      muxState: "connected",
+      sessions: [{ sessionId: "s1", updatedAt: 1 }],
+      currentId: "s1",
+    });
+    const makeCat = (id: string) => ({
+      ok: true as const,
+      value: {
+        default: { provider: "p", model: id },
+        routableProviders: ["p"],
+        groups: [{ id: "p", name: "Provider", models: [{ id, name: id }] }],
+        failures: [],
+      },
+    });
+    let resolveSlowA!: (v: ReturnType<typeof makeCat>) => void;
+    manager.modelCatalog
+      .mockImplementationOnce(() => new Promise((r) => (resolveSlowA = r)))
+      .mockResolvedValueOnce(makeCat("model-B"));
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 0;
+
+    await view.onOpen();
+    await vi.advanceTimersByTimeAsync(50);
+
+    // 旧服请求尚在途中，用户切换到服务 B 并连接成功
+    (runtime.settings as unknown as { dshUrl: string }).dshUrl = "https://100.64.0.10:8443";
+    (manager as unknown as { connectionEpoch: number }).connectionEpoch = 1;
+    emitConnectionChange();
+    await vi.advanceTimersByTimeAsync(200);
+
+    const content = view.contentEl as unknown as MockElement;
+    const modelSelect = content.findByClass("dsh-model-select")[0];
+    expect(modelSelect.options.map((o) => (o as unknown as MockElement).text)).toEqual(["model-B · Provider"]);
+
+    // 旧服延迟返回 model-A：必须被丢弃，不得覆盖 model-B
+    resolveSlowA(makeCat("model-A"));
+    await vi.advanceTimersByTimeAsync(200);
+    expect(modelSelect.options.map((o) => (o as unknown as MockElement).text)).toEqual(["model-B · Provider"]);
 
     await view.onClose();
   });

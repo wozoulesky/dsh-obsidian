@@ -891,6 +891,115 @@ describe("DshClient.rebindBaseUrl（换端口需同时换 auth）", () => {
       await new Promise<void>((r) => srvB.close(() => r()));
     }
   });
+
+  it("modelCatalog() 探测或缓存复用期间遇到 rebindBaseUrl：丢弃旧服滞后 200 响应并中止，切换后仅拉取新服目录", async () => {
+    const mkCatalogSrv = (modelId: string, holdFirst = false) => {
+      let releaseHeld: (() => void) | null = null;
+      let hitFirst!: () => void;
+      const firstHitPromise = new Promise<void>((r) => (hitFirst = r));
+      let count = 0;
+      const srv = createServer((req, res) => {
+        let body = "";
+        req.on("data", (c) => (body += String(c)));
+        req.on("end", () => {
+          count += 1;
+          const parsed = JSON.parse(body) as { rpcId: string };
+          const respond = () => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                type: "server-response",
+                rpcId: parsed.rpcId,
+                result: {
+                  ok: true,
+                  value: {
+                    default: { provider: "p", model: modelId },
+                    routableProviders: ["p"],
+                    groups: [{ id: "p", name: "P", models: [{ id: modelId, name: modelId }] }],
+                    failures: [],
+                  },
+                },
+              })
+            );
+          };
+          if (holdFirst && count === 1) {
+            releaseHeld = respond;
+            hitFirst();
+          } else {
+            respond();
+          }
+        });
+      });
+      return { srv, firstHitPromise, release: () => releaseHeld?.() };
+    };
+
+    const a1 = mkCatalogSrv("model-A1", true);
+    const b = mkCatalogSrv("model-B", false);
+    await new Promise<void>((r) => a1.srv.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => b.srv.listen(0, "127.0.0.1", r));
+    const urlA1 = `http://127.0.0.1:${(a1.srv.address() as { port: number }).port}`;
+    const urlB = `http://127.0.0.1:${(b.srv.address() as { port: number }).port}`;
+    const fakeStream = { rebindBaseUrl: vi.fn(), reconnectAfterAuthRotation: vi.fn() } as unknown as RemoteMuxTransport;
+
+    try {
+      // 1) 首次探测期间 rebind
+      const client = new DshClient({ baseUrl: urlA1, cookieHeader: async () => "cA", streamTransport: fakeStream });
+      const req1 = client.modelCatalog();
+      await a1.firstHitPromise;
+      client.rebindBaseUrl(urlB, async () => "cB");
+      a1.release();
+      await expect(req1).rejects.toMatchObject({ name: "TransportFailure", code: "transport/connection-failed" });
+      const resB1 = await client.modelCatalog();
+      expect(resB1.ok && resB1.value.default).toEqual({ provider: "p", model: "model-B" });
+
+      // 2) 已记住端点后的快速路径期间 rebind（count===1 快速 200 建缓存，count===2 阻塞期间 rebind）
+      let hitSecond!: () => void;
+      const hitSecondPromise = new Promise<void>((r) => (hitSecond = r));
+      let releaseSecond!: () => void;
+      let count2 = 0;
+      const cachedSrv = createServer((req, res) => {
+        let body = "";
+        req.on("data", (c) => (body += String(c)));
+        req.on("end", () => {
+          count2 += 1;
+          const parsed = JSON.parse(body) as { rpcId: string };
+          const reply = (m: string) => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                type: "server-response",
+                rpcId: parsed.rpcId,
+                result: { ok: true, value: { default: { provider: "p", model: m }, routableProviders: ["p"], groups: [], failures: [] } },
+              })
+            );
+          };
+          if (count2 === 1) reply("cached-A");
+          else {
+            releaseSecond = () => reply("stale-A-after-cache");
+            hitSecond();
+          }
+        });
+      });
+      await new Promise<void>((r) => cachedSrv.listen(0, "127.0.0.1", r));
+      try {
+        const cachedUrl = `http://127.0.0.1:${(cachedSrv.address() as { port: number }).port}`;
+        const clientCached = new DshClient({ baseUrl: cachedUrl, cookieHeader: async () => "c1", streamTransport: fakeStream });
+        expect((await clientCached.modelCatalog()).ok).toBe(true); // 建立 endpoint 缓存
+        const staleCachedReq = clientCached.modelCatalog();
+        await hitSecondPromise;
+        clientCached.rebindBaseUrl(urlB, async () => "cB");
+        releaseSecond();
+        await expect(staleCachedReq).rejects.toMatchObject({ name: "TransportFailure", code: "transport/connection-failed" });
+        const freshB = await clientCached.modelCatalog();
+        expect(freshB.ok && freshB.value.default).toEqual({ provider: "p", model: "model-B" });
+      } finally {
+        await new Promise<void>((r) => cachedSrv.close(() => r()));
+      }
+    } finally {
+      await new Promise<void>((r) => a1.srv.close(() => r()));
+      await new Promise<void>((r) => b.srv.close(() => r()));
+    }
+  });
 });
 
 describe("DSH 0.2.2/0.2.3/0.3.0 传输契约", () => {

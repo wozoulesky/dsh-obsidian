@@ -1,7 +1,7 @@
 import { Editor, getLanguage, Notice, Plugin, requireApiVersion, WorkspaceLeaf } from "obsidian";
 import { installNodeShims } from "./transport/nodeShims";
 import { DshSettings } from "./settings";
-import { DshClient } from "./transport/client";
+import { DshClient, TRANSPORT_ERROR_CODES, TransportFailure } from "./transport/client";
 import { AUTH_ERROR_CODES, DshAuthError, DshCookieAuth, readDshHomeEnv } from "./transport/auth";
 import { DshTlsCaProvider, readExtraCaCertsEnv } from "./transport/tls";
 import type { MuxState, RemoteMuxTransport } from "./transport/muxStream";
@@ -330,9 +330,9 @@ export default class DshPlugin extends Plugin {
     if (!prev) return;
     prev.retire();
     for (const old of this.retiredTlsProviders) {
-      if (old.pendingRetiredAgentCount === 0) this.retiredTlsProviders.delete(old);
+      if (!old.hasPendingWork) this.retiredTlsProviders.delete(old);
     }
-    if (prev.pendingRetiredAgentCount > 0) {
+    if (prev.hasPendingWork) {
       this.retiredTlsProviders.add(prev);
     }
   }
@@ -444,17 +444,37 @@ export default class DshPlugin extends Plugin {
    * 任何异常一律返回 false——探测是尽力而为，不能把插件加载或设置面板拖挂。
    */
   async probeDshUrl(url: string): Promise<boolean> {
+    if (this.disposed) return false;
     try {
+      const tlsProvider = this.tlsProvider;
       const key = this.authPoolKey(url);
       const pooled = this.authPool.get(key);
       const auth = pooled ?? new DshCookieAuth(this.authOptions(url));
       const client = new DshClient({
         baseUrl: url,
         auth,
-        tls: this.tlsProvider ?? undefined,
+        tls: tlsProvider
+          ? async (targetUrl) => {
+              if (this.disposed || this.tlsProvider !== tlsProvider) {
+                throw new TransportFailure(
+                  TRANSPORT_ERROR_CODES.connectionFailed,
+                  "TLS provider superseded during probe"
+                );
+              }
+              const resolved = await tlsProvider.resolveForUrl(targetUrl);
+              if (this.disposed || this.tlsProvider !== tlsProvider) {
+                throw new TransportFailure(
+                  TRANSPORT_ERROR_CODES.connectionFailed,
+                  "TLS provider superseded during probe"
+                );
+              }
+              return resolved;
+            }
+          : undefined,
         timeoutMs: PROBE_TIMEOUT_MS,
       });
       const result = await client.list();
+      if (this.disposed) return false;
       if (result.ok === true) {
         if (!pooled) this.rememberAuth(key, auth);
         return true;

@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeBase64Url } from "../src/transport/auth";
+import { DshTlsCaProvider } from "../src/transport/tls";
 import { TEST_LEAF_CERT_PEM, TEST_LEAF_KEY_PEM, TEST_ROOT_CA_PEM } from "./fixtures/tlsCerts";
 
 const state = vi.hoisted(() => ({
@@ -1144,5 +1145,139 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     expect(applySpy).not.toHaveBeenCalled();
     expect(plugin.settings.values.dshUrl).toBe("https://100.64.0.10:8443");
     plugin.onunload();
+  });
+
+  it("tryRefindDshUrl / tryFocusRefindDshUrl / retryConnection 发现期间若修改凭据/CA/非法地址，一律丢弃过期结果", async () => {
+    const baseNow = Date.now();
+    let nowMs = baseNow;
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+
+    const plugin = new DshPlugin(null as never, null as never);
+    vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(false);
+    let resolveDiscovery!: (url: string | null) => void;
+    let discoveryEntered!: () => void;
+    vi.spyOn(plugin, "findWorkingDshUrl").mockImplementation(
+      () =>
+        new Promise<string | null>((resolve) => {
+          discoveryEntered();
+          resolveDiscovery = resolve;
+        })
+    );
+    const applySpy = vi.spyOn(plugin, "applyBaseUrl");
+
+    // 1) 让 bootstrap 先快速结束
+    let entered = new Promise<void>((r) => (discoveryEntered = r));
+    await plugin.onload();
+    await entered;
+    resolveDiscovery(null);
+    await flush();
+
+    // 2) tryRefindDshUrl 发现期间修改 dshCaCertPath
+    entered = new Promise<void>((r) => (discoveryEntered = r));
+    const mux = state.muxInstances[0];
+    for (let i = 0; i < REFIND_FAILURES; i++) mux.onRefused?.();
+    await entered;
+    plugin.settings.values.dshCaCertPath = "/tmp/custom-ca.pem";
+    resolveDiscovery("http://127.0.0.1:56516");
+    await flush();
+    await flush();
+    expect(applySpy).not.toHaveBeenCalled();
+
+    // 3) tryFocusRefindDshUrl 发现期间修改 dshCredentialsPath
+    plugin.settings.values.dshCaCertPath = "";
+    entered = new Promise<void>((r) => (discoveryEntered = r));
+    nowMs = baseNow + 10_000;
+    state.domListeners.find((d) => d.type === "focus")?.handler();
+    await entered;
+    plugin.settings.values.dshCredentialsPath = "/tmp/other-creds.yaml";
+    resolveDiscovery("http://127.0.0.1:56516");
+    await flush();
+    await flush();
+    expect(applySpy).not.toHaveBeenCalled();
+
+    // 4) retryConnection 发现期间将地址改成非法地址
+    plugin.settings.values.dshCredentialsPath = "";
+    entered = new Promise<void>((r) => (discoveryEntered = r));
+    const retryPromise = plugin.runtime.retryConnection();
+    await entered;
+    plugin.settings.values.dshUrl = "100.64.0.10:3080";
+    resolveDiscovery("http://127.0.0.1:56516");
+    await expect(retryPromise).resolves.toBe(false);
+    expect(applySpy).not.toHaveBeenCalled();
+    expect(plugin.settings.values.dshUrl).toBe("100.64.0.10:3080");
+
+    plugin.onunload();
+  });
+
+  it("延迟 CA 读取 → syncConnectionConfig 退役旧提供器 → onunload() → 释放读取：旧提供器仍被卸载清理且不发请求", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsh-main-tls-retire-load-"));
+    const credsPath = join(dir, ".credentials.yaml");
+    const caPath1 = join(dir, "ca1.pem");
+    const caPath2 = join(dir, "ca2.pem");
+    const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+    writeFileSync(
+      credsPath,
+      ["records:", "  client-connection/browser-session:", "    kind: grant", "    payload:", "      version: 1", `      secret: ${secretB64}`, ""].join("\n")
+    );
+    writeFileSync(caPath1, TEST_ROOT_CA_PEM, "utf8");
+    writeFileSync(caPath2, TEST_ROOT_CA_PEM, "utf8");
+
+    let httpsRequests = 0;
+    const srv = createHttpsServer({ cert: TEST_LEAF_CERT_PEM, key: TEST_LEAF_KEY_PEM }, (req, res) => {
+      httpsRequests += 1;
+      req.resume();
+      res.writeHead(200);
+      res.end("{}");
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const httpsUrl = `https://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+    let releaseResolve1!: () => void;
+    let enteredResolve1!: () => void;
+    const enteredResolve1Promise = new Promise<void>((r) => (enteredResolve1 = r));
+    const resolveSpy = vi.spyOn(DshTlsCaProvider.prototype, "resolveForUrl");
+    const origResolve = DshTlsCaProvider.prototype.resolveForUrl;
+    resolveSpy.mockImplementationOnce(async function (this: DshTlsCaProvider, url: string) {
+      // 模拟 CA 文件异步读取尚未完成
+      (this as unknown as { inFlight: Promise<unknown> | null }).inFlight = new Promise<void>((r) => (releaseResolve1 = r));
+      enteredResolve1();
+      await (this as unknown as { inFlight: Promise<unknown> });
+      (this as unknown as { inFlight: Promise<unknown> | null }).inFlight = null;
+      return origResolve.call(this, url);
+    });
+
+    const plugin = new DshPlugin(null as never, null as never);
+    try {
+      state.initialSettings = { dshUrl: httpsUrl, dshCredentialsPath: credsPath, dshCaCertPath: caPath1 };
+      // onload 会立刻发起 bootstrapConnection -> probeDshUrl -> 第 1 个 tlsProvider.resolveForUrl
+      await plugin.onload();
+      await enteredResolve1Promise;
+
+      const retiredProviders = (plugin as unknown as { retiredTlsProviders: Set<DshTlsCaProvider> }).retiredTlsProviders;
+      const firstProvider = (plugin as unknown as { tlsProvider: DshTlsCaProvider }).tlsProvider;
+      expect(firstProvider.hasPendingWork).toBe(true);
+      expect(firstProvider.pendingRetiredAgentCount).toBe(0);
+
+      // 切换 CA 触发 syncConnectionConfig：此时 firstProvider 仍在读取，但必须保留进 retiredTlsProviders
+      plugin.settings.values.dshCaCertPath = caPath2;
+      await plugin.syncConnectionConfig();
+      expect(retiredProviders.has(firstProvider)).toBe(true);
+
+      const disposeSpy = vi.spyOn(firstProvider, "dispose");
+      plugin.onunload();
+      expect(disposeSpy).toHaveBeenCalledTimes(1);
+
+      // 卸载后再放行延迟读取：旧 provider 已 dispose，probe 被拦住，HTTPS 服务 0 请求
+      releaseResolve1();
+      await flush();
+      await flush();
+      expect(firstProvider.hasPendingWork).toBe(false);
+      expect(httpsRequests).toBe(0);
+    } finally {
+      resolveSpy.mockRestore();
+      plugin.onunload();
+      await new Promise<void>((r) => srv.close(() => r()));
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

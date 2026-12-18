@@ -248,6 +248,11 @@ export class DshClient {
     return this.binding.baseUrl;
   }
 
+  /** 当前连接绑定代际（每次 rebindBaseUrl 递增，供上层使过期目录与缓存失效）。 */
+  get bindingEpoch(): number {
+    return this.binding.epoch;
+  }
+
   /**
    * 原地切换到另一个 DSH 入口（DSH 桌面端每次启动换随机端口，换端口是常态）。
    *
@@ -473,16 +478,29 @@ export class DshClient {
    * 两者描述符均**没有参数**，args 必须是 `{}`。
    */
   async modelCatalog(): Promise<RpcResult<ModelCatalog>> {
-    if (this.modelCatalogEndpoint !== null) {
-      return this.call<ModelCatalog>(this.modelCatalogEndpoint, {});
-    }
     const epoch = this.binding.epoch;
+    if (this.modelCatalogEndpoint !== null) {
+      const res = await this.call<ModelCatalog>(this.modelCatalogEndpoint, {});
+      if (this.binding.epoch !== epoch) {
+        throw new TransportFailure(
+          TRANSPORT_ERROR_CODES.connectionFailed,
+          "DSH connection rebound during modelCatalog request"
+        );
+      }
+      return res;
+    }
     const primary = "models/catalog" as const;
     const fallback = "session/modelCatalog" as const;
     try {
       const res = await this.call<ModelCatalog>(primary, {});
+      if (this.binding.epoch !== epoch) {
+        throw new TransportFailure(
+          TRANSPORT_ERROR_CODES.connectionFailed,
+          "DSH connection rebound during modelCatalog probe"
+        );
+      }
       if (res.ok) {
-        if (this.binding.epoch === epoch) this.modelCatalogEndpoint = primary;
+        this.modelCatalogEndpoint = primary;
         return res;
       }
       if (!isMissingEndpointResult(res)) return res;
@@ -496,7 +514,13 @@ export class DshClient {
       );
     }
     const res = await this.call<ModelCatalog>(fallback, {});
-    if (res.ok && this.binding.epoch === epoch) this.modelCatalogEndpoint = fallback;
+    if (this.binding.epoch !== epoch) {
+      throw new TransportFailure(
+        TRANSPORT_ERROR_CODES.connectionFailed,
+        "DSH connection rebound during modelCatalog probe"
+      );
+    }
+    if (res.ok) this.modelCatalogEndpoint = fallback;
     return res;
   }
 

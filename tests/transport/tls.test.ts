@@ -269,4 +269,36 @@ describe("DshTlsCaProvider", () => {
     expect(await pending).toEqual({});
     expect(await provider.resolveForUrl("https://100.64.0.10:3080/api/session/list")).toEqual({});
   });
+
+  it("异步读取 CA 期间依次调用 retire() → dispose() 后才完成读取：绝不泄漏 Agent 且 hasPendingWork 归零", async () => {
+    let resolveRead!: (pem: string) => void;
+    const readFile = vi.fn(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveRead = resolve;
+        })
+    );
+    const provider = new DshTlsCaProvider({
+      caCertPath: "/virtual/retire-during-load.pem",
+      readFile,
+      readMtime: async () => 1,
+    });
+
+    const pending = provider.resolveForUrl("https://100.64.0.10:3080/api/session/list");
+    await vi.waitFor(() => expect(readFile).toHaveBeenCalledTimes(1));
+
+    // 读取尚未完成时退役：此时 pendingRetiredAgentCount 仍为 0，但 hasPendingWork 必须为 true
+    provider.retire();
+    expect(provider.pendingRetiredAgentCount).toBe(0);
+    expect(provider.hasPendingWork).toBe(true);
+
+    // 卸载前清理：dispose() 后再完成读取，不得构造或残留 Agent
+    provider.dispose();
+    expect(provider.hasPendingWork).toBe(false);
+    resolveRead(TEST_ROOT_CA_PEM);
+
+    expect(await pending).toEqual({});
+    expect(provider.pendingRetiredAgentCount).toBe(0);
+    expect(provider.hasPendingWork).toBe(false);
+  });
 });

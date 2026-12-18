@@ -8,8 +8,8 @@
  * - **仅当目标 URL 为 `https:` / `wss:` 时才读取磁盘**；普通 `http:` / `ws:` 绝不碰文件系统。
  * - 自定义 CA 通过无参 `tls.createSecureContext()` + `context.addCACert()` **增量追加**到运行时完整默认信任库
  *   （内置根 + 系统根 + 启动期 `$NODE_EXTRA_CA_CERTS`，兼容尚无 `tls.getCACertificates` 的旧版 Node/Electron），
- *   并在无法构造原生上下文时回退到合并证书数组，绝不替换默认信任库；
- *   同时复用按文件 `mtimeMs` 缓存的专用 `https.Agent`，并在重载或停用时等待在途请求结束后再回收旧 Agent。
+ *   仅在底层 `addCACert` 不可用时才回退到 `tls.getCACertificates("default") ?? tls.rootCertificates` 证书数组，
+ *   尽量避免替换默认信任库；同时复用按文件 `mtimeMs` 缓存的专用 `https.Agent`，并在重载或停用时等待在途请求结束后再回收旧 Agent。
  */
 
 import type { Agent as HttpsAgent } from "https";
@@ -366,6 +366,14 @@ export class DshTlsCaProvider {
   /** 当前尚未排空、等待 socket 自然关闭的已退役 Agent 数量。 */
   get pendingRetiredAgentCount(): number {
     return this.retiredAgents.size;
+  }
+
+  /** 是否仍有在途异步加载、活跃缓存、待排空 Agent 或排空定时器（未完全静止前需保留以便 unload 时 dispose）。 */
+  get hasPendingWork(): boolean {
+    return (
+      !this.disposed &&
+      (this.inFlight !== null || this.cached !== null || this.retiredAgents.size > 0 || this.drainTimers.size > 0)
+    );
   }
 
   async resolveForUrl(url: string): Promise<ResolvedTlsOptions> {

@@ -84,6 +84,8 @@ export class DshChatView extends ItemView {
   private syncSessionsPromise: Promise<void> | null = null;
   private retryingConnect = false;
   private catalogLoading = false;
+  private catalogReqSeq = 0;
+  private lastConnectionToken: string | null = null;
   private lastMuxState: MuxState | null = null;
   private closed = false;
   private pendingPrependAnchor: { scrollHeight: number; scrollTop: number } | null = null;
@@ -251,6 +253,7 @@ export class DshChatView extends ItemView {
       }
     }
     this.lastMuxState = this.runtime.muxState;
+    this.lastConnectionToken = this.currentConnectionToken();
     this.renderConnectionBanner();
     this.renderEmptyState(this.view);
     this.render();
@@ -274,6 +277,8 @@ export class DshChatView extends ItemView {
     this.pendingPrependAnchor = null;
     this.loadingSession = false;
     this.loadingSessionEpoch += 1;
+    this.catalogReqSeq += 1;
+    this.catalogLoading = false;
     this.syncSessionEpoch += 1;
     this.syncingSessions = false;
     this.pendingSessionSync = false;
@@ -583,24 +588,51 @@ export class DshChatView extends ItemView {
     this.effortSelect = effortSelect;
   }
 
+  private currentConnectionToken(): string {
+    const pluginExt = this.runtime.plugin as { getConnectionConfigEpoch?: () => number } | undefined;
+    const pluginEpoch =
+      typeof pluginExt?.getConnectionConfigEpoch === "function" ? pluginExt.getConnectionConfigEpoch() : 0;
+    const managerExt = this.runtime.manager as { connectionEpoch?: number };
+    const managerEpoch = typeof managerExt.connectionEpoch === "number" ? managerExt.connectionEpoch : 0;
+    const clientExt = this.runtime.client as { bindingEpoch?: number; baseUrlForTest?: string } | undefined;
+    const clientEpoch = typeof clientExt?.bindingEpoch === "number" ? clientExt.bindingEpoch : 0;
+    const baseUrl = clientExt?.baseUrlForTest ?? this.runtime.settings?.dshUrl ?? "";
+    return `${pluginEpoch}:${managerEpoch}:${clientEpoch}:${baseUrl}`;
+  }
+
+  private invalidateModelCatalog(): void {
+    this.catalogReqSeq += 1;
+    this.catalogLoading = false;
+    if (this.catalog !== null) {
+      this.catalog = null;
+      this.modelSig = null;
+      this.scheduleFrame();
+    }
+  }
+
   /** 拉取宿主模型目录（失败静默隐藏选择区：不因为一个可选功能打扰用户）。 */
   private async loadModelCatalog(): Promise<void> {
     if (this.catalogLoading || this.closed) return;
+    const seq = ++this.catalogReqSeq;
+    const token = this.currentConnectionToken();
     this.catalogLoading = true;
     try {
       const res = await this.runtime.manager.modelCatalog();
-      if (this.closed) return;
+      if (this.closed || seq !== this.catalogReqSeq || this.currentConnectionToken() !== token) return;
       if (!res.ok) throw new Error(res.error.message);
       this.catalog = res.value;
       this.modelSig = null; // 目录变化 → 强制下一次同步重建选项
       this.scheduleFrame();
     } catch (err) {
-      if (this.closed) return;
+      if (this.closed || seq !== this.catalogReqSeq || this.currentConnectionToken() !== token) return;
       console.error("[dsh-bridge] 模型目录拉取失败:", err);
       this.catalog = null;
+      this.modelSig = null;
       this.scheduleFrame();
     } finally {
-      this.catalogLoading = false;
+      if (seq === this.catalogReqSeq) {
+        this.catalogLoading = false;
+      }
     }
   }
 
@@ -865,8 +897,14 @@ export class DshChatView extends ItemView {
 
   private renderConnectionState(): void {
     if (this.closed) return;
+    const nextToken = this.currentConnectionToken();
+    const connectionChanged = this.lastConnectionToken !== null && nextToken !== this.lastConnectionToken;
+    this.lastConnectionToken = nextToken;
+    if (connectionChanged) {
+      this.invalidateModelCatalog();
+    }
     const muxState = this.runtime.muxState;
-    if (muxState === "connected" && this.lastMuxState !== "connected" && this.catalog === null) {
+    if (muxState === "connected" && (this.lastMuxState !== "connected" || connectionChanged) && this.catalog === null) {
       void this.loadModelCatalog();
     }
     this.lastMuxState = muxState;
@@ -927,6 +965,11 @@ export class DshChatView extends ItemView {
     try {
       const ok = await this.runtime.retryConnection();
       if (this.closed) return;
+      const nextToken = this.currentConnectionToken();
+      if (this.lastConnectionToken !== null && nextToken !== this.lastConnectionToken) {
+        this.lastConnectionToken = nextToken;
+        this.invalidateModelCatalog();
+      }
       if (ok) {
         if (this.catalog === null) void this.loadModelCatalog();
         await this.syncSessionsOnConnect();

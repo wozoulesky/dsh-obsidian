@@ -319,6 +319,26 @@ describe("诊断连接按钮", () => {
     expect(applySpy).not.toHaveBeenCalled();
     expect(plugin.settings.values.dshUrl).toBe("http://127.0.0.1:3080");
     expect(mockNotices).toHaveLength(0);
+
+    // 场景 C：探测期间仅修改 dshCredentialsPath 或 dshCaCertPath（dshUrl 未变）同样废弃过期结果
+    for (const field of ["dshCredentialsPath", "dshCaCertPath"] as const) {
+      resetMockSettingHandlers();
+      mockNotices.length = 0;
+      plugin.settings.values.dshUrl = "http://127.0.0.1:3080";
+      const enteredC = new Promise<void>((r) => (discoveryEntered = r));
+      const tabC = new DshSettingTab(null as never, plugin as never);
+      tabC.display();
+      const diagPromiseC = mockButtonOnClick[DIAGNOSE_BUTTON_INDEX]();
+      await enteredC;
+
+      tabC.setControlValue(field, `/tmp/new-${field}`);
+      resolveDiscovery("http://127.0.0.1:58888");
+      await diagPromiseC;
+
+      expect(applySpy).not.toHaveBeenCalled();
+      expect(plugin.settings.values[field]).toBe(`/tmp/new-${field}`);
+      expect(mockNotices).toHaveLength(0);
+    }
   });
 });
 

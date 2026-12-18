@@ -106,12 +106,20 @@ export class SessionManager {
   private activateSupported: boolean | null = null;
   /** 列表刷新代次：换绑入口或并发刷新时递增，防止旧入口慢响应倒序覆盖新列表。 */
   private refreshEpoch = 0;
+  /** 服务端能力与命令缓存代次：resetCapabilities() 时递增，供视图使旧服务模型目录失效。 */
+  private capabilityEpoch = 0;
 
-  /** 重置服务端能力记忆位（换绑 DSH 地址或升级服务端后调用，使下次 follow 重新协商）；同时使在途列表刷新失效。 */
+  get connectionEpoch(): number {
+    return this.capabilityEpoch;
+  }
+
+  /** 重置服务端能力记忆位（换绑 DSH 地址或升级服务端后调用，使下次 follow 重新协商）；同时使在途列表刷新与命令缓存失效。 */
   resetCapabilities(): void {
     this.assistantStreamSupported = null;
     this.activateSupported = null;
     this.refreshEpoch += 1;
+    this.capabilityEpoch += 1;
+    this.commands.clear();
   }
 
   constructor(private deps: SessionManagerDeps) {}
@@ -483,10 +491,13 @@ export class SessionManager {
    * 失败时抛错但**保留旧缓存**——联想退回上一次可信清单比清空更接近真相。
    */
   async loadCommands(sessionId: string): Promise<CommandDescriptor[]> {
+    const epoch = this.capabilityEpoch;
     const res = await this.client.listCommands(sessionId);
     if (!res.ok) throw new Error(res.error.message);
     const list = narrowCommandDescriptors(res.value);
-    this.commands.set(sessionId, list);
+    if (this.capabilityEpoch === epoch) {
+      this.commands.set(sessionId, list);
+    }
     return list;
   }
 
