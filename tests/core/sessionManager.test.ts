@@ -1310,33 +1310,74 @@ describe("SessionManager.refresh 代次竞态防护", () => {
       expect(manager.hasActiveFollow("s-bad")).toBe(false);
     }
 
-    // 3) 内联编辑在 openSession('s-b') 完成前提前结束：立即回收 A 流，B 随后正常接管
+    // 3) 内联编辑在 openSession('s-b') 完成前提前结束：等待 s-b 期间不误断 s-a；s-b 成功后立即回收 A，s-fail 失败则保留 s-a；
+    //    非内联切换失败同样自动重连恢复原 currentId('s-a') 的活跃流
     {
-      const streamA = makeStream<SessionFollowFrame>();
+      const streamsA: Array<ReturnType<typeof makeStream<SessionFollowFrame>>> = [];
       const streamB = makeStream<SessionFollowFrame>();
-      const { manager } = makeManager({
+      const streamFail = makeStream<SessionFollowFrame>();
+      const streamFail2 = makeStream<SessionFollowFrame>();
+      const failStreams = [streamFail, streamFail2];
+      let failIdx = 0;
+      const { manager, store } = makeManager({
         openStream: async (_ep, args) => {
           const sid = (args as { request?: { address?: { sessionId?: string } } })?.request?.address?.sessionId;
-          return (sid === "s-a" ? streamA : streamB).iterator;
+          if (sid === "s-a") {
+            const st = makeStream<SessionFollowFrame>();
+            streamsA.push(st);
+            return st.iterator;
+          }
+          if (sid === "s-b") return streamB.iterator;
+          return failStreams[failIdx++]!.iterator;
         },
       });
+
       const openA = manager.openSession("s-a");
-      streamA.push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+      streamsA[0].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
       await openA;
 
+      // 3a) 编辑先结束，s-fail 首帧失败：s-a 仍是 currentId，流始终保活并继续接收实时事件
       manager.setActiveInlineSession("s-a");
-      const openB = manager.openSession("s-b");
+      const openFailInline = manager.openSession("s-fail");
+      expect(manager.hasActiveFollow("s-a")).toBe(true);
+      manager.setActiveInlineSession(undefined);
       expect(manager.hasActiveFollow("s-a")).toBe(true);
 
-      // 编辑在 s-b 尚在等待首帧时先结束：A 不是目标前台 s-b，必须立即回收
+      streamFail.end();
+      await expect(openFailInline).rejects.toThrow(/ended before the first frame/);
+      expect(manager.currentId).toBe("s-a");
+      expect(manager.hasActiveFollow("s-a")).toBe(true);
+      streamsA[0].push(eventFrame(12));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(store.getView("s-a")?.lastSeq).toBe(12);
+
+      // 3b) 编辑先结束，s-b 首帧最终成功：一旦 s-b 提交接管，s-a 旧流立即被回收
+      manager.setActiveInlineSession("s-a");
+      const openB = manager.openSession("s-b");
       manager.setActiveInlineSession(undefined);
-      expect(manager.hasActiveFollow("s-a")).toBe(false);
+      expect(manager.hasActiveFollow("s-a")).toBe(true);
 
       streamB.push(snapshot({ header: { version: 1, id: "s-b", createdAt: 2 } }));
       await openB;
       expect(manager.currentId).toBe("s-b");
       expect(manager.hasActiveFollow("s-a")).toBe(false);
       expect(manager.hasActiveFollow("s-b")).toBe(true);
+
+      // 3c) 非内联模式下切换失败：abortForegroundFollows 已中止旧 currentId 流，失败后自动 resyncSession('s-a') 恢复
+      const openA2 = manager.openSession("s-a");
+      streamsA[1].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+      await openA2;
+      const openFailNonInline = manager.openSession("s-fail");
+      expect(manager.hasActiveFollow("s-a")).toBe(false);
+      streamFail2.end();
+      await expect(openFailNonInline).rejects.toThrow(/ended before the first frame/);
+      expect(manager.currentId).toBe("s-a");
+      expect(streamsA.length).toBeGreaterThanOrEqual(3);
+      streamsA[2].push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(manager.hasActiveFollow("s-a")).toBe(true);
     }
   });
 });

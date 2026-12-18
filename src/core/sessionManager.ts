@@ -218,8 +218,11 @@ export class SessionManager {
   }
 
   /** 会话是否存在：follow 探测（maxMessages:1）——snapshot → true；session/not-found → false。 */
-  async exists(sessionId: string): Promise<boolean> {
+  async exists(sessionId: string, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return false;
     const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       const stream = await this.client.openStream<SessionFollowFrame>(
         "session/follow",
@@ -236,6 +239,7 @@ export class SessionManager {
       if (err instanceof RemoteStreamError && err.code === "session/not-found") return false;
       return false; // 其它错误（transport/断线）按"不可用"处理，触发重建
     } finally {
+      signal?.removeEventListener("abort", onAbort);
       controller.abort();
     }
   }
@@ -258,6 +262,7 @@ export class SessionManager {
       readonly capabilityEpoch: number;
       readonly controller: AbortController;
       inline: boolean;
+      waiters: number;
       readonly promise: Promise<"ok" | "not-found" | "failed">;
     }
   >();
@@ -278,12 +283,16 @@ export class SessionManager {
     return controller !== undefined && !controller.signal.aborted;
   }
 
-  /** 标记当前正在执行内联编辑的会话，避免切换前台会话时误断其结果事件流；结束时若非新/旧目标前台会话则立即回收后台流。 */
+  /** 标记当前正在执行内联编辑的会话，避免切换前台会话时误断其结果事件流；结束时若既非当前前台会话也非在途打开目标会话则立即回收后台流。 */
   setActiveInlineSession(sessionId: string | undefined): void {
     const prev = this.activeInlineSessionId;
     this.activeInlineSessionId = sessionId;
-    const targetForeground = this.activeOpen ? this.activeOpen.sessionId : this.currentId;
-    if (prev && prev !== sessionId && prev !== targetForeground) {
+    if (
+      prev &&
+      prev !== sessionId &&
+      prev !== this.currentId &&
+      prev !== this.activeOpen?.sessionId
+    ) {
       this.abortFollow(prev);
     }
   }
@@ -443,6 +452,17 @@ export class SessionManager {
       succeeded = true;
     } catch (err) {
       this.releaseFollowController(sessionId, controller);
+      if (this.activeOpen?.epoch === epoch) {
+        this.activeOpen = null;
+      }
+      if (
+        epoch === this.openEpoch &&
+        this.currentId !== undefined &&
+        this.currentId !== sessionId &&
+        !this.hasActiveFollow(this.currentId)
+      ) {
+        void this.resyncSession(this.currentId).catch(() => undefined);
+      }
       if (epoch === this.openEpoch) throw err; // 本代仍是最新：错误抛给调用方（chatView Notice）
     } finally {
       if (this.activeOpen?.epoch === epoch) {
@@ -485,10 +505,60 @@ export class SessionManager {
     })();
   }
 
+  private attachResyncWaiter(
+    sessionId: string,
+    entry: {
+      readonly capabilityEpoch: number;
+      readonly controller: AbortController;
+      inline: boolean;
+      waiters: number;
+      readonly promise: Promise<"ok" | "not-found" | "failed">;
+    },
+    signal?: AbortSignal,
+    mapResult?: (res: "ok" | "not-found" | "failed") => "ok" | "not-found" | "failed"
+  ): Promise<"ok" | "not-found" | "failed"> {
+    if (signal?.aborted) {
+      return Promise.resolve("failed");
+    }
+    entry.waiters += 1;
+    let settled = false;
+    const releaseWaiter = (abortedByCaller: boolean) => {
+      if (settled) return;
+      settled = true;
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (abortedByCaller && entry.waiters === 0) {
+        if (this.inFlightResyncs.get(sessionId) === entry) {
+          this.inFlightResyncs.delete(sessionId);
+        }
+        this.releaseFollowController(sessionId, entry.controller);
+      }
+    };
+    if (!signal) {
+      return entry.promise.then((res) => {
+        releaseWaiter(false);
+        return mapResult ? mapResult(res) : res;
+      });
+    }
+    return new Promise<"ok" | "not-found" | "failed">((resolve) => {
+      const onAbort = () => {
+        releaseWaiter(true);
+        resolve("failed");
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      void entry.promise.then((res) => {
+        signal.removeEventListener("abort", onAbort);
+        if (settled) return;
+        releaseWaiter(false);
+        resolve(mapResult ? mapResult(res) : res);
+      });
+    });
+  }
+
   /** 同会话并发重同步入口的同步检查：若已有有效在途重同步则返回合并 Promise，无则同步返回 null 以便零微任务窗口抢占登记。 */
   private findJoinableResync(
     sessionId: string,
-    isInline: boolean
+    isInline: boolean,
+    signal?: AbortSignal
   ): Promise<"ok" | "not-found" | "failed"> | null {
     const existing = this.inFlightResyncs.get(sessionId);
     if (!existing || existing.capabilityEpoch !== this.capabilityEpoch || existing.controller.signal.aborted) {
@@ -497,7 +567,7 @@ export class SessionManager {
     if (isInline) {
       existing.inline = true;
     }
-    return existing.promise.then((shared) => {
+    return this.attachResyncWaiter(sessionId, existing, signal, (shared) => {
       if (shared !== "failed") return shared;
       return this.hasActiveFollow(sessionId) ? "ok" : "failed";
     });
@@ -505,19 +575,28 @@ export class SessionManager {
 
   private async waitOpenThenResync(
     sessionId: string,
-    computeIsInline: () => boolean
+    computeIsInline: () => boolean,
+    signal?: AbortSignal
   ): Promise<"ok" | "not-found" | "failed"> {
+    if (signal?.aborted) return "failed";
     const pending = await this.waitForPendingOpen();
+    if (signal?.aborted) return "failed";
     if (this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
       return "ok";
     }
-    const raced = this.findJoinableResync(sessionId, computeIsInline());
+    const raced = this.findJoinableResync(sessionId, computeIsInline(), signal);
     if (raced) return raced;
-    return this.startSingleResync(sessionId, computeIsInline);
+    return this.startSingleResync(sessionId, computeIsInline, signal);
   }
 
   /** 重连后重新拉取尾页并重建视图（用于 current 会话与内联编辑会话）；合并同会话并发重同步并清理失败句柄。 */
-  resyncSession(sessionId: string, opts?: { inline?: boolean }): Promise<"ok" | "not-found" | "failed"> {
+  resyncSession(
+    sessionId: string,
+    opts?: { inline?: boolean; signal?: AbortSignal }
+  ): Promise<"ok" | "not-found" | "failed"> {
+    if (opts?.signal?.aborted) {
+      return Promise.resolve("failed");
+    }
     const computeIsInline = (): boolean => {
       const inlineId = this.deps.settings.values.inlineEditSessionId;
       return (
@@ -526,7 +605,7 @@ export class SessionManager {
         (Boolean(inlineId) && sessionId === inlineId && (this.currentId !== sessionId || this.activeOpen !== null))
       );
     };
-    const joinPromise = this.findJoinableResync(sessionId, computeIsInline());
+    const joinPromise = this.findJoinableResync(sessionId, computeIsInline(), opts?.signal);
     if (joinPromise) {
       return joinPromise;
     }
@@ -534,15 +613,19 @@ export class SessionManager {
       if (!computeIsInline()) {
         return Promise.resolve("failed");
       }
-      return this.waitOpenThenResync(sessionId, computeIsInline);
+      return this.waitOpenThenResync(sessionId, computeIsInline, opts?.signal);
     }
-    return this.startSingleResync(sessionId, computeIsInline);
+    return this.startSingleResync(sessionId, computeIsInline, opts?.signal);
   }
 
   private startSingleResync(
     sessionId: string,
-    computeIsInline: () => boolean
+    computeIsInline: () => boolean,
+    signal?: AbortSignal
   ): Promise<"ok" | "not-found" | "failed"> {
+    if (signal?.aborted) {
+      return Promise.resolve("failed");
+    }
     const entryInline = computeIsInline();
     if (!entryInline && (this.activeOpen !== null || (this.currentId !== undefined && this.currentId !== sessionId))) {
       return Promise.resolve("failed");
@@ -563,12 +646,13 @@ export class SessionManager {
       capabilityEpoch: this.capabilityEpoch,
       controller,
       inline: entryInline,
+      waiters: 0,
       promise: sharedPromise,
     };
     this.inFlightResyncs.set(sessionId, entry);
     const isEffectiveInline = (): boolean => entry.inline || computeIsInline();
 
-    return (async () => {
+    void (async () => {
       let outcome: "ok" | "not-found" | "failed" = "failed";
       try {
         const { iterator, first } = await this.openFollowSeeded(sessionId, controller.signal, { activate: true });
@@ -639,6 +723,8 @@ export class SessionManager {
         resolveShared(outcome);
       }
     })();
+
+    return this.attachResyncWaiter(sessionId, entry, signal);
   }
 
   /** 当前是否有一个正在流式、且已产出文本的 assistant 节点；返回其文本（无则空串）。 */

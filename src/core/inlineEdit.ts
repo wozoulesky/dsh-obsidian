@@ -3,7 +3,7 @@ import { SessionStore } from "./store";
 import { DshSettings } from "../settings";
 import { DEFAULT_STRINGS } from "../i18n";
 import type { SessionView } from "./eventFold";
-import { setTimer } from "../utils/timers";
+import { clearTimer, setTimer } from "../utils/timers";
 
 export interface InlineEditDeps {
   manager: SessionManager;
@@ -88,12 +88,62 @@ export class InlineEditService {
     }
   }
 
+  private isRealSessionManager(): boolean {
+    const manager: object = this.deps.manager;
+    return manager instanceof SessionManager;
+  }
+
+  private resyncInline(sessionId: string, signal: AbortSignal): Promise<"ok" | "not-found" | "failed"> {
+    const opts = this.isRealSessionManager() ? { inline: true, signal } : { inline: true };
+    return this.deps.manager.resyncSession(sessionId, opts).catch(() => "failed" as const);
+  }
+
+  private async runBeforeDeadline<T>(
+    deadline: number,
+    timeoutMs: number,
+    epoch: number,
+    op: (signal: AbortSignal) => Promise<T>
+  ): Promise<T> {
+    this.assertEpoch(epoch);
+    const timeoutErr = (): Error => {
+      try {
+        this.assertEpoch(epoch);
+        return new Error(this.tr("inline.timeout", { seconds: Math.round(timeoutMs / 1000) }));
+      } catch (err) {
+        return err instanceof Error ? err : new Error(String(err));
+      }
+    };
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw timeoutErr();
+    }
+    const ctrl = new AbortController();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimer> | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimer(() => {
+        timedOut = true;
+        reject(timeoutErr());
+        ctrl.abort();
+      }, remaining);
+    });
+    try {
+      const result = await Promise.race([op(ctrl.signal), timeoutPromise]);
+      if (timedOut) throw timeoutErr();
+      return result;
+    } finally {
+      if (timer !== undefined) clearTimer(timer);
+    }
+  }
+
   async edit(selection: string, notePath: string, instruction: string): Promise<string> {
     if (this.busy) throw new Error(this.tr("inline.busy"));
     this.busy = true;
     const epoch = this.currentEpoch();
+    const timeoutMs = this.deps.settings.values.inlineEditTimeoutSec * 1000;
+    const deadline = Date.now() + timeoutMs;
     try {
-      const sessionId = await this.ensureSession(epoch);
+      const sessionId = await this.ensureSession(epoch, deadline, timeoutMs);
       this.assertEpoch(epoch);
       const view = this.deps.store.ensureView(sessionId);
       const sinceSeq = view.lastSeq;
@@ -101,7 +151,7 @@ export class InlineEditService {
       const res = await this.deps.manager.prompt(sessionId, prompt, "queue");
       this.assertEpoch(epoch);
       if (!res.ok) throw new Error(res.error.message);
-      const done = await this.waitForTurnEnd(sessionId, sinceSeq, this.deps.settings.values.inlineEditTimeoutSec * 1000, epoch);
+      const done = await this.waitForTurnEnd(sessionId, sinceSeq, deadline, timeoutMs, epoch);
       this.assertEpoch(epoch);
       return extractLastAssistantText(done, sinceSeq, this.deps.t);
     } finally {
@@ -110,15 +160,22 @@ export class InlineEditService {
     }
   }
 
-  private async ensureSession(epoch: number): Promise<string> {
+  private async ensureSession(epoch: number, deadline: number, timeoutMs: number): Promise<string> {
     this.assertEpoch(epoch);
     const stored = this.deps.settings.values.inlineEditSessionId;
-    if (stored && (await this.deps.manager.exists(stored))) {
+    const storedExists = stored
+      ? await this.runBeforeDeadline(deadline, timeoutMs, epoch, (signal) =>
+          this.isRealSessionManager()
+            ? this.deps.manager.exists(stored, signal)
+            : this.deps.manager.exists(stored)
+        )
+      : false;
+    if (stored && storedExists) {
       this.assertEpoch(epoch);
       this.deps.manager.setActiveInlineSession?.(stored);
       // 新契约没有全会话广播：内联编辑专用会话的 follow 需主动开（0.1.4 靠 events.mux 兜底，0.1.2 已删除）。
       // resyncSession 不改变 currentId，只重建该会话视图并挂 follow 消费循环（事件源）。
-      const outcome = await this.deps.manager.resyncSession(stored, { inline: true }).catch(() => "failed" as const);
+      const outcome = await this.runBeforeDeadline(deadline, timeoutMs, epoch, (signal) => this.resyncInline(stored, signal));
       this.assertEpoch(epoch);
       if (outcome === "ok" || (outcome as unknown) === undefined) {
         return stored;
@@ -135,7 +192,7 @@ export class InlineEditService {
     await this.deps.settings.save().catch(() => undefined); // 保存失败不阻塞（下次重建即可）
     this.assertEpoch(epoch);
     this.deps.manager.setActiveInlineSession?.(id);
-    const createdOutcome = await this.deps.manager.resyncSession(id, { inline: true }).catch(() => "failed" as const);
+    const createdOutcome = await this.runBeforeDeadline(deadline, timeoutMs, epoch, (signal) => this.resyncInline(id, signal));
     this.assertEpoch(epoch);
     if (createdOutcome === "failed" || createdOutcome === "not-found") {
       throw new Error(this.tr("inline.followFailed"));
@@ -144,15 +201,20 @@ export class InlineEditService {
   }
 
   /** 轮询 store，直到该会话的新回合出现确定性结果；错误立即抛出，断流按需重连，连接变更/超时抛错。 */
-  private async waitForTurnEnd(sessionId: string, sinceSeq: number, timeoutMs: number, epoch: number): Promise<SessionView> {
-    const deadline = Date.now() + timeoutMs;
+  private async waitForTurnEnd(
+    sessionId: string,
+    sinceSeq: number,
+    deadline: number,
+    timeoutMs: number,
+    epoch: number
+  ): Promise<SessionView> {
     while (Date.now() < deadline) {
       this.assertEpoch(epoch);
       let state = classifyTurnState(this.deps.store.getView(sessionId), sinceSeq, this.deps.t);
       if (state.kind === "ready") return state.view;
       if (state.kind === "error") throw new Error(state.message);
       if (typeof this.deps.manager.hasActiveFollow === "function" && !this.deps.manager.hasActiveFollow(sessionId)) {
-        const recovered = await this.deps.manager.resyncSession(sessionId, { inline: true }).catch(() => "failed" as const);
+        const recovered = await this.runBeforeDeadline(deadline, timeoutMs, epoch, (signal) => this.resyncInline(sessionId, signal));
         this.assertEpoch(epoch);
         if (recovered === "not-found") {
           throw new Error(this.tr("inline.followFailed"));
@@ -163,7 +225,9 @@ export class InlineEditService {
           if (state.kind === "error") throw new Error(state.message);
         }
       }
-      await sleep(500);
+      const rem = deadline - Date.now();
+      if (rem <= 0) break;
+      await sleep(Math.min(500, rem));
       this.assertEpoch(epoch);
     }
     this.assertEpoch(epoch);

@@ -575,4 +575,119 @@ describe("InlineEditService 跨服/连接代次隔离", () => {
       vi.useRealTimers();
     }
   });
+
+  it("waitForTurnEnd 断流后恢复流始终不返回首帧时，受 inlineEditTimeoutSec 约束按时超时并清理挂起流、释放 busy", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const makeStream = () => {
+        const q: Array<IteratorResult<SessionFollowFrame>> = [];
+        const w: Array<() => void> = [];
+        let closed = false;
+        let failed: unknown = null;
+        const rejectAll = (err: unknown) => {
+          failed = err;
+          for (const r of w.splice(0)) r();
+        };
+        return {
+          push: (f: SessionFollowFrame) => {
+            if (closed) return;
+            q.push({ done: false, value: f });
+            for (const r of w.splice(0)) r();
+          },
+          fail: rejectAll,
+          isClosed: () => closed,
+          iterable: {
+            [Symbol.asyncIterator]: (): AsyncIterator<SessionFollowFrame> => ({
+              next: () =>
+                new Promise((resolve, reject) => {
+                  const take = () => {
+                    if (q.length > 0) return resolve(q.shift()!);
+                    if (failed) return reject(failed);
+                    if (closed) return resolve({ done: true, value: undefined as never });
+                    w.push(take);
+                  };
+                  take();
+                }),
+              return: async () => {
+                closed = true;
+                for (const r of w.splice(0)) r();
+                return { done: true, value: undefined as never };
+              },
+            }),
+          },
+        };
+      };
+
+      const streams: Array<ReturnType<typeof makeStream>> = [];
+      const streamAborted: boolean[] = [];
+      const client = {
+        openStream: async (_ep: string, _args?: Record<string, unknown>, signal?: AbortSignal) => {
+          const idx = streams.length;
+          const s = makeStream();
+          streamAborted[idx] = false;
+          signal?.addEventListener(
+            "abort",
+            () => {
+              streamAborted[idx] = true;
+              void s.iterable[Symbol.asyncIterator]().return?.();
+            },
+            { once: true }
+          );
+          streams.push(s);
+          return s.iterable;
+        },
+        prompt: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
+      } as unknown as DshClient;
+      const store = new SessionStore();
+      const settings = { values: { historyPageSize: 20, inlineEditSessionId: "s-in", inlineEditTimeoutSec: 2 }, save: async () => {} } as unknown as DshSettings;
+      const manager = new SessionManager({ client, store, vaultPath: "/vault", settings, t: (k) => k });
+      const svc = new InlineEditService({ manager, store, settings });
+
+      const editPromise = svc.edit("原文", "notes/hang.md", "润色");
+      const expectTimeout = expect(editPromise).rejects.toThrow(DEFAULT_STRINGS["inline.timeout"].replace("{seconds}", "2"));
+      await vi.waitFor(() => expect(streams).toHaveLength(1));
+      streams[0].push({ type: "snapshot", header: { version: 1, id: "s-in", createdAt: 1 }, cursor: 1, records: [], hasMore: false, projections: { asOfSeq: 1, values: {} } });
+      await vi.waitFor(() => expect(streams).toHaveLength(2));
+      streams[1].push({ type: "snapshot", header: { version: 1, id: "s-in", createdAt: 1 }, cursor: 1, records: [], hasMore: false, projections: { asOfSeq: 1, values: {} } });
+      await vi.waitFor(() => expect((client.prompt as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1));
+
+      // 断流触发恢复 stream[2]，但它始终不返回首帧（模拟服务端 WS 不断线但流挂死）
+      streams[1].fail(new Error("transient drop"));
+      await vi.advanceTimersByTimeAsync(550);
+      await vi.waitFor(() => expect(streams).toHaveLength(3));
+
+      // 推进越过 2s 总预算，必须按时超时并取消 stream[2]，且释放 busy
+      await vi.advanceTimersByTimeAsync(2000);
+      await expectTimeout;
+      expect(streamAborted[2]).toBe(true);
+      expect(manager.hasActiveFollow("s-in")).toBe(false);
+
+      // 验证 busy 已释放，后续新编辑不被 inline.busy 锁死
+      const nextEdit = svc.edit("新原文", "notes/hang.md", "润色");
+      await vi.waitFor(() => expect(streams).toHaveLength(4));
+      streams[3].push({ type: "snapshot", header: { version: 1, id: "s-in", createdAt: 1 }, cursor: 1, records: [], hasMore: false, projections: { asOfSeq: 1, values: {} } });
+      await vi.waitFor(() => expect(streams).toHaveLength(5));
+      streams[4].push({ type: "snapshot", header: { version: 1, id: "s-in", createdAt: 1 }, cursor: 1, records: [], hasMore: false, projections: { asOfSeq: 1, values: {} } });
+      await vi.waitFor(() => expect((client.prompt as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(2));
+      streams[4].push({ type: "event", event: { type: "turn/start", seq: 2, time: 2, data: { turn: 2 } } });
+      streams[4].push({
+        type: "event",
+        event: {
+          type: "assistant/message",
+          seq: 3,
+          time: 3,
+          data: {
+            turn: 2,
+            step: 1,
+            message: { id: "m-next", role: "assistant", content: [{ type: "text", text: "恢复后可再次编辑" }], source: { kind: "model", provider: "p", model: "m" } },
+          },
+        },
+      });
+      streams[4].push({ type: "event", event: { type: "turn/end", seq: 4, time: 4, data: { turn: 2, reason: { kind: "completed" } } } });
+      await vi.advanceTimersByTimeAsync(550);
+      await expect(nextEdit).resolves.toBe("恢复后可再次编辑");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
