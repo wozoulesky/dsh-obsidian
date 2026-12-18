@@ -56,6 +56,18 @@ export class DshSettings {
   private persistedSeq = 0;
   /** 串行化 host.saveData 队列，保证同时间最多一个磁盘写入在途。 */
   private writeChain: Promise<void> = Promise.resolve();
+  /** 当前正在执行 host.saveData 的活跃写入计数。 */
+  private activeWriteCount = 0;
+
+  /** 当前是否有底层 host.saveData 写入正在进行中。 */
+  get isPersisting(): boolean {
+    return this.activeWriteCount > 0;
+  }
+
+  /** 内存态是否存在尚未落盘生效的修改（含防抖挂起、串行队列等待或上次失败待重试）。 */
+  get hasUnpersistedChanges(): boolean {
+    return this.dirty || this.saveTimer !== null || this.persistedSeq < this.requestedSeq;
+  }
 
   constructor(
     private host: {
@@ -94,6 +106,7 @@ export class DshSettings {
       const snapshotSeq = this.requestedSeq;
       const snapshot: DshPluginSettings = { ...this.values };
       this.dirty = false;
+      this.activeWriteCount += 1;
       try {
         await this.host.saveData(snapshot);
         if (snapshotSeq > this.persistedSeq) {
@@ -107,6 +120,8 @@ export class DshSettings {
           this.dirty = true;
         }
         throw err;
+      } finally {
+        this.activeWriteCount -= 1;
       }
     };
     const next = this.writeChain.then(run, run);
@@ -170,4 +185,31 @@ export class DshSettings {
   get dshUrl(): string {
     return this.values.dshUrl.replace(/\/+$/, "");
   }
+}
+
+/**
+ * 等待一次设置落盘最多 `maxWaitMs` 毫秒（异常不向外抛）：
+ * - 健康磁盘（毫秒级）在落盘完成后返回；
+ * - 若前序 `host.saveData` 长期或永久挂起，超时后放行内存主流程，后台 `writeChain` 仍严格按序保留最新快照。
+ */
+export async function awaitSaveBounded(savePromise: Promise<unknown>, maxWaitMs = 100): Promise<void> {
+  const safe = savePromise.then(
+    () => undefined,
+    () => undefined
+  );
+  if (maxWaitMs <= 0) {
+    await Promise.resolve();
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimer(timer);
+      resolve();
+    };
+    const timer = setTimer(finish, maxWaitMs);
+    void safe.then(finish);
+  });
 }

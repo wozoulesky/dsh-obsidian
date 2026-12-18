@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeBase64Url } from "../src/transport/auth";
+import { DEFAULT_STRINGS } from "../src/i18n";
 import { DshTlsCaProvider } from "../src/transport/tls";
 import { TEST_LEAF_CERT_PEM, TEST_LEAF_KEY_PEM, TEST_ROOT_CA_PEM } from "./fixtures/tlsCerts";
 
@@ -17,6 +18,7 @@ const state = vi.hoisted(() => ({
   domListeners: [] as Array<{ target: unknown; type: string; handler: () => void }>,
   leaves: [] as Array<{ view: unknown }>,
   savedData: [] as unknown[],
+  saveDataOverride: null as ((data: unknown, record: () => void) => Promise<void>) | null,
   discoverOverride: null as ((opts?: { scan?: boolean; cookieFilePaths?: string[]; procNetTcpPaths?: string[] }) => Promise<string[]>) | null,
   hostLanguage: "zh",
   apiVersion187: true,
@@ -64,7 +66,14 @@ vi.mock("obsidian", () => {
       return { ...state.initialSettings };
     }
     async saveData(data: unknown) {
-      state.savedData.push(JSON.parse(JSON.stringify(data)));
+      const record = () => {
+        state.savedData.push(JSON.parse(JSON.stringify(data)));
+      };
+      if (state.saveDataOverride) {
+        await state.saveDataOverride(data, record);
+        return;
+      }
+      record();
     }
     addStatusBarItem() {
       return {
@@ -96,7 +105,10 @@ vi.mock("obsidian", () => {
     }
   }
   class ItemView {}
-  class PluginSettingTab {}
+  class PluginSettingTab {
+    constructor(public app: unknown, _plugin: unknown) {}
+    hide() {}
+  }
   class Modal {}
   class FuzzySuggestModal {}
   class Setting {}
@@ -227,6 +239,7 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     state.domListeners.length = 0;
     state.leaves = [];
     state.savedData.length = 0;
+    state.saveDataOverride = null;
     state.discoverOverride = null;
     state.hostLanguage = "zh";
     state.apiVersion187 = true;
@@ -1726,6 +1739,133 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       await expect(editPromise).resolves.toBe("重连恢复结果");
     } finally {
       vi.useRealTimers();
+      plugin.onunload();
+    }
+  });
+
+  it("saveData 永久挂起期间：DshSettingTab 修改地址并 hide -> syncConnectionConfig 立即切换连接并取消旧内联编辑，新服后续编辑也不被阻塞", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    try {
+      state.initialSettings = {
+        dshUrl: "http://127.0.0.1:3080",
+        inlineEditSessionId: "",
+        inlineEditTimeoutSec: 1,
+      };
+      vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
+      await plugin.onload();
+      await flush();
+
+      let saveAttempt = 0;
+      let hungStarted!: () => void;
+      const hungStartedPromise = new Promise<void>((r) => (hungStarted = r));
+      let releaseHungDiskWrite!: () => void;
+      const hungGate = new Promise<void>((r) => (releaseHungDiskWrite = r));
+      state.saveDataOverride = async (_data, record) => {
+        saveAttempt += 1;
+        if (saveAttempt === 1) {
+          hungStarted();
+          await hungGate;
+        }
+        record();
+      };
+
+      let createdIdx = 0;
+      vi.spyOn(plugin.runtime.client, "create").mockImplementation(async () => ({
+        ok: true,
+        value: { sessionId: createdIdx++ === 0 ? "s-old" : "s-new" },
+      }));
+
+      let releaseTurn2!: () => void;
+      const turn2Gate = new Promise<void>((r) => (releaseTurn2 = r));
+      let releaseTurn3!: () => void;
+      const turn3Gate = new Promise<void>((r) => (releaseTurn3 = r));
+      let turnSeq = 0;
+      let promptCalls = 0;
+      vi.spyOn(plugin.runtime.client, "prompt").mockImplementation(async () => {
+        promptCalls += 1;
+        if (promptCalls === 1) releaseTurn2();
+        else if (promptCalls === 2) releaseTurn3();
+        return { ok: true, value: { accepted: true } };
+      });
+      const origOpenStream = plugin.runtime.client.openStream.bind(plugin.runtime.client);
+      vi.spyOn(plugin.runtime.client, "openStream").mockImplementation(async (ep, args, signal) => {
+        if (ep !== "session/follow") {
+          return origOpenStream(ep, args, signal);
+        }
+        const req = (args as { request?: { address?: { sessionId?: string }; maxMessages?: number } })?.request;
+        const sid = req?.address?.sessionId ?? "";
+        if (sid === "s-new" && req?.maxMessages !== 1) {
+          const idx = ++turnSeq;
+          const gate = idx === 1 ? turn2Gate : turn3Gate;
+          const replyText = idx === 1 ? "新服在磁盘挂起期间仍编辑成功" : "新服复用内存会话编辑成功";
+          const seqBase = idx === 1 ? 1 : 10;
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield {
+                type: "snapshot",
+                header: { version: 1, id: "s-new", createdAt: 1 },
+                cursor: seqBase,
+                records: [],
+                hasMore: false,
+                projections: { asOfSeq: seqBase, values: {} },
+              };
+              await gate;
+              yield { type: "event", event: { type: "turn/start", seq: seqBase + 1, time: 2, data: { turn: idx } } };
+              yield {
+                type: "event",
+                event: {
+                  type: "assistant/message",
+                  seq: seqBase + 2,
+                  time: 3,
+                  data: {
+                    turn: idx,
+                    step: 1,
+                    message: {
+                      id: `m-${idx}`,
+                      role: "assistant",
+                      content: [{ type: "text", text: replyText }],
+                      source: { kind: "model", provider: "p", model: "m" },
+                    },
+                  },
+                },
+              };
+              yield { type: "event", event: { type: "turn/end", seq: seqBase + 3, time: 4, data: { turn: idx, reason: { kind: "completed" } } } };
+              await new Promise<void>((resolve) => {
+                if (signal?.aborted) return resolve();
+                signal?.addEventListener("abort", () => resolve(), { once: true });
+              });
+            },
+          };
+        }
+        return origOpenStream(ep, args, signal);
+      });
+
+      // 1) edit1 创建 s-old 并在第一次 saveData 处永久挂起
+      const edit1 = plugin.runtime.inlineEdit.edit("旧选区", "notes/a.md", "润色");
+      await hungStartedPromise;
+
+      // 2) 在 1st saveData 仍然永久挂起期间，真实经过 DshSettingTab 修改地址并 hide() -> syncConnectionConfig()
+      const tab = new DshSettingTab(plugin.app, plugin);
+      tab.setControlValue("dshUrl", "http://127.0.0.1:43099");
+      tab.hide();
+
+      // 连接立即完成热切并同步通知，edit1 立刻以 connectionChanged 中止（不等待磁盘、不等 1s 超时）
+      expect(plugin.runtime.client.baseUrlForTest).toBe("http://127.0.0.1:43099");
+      await expect(edit1).rejects.toThrow(DEFAULT_STRINGS["inline.connectionChanged"]);
+
+      // 3) 在 1st saveData 仍未解除时，新服上的内联编辑能立即创建会话并完成，后续编辑复用内存 inlineEditSessionId
+      await expect(plugin.runtime.inlineEdit.edit("新选区", "notes/a.md", "润色")).resolves.toBe("新服在磁盘挂起期间仍编辑成功");
+      expect(plugin.settings.values.inlineEditSessionId).toBe("s-new");
+      await expect(plugin.runtime.inlineEdit.edit("再次选区", "notes/a.md", "润色")).resolves.toBe("新服复用内存会话编辑成功");
+
+      // 4) 最终慢写入解封并 flush() 后，磁盘最终态必须保留新地址与 s-new（绝不被旧快照倒序覆盖）
+      releaseHungDiskWrite();
+      await plugin.settings.flush();
+      expect(state.savedData.at(-1)).toMatchObject({
+        dshUrl: "http://127.0.0.1:43099",
+        inlineEditSessionId: "s-new",
+      });
+    } finally {
       plugin.onunload();
     }
   });

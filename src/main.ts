@@ -1,6 +1,6 @@
 import { Editor, getLanguage, Notice, Plugin, requireApiVersion, WorkspaceLeaf } from "obsidian";
 import { installNodeShims } from "./transport/nodeShims";
-import { DshSettings } from "./settings";
+import { awaitSaveBounded, DshSettings } from "./settings";
 import { DshClient, TRANSPORT_ERROR_CODES, TransportFailure } from "./transport/client";
 import { AUTH_ERROR_CODES, DshAuthError, DshCookieAuth, readDshHomeEnv } from "./transport/auth";
 import { DshTlsCaProvider, readExtraCaCertsEnv } from "./transport/tls";
@@ -436,11 +436,13 @@ export default class DshPlugin extends Plugin {
   /**
    * 同步设置页里的连接配置（DSH 地址 / 凭据路径 / CA 证书路径）到运行中客户端。
    * 当地址无效时立刻停用旧连接并阻止回退旧服务；当配置变化且地址合法时执行原地热切换。
+   * 磁盘落盘在后台串行队列中收敛，绝不因挂起的慢写盘阻塞内存连接切换或阻止连接变更通知。
    */
-  async syncConnectionConfig(opts?: { notifyInvalid?: boolean }): Promise<boolean> {
-    if (this.disposed || !this.runtime) return false;
-    await this.settings.flush().catch((err) => console.error("[dsh-bridge] 设置落盘失败:", err));
-    if (this.disposed || !this.runtime) return false;
+  syncConnectionConfig(opts?: { notifyInvalid?: boolean }): Promise<boolean> {
+    if (this.disposed || !this.runtime) return Promise.resolve(false);
+    const flushInBackground = () => {
+      void this.settings.flush().catch((err) => console.error("[dsh-bridge] 设置落盘失败:", err));
+    };
     const targetUrl = this.settings.dshUrl;
     if (!isValidHttpUrl(targetUrl)) {
       const invalidSig = this.invalidConnectionSignature(targetUrl);
@@ -459,13 +461,17 @@ export default class DshPlugin extends Plugin {
         this.updateStatusBar();
         this.notifyConnectionListeners();
       }
+      flushInBackground();
       if (opts?.notifyInvalid) {
         new Notice(this.runtime.i18n.t("diag.unreachable"));
       }
-      return false;
+      return Promise.resolve(false);
     }
     const nextSig = this.connectionSignature(targetUrl);
-    if (nextSig === this.activeConnectionSignature) return true;
+    if (nextSig === this.activeConnectionSignature) {
+      flushInBackground();
+      return Promise.resolve(true);
+    }
     const wasStoppedForInvalid = this.activeConnectionSignature.startsWith("invalid\0");
     const tls = this.rebuildTlsProvider();
     this.refindState = createRefindState();
@@ -474,6 +480,7 @@ export default class DshPlugin extends Plugin {
     this.activeConnectionSignature = nextSig;
     this.connectionConfigEpoch += 1;
     this.syncReboundState(targetUrl);
+    flushInBackground();
     this.notifyConnectionListeners();
     this.runtime.manager
       .refresh()
@@ -481,7 +488,7 @@ export default class DshPlugin extends Plugin {
         if (!this.disposed) this.notifyConnectionListeners();
       })
       .catch((err) => console.error("[dsh-bridge] 更新设置后刷新会话列表失败:", err));
-    return true;
+    return Promise.resolve(true);
   }
 
   /** 凭据选项：探测用的一次性客户端与正式客户端共用，避免两处漂移（dshCredentialsPath 优先，$DSH_HOME → ~/.dsh）。 */
@@ -729,9 +736,7 @@ export default class DshPlugin extends Plugin {
     this.activeConnectionSignature = this.connectionSignature(this.settings.dshUrl);
     this.connectionConfigEpoch += 1;
     this.syncReboundState(newUrl, { autoDiscovered: opts?.autoDiscovered });
-    await this.settings.save().catch(() => {
-      // 落盘失败不影响本次会话：内存与已切换的连接都已是新地址
-    });
+    await awaitSaveBounded(this.settings.save());
     if (this.disposed) return;
     this.notifyConnectionListeners();
     if (opts?.notify) {

@@ -22,6 +22,7 @@ import { classifyCommandResult } from "../core/commands";
 import { goalPanelSignature, goalPanelState, goalRefOf, goalSummaryText } from "./goalPanel";
 import { contextUsageText, renderReasoning, tokenUsageText, writeMetrics, writeTodos, type Translate } from "./sessionStatus";
 import { describeNode } from "./nodeRender";
+import { awaitSaveBounded } from "../settings";
 import type { I18n } from "../i18n";
 import { clearTimer, setTimer } from "../utils/timers";
 import type { DshRuntime } from "../main";
@@ -480,7 +481,7 @@ export class DshChatView extends ItemView {
     try {
       const id = await this.runtime.manager.newSession();
       this.runtime.settings.values.inlineEditSessionId = "";
-      await this.runtime.settings.save().catch(() => undefined);
+      await awaitSaveBounded(this.runtime.settings.save());
       await this.openConversation(id);
       if (!this.closed) new Notice(this.runtime.i18n.t("chat.clearDone"));
     } catch (err) {

@@ -211,7 +211,7 @@ export class InlineEditService {
             return;
           }
           schedulePoll();
-        }, 25);
+        }, 15);
       };
       schedulePoll();
     }
@@ -275,8 +275,33 @@ export class InlineEditService {
         : this.deps.manager.newSession()
     );
     this.assertRunActive(run);
+    const settingsObj: object = this.deps.settings;
+    const alreadyBlocked = settingsObj instanceof DshSettings && settingsObj.isPersisting;
     this.deps.settings.values.inlineEditSessionId = id;
-    await this.runStep(run, () => this.deps.settings.save().catch(() => undefined));
+    const savePromise = this.deps.settings.save();
+    void savePromise.catch(() => undefined);
+    const graceMs = alreadyBlocked ? 0 : Math.min(100, Math.max(20, Math.floor(run.timeoutMs / 20)));
+    if (graceMs > 0) {
+      await this.runStep(
+        run,
+        (signal) =>
+          new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimer(timer);
+              signal.removeEventListener("abort", finish);
+              resolve();
+            };
+            const timer = setTimer(finish, Math.min(graceMs, Math.max(1, run.deadline - Date.now())));
+            signal.addEventListener("abort", finish, { once: true });
+            void savePromise.then(finish, finish);
+          })
+      );
+    } else {
+      await Promise.resolve();
+    }
     this.assertRunActive(run);
     this.deps.manager.setActiveInlineSession?.(id);
     const createdOutcome = await this.runStep(run, (signal) => this.resyncInline(id, signal));

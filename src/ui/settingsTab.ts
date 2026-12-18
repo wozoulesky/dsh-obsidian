@@ -1,6 +1,7 @@
 import { App, Modal, Notice, PluginSettingTab, Setting, type SettingDefinitionItem } from "obsidian";
 import { canDiscoverLocalHttpUrl, isValidHttpUrl, probeDshConnection } from "../core/diagnose";
 import { AUTH_ERROR_CODES, DshAuthError } from "../transport/auth";
+import { awaitSaveBounded } from "../settings";
 import { builtinStrings, resolveLanguageSetting, type I18nParams } from "../i18n";
 import type DshPlugin from "../main";
 
@@ -169,11 +170,11 @@ export class DshSettingTab extends PluginSettingTab {
     const next = resolveLanguageSetting(rawValue);
     if (this.plugin.settings.values.language === next) return;
     this.plugin.settings.values.language = next;
-    try {
-      await this.plugin.settings.save();
-    } catch (err) {
-      console.error("[dsh-bridge] 保存语言设置失败:", err);
-    }
+    await awaitSaveBounded(
+      this.plugin.settings.save().catch((err) => {
+        console.error("[dsh-bridge] 保存语言设置失败:", err);
+      })
+    );
     if (typeof this.plugin.reloadLanguage === "function") {
       await this.plugin.reloadLanguage();
     }

@@ -983,4 +983,76 @@ describe("InlineEditService 跨服/连接代次隔离", () => {
       await expect(second).rejects.toThrow(DEFAULT_STRINGS["inline.connectionChanged"]);
     }
   });
+
+  it("前序 saveData 永久挂起（永不 resolve）且切换连接后，新服的后续编辑跳过阻塞并按时完成 prompt，不因排队写盘而超时", async () => {
+    const hungStartedPromise = (() => {
+      let fire!: () => void;
+      const p = new Promise<void>((r) => (fire = r));
+      return { promise: p, fire };
+    })();
+    const settings = new DshSettings({
+      loadData: async () => ({}),
+      saveData: async () => {
+        hungStartedPromise.fire();
+        return new Promise<void>(() => {});
+      },
+    });
+    settings.values.inlineEditTimeoutSec = 1;
+    settings.values.inlineEditSessionId = "";
+
+    let ids = 0;
+    let releaseTurn!: () => void;
+    const turnGate = new Promise<void>((r) => (releaseTurn = r));
+    const client = {
+      create: vi.fn(async () => ({ ok: true as const, value: { sessionId: `s-${++ids}` } })),
+      list: vi.fn(async () => ({ ok: true as const, value: { items: [] } })),
+      openStream: vi.fn(async () => ({
+        async *[Symbol.asyncIterator](): AsyncIterator<SessionFollowFrame> {
+          yield {
+            type: "snapshot",
+            header: { version: 1, id: "s-2", createdAt: 1 },
+            cursor: 1,
+            records: [],
+            hasMore: false,
+            projections: { asOfSeq: 1, values: {} },
+          };
+          await turnGate;
+          yield { type: "event", event: { type: "turn/start", seq: 2, time: 2, data: { turn: 1 } } };
+          yield {
+            type: "event",
+            event: {
+              type: "assistant/message",
+              seq: 3,
+              time: 3,
+              data: {
+                turn: 1,
+                step: 1,
+                message: { id: "m-fast", role: "assistant", content: [{ type: "text", text: "绕过永久挂起写盘完成" }], source: { kind: "model", provider: "p", model: "m" } },
+              },
+            },
+          };
+          yield { type: "event", event: { type: "turn/end", seq: 4, time: 4, data: { turn: 1, reason: { kind: "completed" } } } };
+          await new Promise<void>(() => {});
+        },
+      })),
+      prompt: vi.fn(async () => {
+        releaseTurn();
+        return { ok: true as const, value: { accepted: true as const } };
+      }),
+    } as unknown as DshClient;
+
+    const store = new SessionStore();
+    const manager = new SessionManager({ client, store, vaultPath: "/vault", settings, t: (k) => k });
+    const svc = new InlineEditService({ manager, store, settings });
+
+    const edit1 = svc.edit("旧选区", "notes/hung.md", "润色");
+    await hungStartedPromise.promise;
+    manager.resetForServerSwitch();
+    await expect(edit1).rejects.toThrow(DEFAULT_STRINGS["inline.connectionChanged"]);
+
+    // 1st saveData 永远不会完成，但新服编辑不得在其写队列后等待 1s 超时
+    await expect(svc.edit("新选区", "notes/hung.md", "润色")).resolves.toBe("绕过永久挂起写盘完成");
+    expect(settings.values.inlineEditSessionId).toBe("s-2");
+    expect(settings.hasUnpersistedChanges).toBe(true);
+  });
 });
