@@ -211,6 +211,7 @@ import DshPlugin from "../src/main";
 import { REFIND_FAILURES, REFIND_MAX_MISSES } from "../src/core/refind";
 import { SessionManager } from "../src/core/sessionManager";
 import { DshChatView } from "../src/ui/chatView";
+import { DshSettingTab } from "../src/ui/settingsTab";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
@@ -1512,6 +1513,108 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       plugin.onunload();
       await new Promise<void>((r) => srv.close(() => r()));
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("设置页诊断自动发现新本机端口并 applyBaseUrl 后，保留当前会话、视图、审批与 inlineEditSessionId", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    try {
+      vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
+      state.initialSettings = {
+        dshUrl: "http://127.0.0.1:19387",
+        inlineEditSessionId: "inline-diag",
+      };
+      await plugin.onload();
+      await flush();
+
+      await plugin.runtime.manager.openSession("s-diag");
+      plugin.runtime.approvals.ingest({
+        type: "waterfall",
+        eventId: "a-diag",
+        event: "approval/request",
+        agentId: "s-diag",
+        request: { toolName: "bash" },
+      });
+
+      vi.spyOn(plugin.runtime.client, "list").mockRejectedValueOnce(new Error("connect ECONNREFUSED 127.0.0.1:19387"));
+      vi.spyOn(plugin, "findWorkingDshUrl").mockResolvedValueOnce("http://127.0.0.1:53123");
+
+      const tab = new DshSettingTab(null as never, plugin);
+      await (tab as unknown as { runDiagnosis(): Promise<void> }).runDiagnosis();
+
+      expect(plugin.settings.values.dshUrl).toBe("http://127.0.0.1:53123");
+      expect(plugin.runtime.manager.currentId).toBe("s-diag");
+      expect(plugin.runtime.store.getView("s-diag")).toBeDefined();
+      expect(plugin.runtime.approvals.pendingApprovals).toHaveLength(1);
+      expect(plugin.settings.values.inlineEditSessionId).toBe("inline-diag");
+    } finally {
+      plugin.onunload();
+    }
+  });
+
+  it("断线期间打开新会话 s-b 与 onState connected 交错：不取消 s-b；若 s-fail 失败则回退 resync 原会话", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    try {
+      vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
+      await plugin.onload();
+      await flush();
+
+      await plugin.runtime.manager.openSession("s-a");
+      expect(plugin.runtime.manager.currentId).toBe("s-a");
+
+      // 1) s-b 正在等待首帧时 WS 连接恢复：等待 openSession 完成且不把 s-a 当作重连取消 s-b
+      let releaseFirstFrame!: () => void;
+      const firstFrameGate = new Promise<void>((r) => (releaseFirstFrame = r));
+      const openStreamSpy = vi.spyOn(plugin.runtime.client, "openStream");
+      openStreamSpy.mockImplementationOnce(async () => ({
+        async *[Symbol.asyncIterator]() {
+          await firstFrameGate;
+          yield {
+            type: "snapshot",
+            header: { version: 1, id: "s-b", createdAt: 2 },
+            cursor: 0,
+            records: [],
+            hasMore: false,
+            projections: { asOfSeq: 1, values: { title: "会话 B" } },
+          };
+          await new Promise<void>(() => {});
+        },
+      }));
+      const resyncSpy = vi.spyOn(plugin.runtime.manager, "resyncSession");
+
+      const openB = plugin.runtime.manager.openSession("s-b");
+      await flush();
+      state.muxInstances[0].onState?.("connected");
+      await flush();
+      expect(resyncSpy).not.toHaveBeenCalled();
+
+      releaseFirstFrame();
+      await openB;
+      await flush();
+      expect(plugin.runtime.manager.currentId).toBe("s-b");
+      expect(resyncSpy).not.toHaveBeenCalled();
+
+      // 2) s-fail 等待首帧期间连接恢复但随后首帧失败：回退触发 resyncSession('s-b')
+      let rejectFirstFrame!: (err: Error) => void;
+      const failGate = new Promise<void>((_, reject) => (rejectFirstFrame = reject));
+      openStreamSpy.mockImplementationOnce(async () => ({
+        async *[Symbol.asyncIterator]() {
+          await failGate;
+        },
+      }));
+      const openFail = plugin.runtime.manager.openSession("s-fail").catch(() => {});
+      await flush();
+      state.muxInstances[0].onState?.("connected");
+      await flush();
+      rejectFirstFrame(new Error("open failed on connect"));
+      await openFail;
+      await flush();
+      await flush();
+
+      expect(plugin.runtime.manager.currentId).toBe("s-b");
+      expect(resyncSpy).toHaveBeenCalledWith("s-b");
+    } finally {
+      plugin.onunload();
     }
   });
 });

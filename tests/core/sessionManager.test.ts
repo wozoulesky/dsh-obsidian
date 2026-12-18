@@ -1198,4 +1198,60 @@ describe("SessionManager.refresh 代次竞态防护", () => {
     expect(settingsObj.values.inlineEditSessionId).toBe("");
     expect(saves).toBe(1);
   });
+
+  it("resyncSession 不取消在途 openSession('s-b')；后台 inline 会话同步与无 currentId 时的 openSession 并行兼容", async () => {
+    const streamA = makeStream<SessionFollowFrame>();
+    const streamB = makeStream<SessionFollowFrame>();
+    const streamInline = makeStream<SessionFollowFrame>();
+    const { manager, store } = makeManager(
+      {
+        openStream: async (_ep, args) => {
+          const sid = (args as { request?: { address?: { sessionId?: string } } })?.request?.address?.sessionId;
+          if (sid === "s-a") return streamA.iterator;
+          if (sid === "s-b") return streamB.iterator;
+          return streamInline.iterator;
+        },
+      },
+      { inlineEditSessionId: "s-inline" }
+    );
+
+    const openA = manager.openSession("s-a");
+    streamA.push(snapshot({ header: { version: 1, id: "s-a", createdAt: 1 } }));
+    await openA;
+    expect(manager.currentId).toBe("s-a");
+
+    // 1) s-b 正在打开等待首帧时，对 s-a 调用 resyncSession：不得取消 s-b，resync 返回 failed，s-b 最终成功切换
+    const openB = manager.openSession("s-b");
+    expect(manager.pendingOpenSessionId).toBe("s-b");
+    await expect(manager.resyncSession("s-a")).resolves.toBe("failed");
+
+    streamB.push(snapshot({ header: { version: 1, id: "s-b", createdAt: 2 }, projections: { asOfSeq: 1, values: { title: "会话 B" } } }));
+    await openB;
+    expect(manager.currentId).toBe("s-b");
+    expect(manager.pendingOpenSessionId).toBeUndefined();
+    expect(store.getView("s-b")?.title).toBe("会话 B");
+
+    // 2) currentId 为空且 openSession('s-b') 在途时，后台 inline 会话 resyncSession('s-inline') 可并行完成且不取消 s-b
+    manager.currentId = undefined;
+    const streamB2 = makeStream<SessionFollowFrame>();
+    const streamInline2 = makeStream<SessionFollowFrame>();
+    let bRound = 0;
+    (manager as unknown as { deps: { client: { openStream: FakeClient["openStream"] } } }).deps.client.openStream = async (_ep, args) => {
+      const sid = (args as { request?: { address?: { sessionId?: string } } })?.request?.address?.sessionId;
+      if (sid === "s-b") {
+        bRound += 1;
+        return bRound >= 1 ? streamB2.iterator : streamB.iterator;
+      }
+      return streamInline2.iterator;
+    };
+    const openB2 = manager.openSession("s-b");
+    const resyncInline = manager.resyncSession("s-inline");
+    streamInline2.push(snapshot({ header: { version: 1, id: "s-inline", createdAt: 3 }, projections: { asOfSeq: 1, values: { title: "内联" } } }));
+    streamB2.push(snapshot({ header: { version: 1, id: "s-b", createdAt: 4 }, projections: { asOfSeq: 1, values: { title: "会话 B2" } } }));
+    await expect(resyncInline).resolves.toBe("ok");
+    await openB2;
+    expect(manager.currentId).toBe("s-b");
+    expect(store.getView("s-b")?.title).toBe("会话 B2");
+    expect(store.getView("s-inline")?.title).toBe("内联");
+  });
 });

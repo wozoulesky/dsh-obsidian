@@ -207,4 +207,96 @@ describe("InlineEditService 跨服/连接代次隔离", () => {
       vi.useRealTimers();
     }
   });
+
+  it("resyncSession / newSession / settings.save / prompt 各异步阶段 connectionEpoch 变更均立即中止且不落盘污染", async () => {
+    // 1) resyncSession 期间变更：不调用 prompt
+    {
+      const store = new SessionStore();
+      let releaseResync!: (v: "ok") => void;
+      const manager = {
+        connectionEpoch: 0,
+        exists: vi.fn(async () => true),
+        resyncSession: vi.fn(() => new Promise<"ok">((r) => (releaseResync = r))),
+        newSession: vi.fn(async () => "n1"),
+        prompt: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
+      };
+      const settings = { values: { inlineEditSessionId: "s-old", inlineEditTimeoutSec: 30 }, save: vi.fn(async () => {}) } as unknown as DshSettings;
+      const svc = new InlineEditService({ manager: manager as unknown as SessionManager, store, settings });
+      const p = svc.edit("选区", "n.md", "改");
+      await vi.waitFor(() => expect(manager.resyncSession).toHaveBeenCalledTimes(1));
+      manager.connectionEpoch = 1;
+      releaseResync("ok");
+      await expect(p).rejects.toThrow(DEFAULT_STRINGS["inline.connectionChanged"]);
+      expect(manager.prompt).not.toHaveBeenCalled();
+    }
+
+    // 2) newSession 期间变更：不覆盖 inlineEditSessionId、不 save、不 prompt
+    {
+      const store = new SessionStore();
+      let releaseNew!: (id: string) => void;
+      const manager = {
+        connectionEpoch: 0,
+        exists: vi.fn(async () => false),
+        resyncSession: vi.fn(async () => "ok" as const),
+        newSession: vi.fn(() => new Promise<string>((r) => (releaseNew = r))),
+        prompt: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
+      };
+      const saveSpy = vi.fn(async () => {});
+      const settings = { values: { inlineEditSessionId: "", inlineEditTimeoutSec: 30 }, save: saveSpy } as unknown as DshSettings;
+      const svc = new InlineEditService({ manager: manager as unknown as SessionManager, store, settings });
+      const p = svc.edit("选区", "n.md", "改");
+      await vi.waitFor(() => expect(manager.newSession).toHaveBeenCalledTimes(1));
+      manager.connectionEpoch = 1;
+      releaseNew("created-on-old-server");
+      await expect(p).rejects.toThrow(DEFAULT_STRINGS["inline.connectionChanged"]);
+      expect(settings.values.inlineEditSessionId).toBe("");
+      expect(saveSpy).not.toHaveBeenCalled();
+      expect(manager.prompt).not.toHaveBeenCalled();
+    }
+
+    // 3) settings.save 期间变更：不 resync 新建会话、不 prompt
+    {
+      const store = new SessionStore();
+      let releaseSave!: () => void;
+      const manager = {
+        connectionEpoch: 0,
+        exists: vi.fn(async () => false),
+        resyncSession: vi.fn(async () => "ok" as const),
+        newSession: vi.fn(async () => "s-new"),
+        prompt: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
+      };
+      const settings = {
+        values: { inlineEditSessionId: "", inlineEditTimeoutSec: 30 },
+        save: vi.fn(() => new Promise<void>((r) => (releaseSave = r))),
+      } as unknown as DshSettings;
+      const svc = new InlineEditService({ manager: manager as unknown as SessionManager, store, settings });
+      const p = svc.edit("选区", "n.md", "改");
+      await vi.waitFor(() => expect(settings.save).toHaveBeenCalledTimes(1));
+      manager.connectionEpoch = 1;
+      releaseSave();
+      await expect(p).rejects.toThrow(DEFAULT_STRINGS["inline.connectionChanged"]);
+      expect(manager.resyncSession).not.toHaveBeenCalled();
+      expect(manager.prompt).not.toHaveBeenCalled();
+    }
+
+    // 4) prompt 返回前变更：不进入 waitForTurnEnd
+    {
+      const store = new SessionStore();
+      let releasePrompt!: (v: { ok: true; value: { accepted: true } }) => void;
+      const manager = {
+        connectionEpoch: 0,
+        exists: vi.fn(async () => true),
+        resyncSession: vi.fn(async () => "ok" as const),
+        newSession: vi.fn(async () => "n1"),
+        prompt: vi.fn(() => new Promise<{ ok: true; value: { accepted: true } }>((r) => (releasePrompt = r))),
+      };
+      const settings = { values: { inlineEditSessionId: "s-inline", inlineEditTimeoutSec: 30 }, save: vi.fn(async () => {}) } as unknown as DshSettings;
+      const svc = new InlineEditService({ manager: manager as unknown as SessionManager, store, settings });
+      const p = svc.edit("选区", "n.md", "改");
+      await vi.waitFor(() => expect(manager.prompt).toHaveBeenCalledTimes(1));
+      manager.connectionEpoch = 1;
+      releasePrompt({ ok: true, value: { accepted: true } });
+      await expect(p).rejects.toThrow(DEFAULT_STRINGS["inline.connectionChanged"]);
+    }
+  });
 });

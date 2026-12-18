@@ -136,6 +136,8 @@ export class SessionManager {
   resetForServerSwitch(): void {
     this.resetCapabilities();
     this.openEpoch += 1;
+    this.activeOpen = null;
+    this.sessionFollowEpoch.clear();
     this.abortAllFollows();
     this.currentId = undefined;
     this.items = [];
@@ -237,8 +239,45 @@ export class SessionManager {
   }
 
   private openEpoch = 0;
+  private activeOpen: {
+    epoch: number;
+    sessionId: string;
+    promise: Promise<{ epoch: number; sessionId: string; succeeded: boolean }>;
+  } | null = null;
   /** 每个会话的活跃 follow 句柄（AbortController）；切换/重开/resync 时 abort 旧代。 */
   private followControllers = new Map<string, AbortController>();
+  /** 每个会话独立的 follow 代次：防止滞后 resync 与新 openSession / 新 resync 互相覆盖。 */
+  private sessionFollowEpoch = new Map<string, number>();
+
+  private nextSessionFollowEpoch(sessionId: string): number {
+    const next = (this.sessionFollowEpoch.get(sessionId) ?? 0) + 1;
+    this.sessionFollowEpoch.set(sessionId, next);
+    return next;
+  }
+
+  get pendingOpenSessionId(): string | undefined {
+    return this.activeOpen?.sessionId;
+  }
+
+  hasActiveFollow(sessionId: string | undefined): boolean {
+    return sessionId !== undefined && this.followControllers.has(sessionId);
+  }
+
+  /** 等待当前在途的 openSession 收敛（若无在途打开则立即返回 hadPending=false）。 */
+  async waitForPendingOpen(): Promise<{ hadPending: boolean; succeeded: boolean }> {
+    type PendingOpen = NonNullable<SessionManager["activeOpen"]>;
+    let current: PendingOpen | null = this.activeOpen;
+    if (!current) return { hadPending: false, succeeded: false };
+    let last = { epoch: 0, sessionId: "", succeeded: false };
+    while (current) {
+      const awaited: PendingOpen = current;
+      last = await awaited.promise;
+      const next: PendingOpen | null = this.activeOpen;
+      if (!next || next === awaited) break;
+      current = next;
+    }
+    return { hadPending: true, succeeded: last.succeeded };
+  }
 
   /** 中止指定会话的活跃 follow。 */
   private abortFollow(sessionId: string): void {
@@ -310,15 +349,22 @@ export class SessionManager {
   /** 切换当前会话：follow 首帧 snapshot 播种视图，后台消费 event 帧。 */
   async openSession(sessionId: string): Promise<void> {
     const epoch = ++this.openEpoch;
+    const followEpoch = this.nextSessionFollowEpoch(sessionId);
+    let resolveOpen!: (res: { epoch: number; sessionId: string; succeeded: boolean }) => void;
+    const openDone = new Promise<{ epoch: number; sessionId: string; succeeded: boolean }>((r) => {
+      resolveOpen = r;
+    });
+    this.activeOpen = { epoch, sessionId, promise: openDone };
     this.abortAllFollows();
     const controller = new AbortController();
     this.followControllers.set(sessionId, controller);
+    let succeeded = false;
     try {
       const { iterator, first } = await this.openFollowSeeded(sessionId, controller.signal, { activate: true });
-      if (epoch !== this.openEpoch) {
+      if (epoch !== this.openEpoch || this.sessionFollowEpoch.get(sessionId) !== followEpoch) {
         controller.abort();
         void iterator.return?.().catch(() => undefined); // 驱动物理层 cancel（终审 M-4 收口）
-        return; // 竞态守卫：期间已切换到其他会话
+        return; // 竞态守卫：期间已切换到其他会话或服务端切换
       }
       this.deps.store.dropView(sessionId); // 重建干净视图再播种
       if (controller.signal.aborted) {
@@ -344,10 +390,18 @@ export class SessionManager {
       this.currentId = sessionId;
       this.deps.store.applyFollowSnapshot(sessionId, frame);
       this.consumeFollow(sessionId, controller, iterator);
+      succeeded = true;
     } catch (err) {
       controller.abort();
-      this.followControllers.delete(sessionId);
+      if (this.followControllers.get(sessionId) === controller) {
+        this.followControllers.delete(sessionId);
+      }
       if (epoch === this.openEpoch) throw err; // 本代仍是最新：错误抛给调用方（chatView Notice）
+    } finally {
+      if (this.activeOpen?.epoch === epoch) {
+        this.activeOpen = null;
+      }
+      resolveOpen({ epoch, sessionId, succeeded });
     }
   }
 
@@ -384,11 +438,17 @@ export class SessionManager {
     })();
   }
 
-  /** 重连后重新拉取尾页并重建视图（用于 current 会话与内联编辑会话）；同服找不到该会话时清理失效状态。 */
+  /** 重连后重新拉取尾页并重建视图（用于 current 会话与内联编辑会话）；不取消在途 openSession，同服找不到时清理失效状态。 */
   async resyncSession(sessionId: string): Promise<"ok" | "not-found" | "failed"> {
-    if (this.currentId === undefined || this.currentId === sessionId) {
-      this.openEpoch += 1; // 仅作用于主视图相关同步，避免后台内联会话同步误伤主会话打开
+    const inlineId = this.deps.settings.values.inlineEditSessionId;
+    const isInlineSession = Boolean(inlineId) && sessionId === inlineId && this.currentId !== sessionId;
+    if (this.activeOpen?.sessionId === sessionId) {
+      return "failed";
     }
+    if (!isInlineSession && (this.activeOpen !== null || (this.currentId !== undefined && this.currentId !== sessionId))) {
+      return "failed";
+    }
+    const followEpoch = this.nextSessionFollowEpoch(sessionId);
     this.abortFollow(sessionId);
     // 重连前正在流式、且已有内容的文本（用于判定它是否被服务端丢弃）
     const streamedText = this.streamingTextOf(sessionId);
@@ -396,7 +456,15 @@ export class SessionManager {
     this.followControllers.set(sessionId, controller);
     try {
       const { iterator, first } = await this.openFollowSeeded(sessionId, controller.signal, { activate: true });
-      if (controller.signal.aborted) return "failed";
+      if (
+        controller.signal.aborted ||
+        this.sessionFollowEpoch.get(sessionId) !== followEpoch ||
+        (!isInlineSession && (this.activeOpen !== null || (this.currentId !== undefined && this.currentId !== sessionId)))
+      ) {
+        controller.abort();
+        void iterator.return?.().catch(() => undefined);
+        return "failed";
+      }
       if (first.done || first.value.type !== "snapshot") {
         controller.abort();
         return "failed"; // 服务端暂不可用/协议异常时静默放弃，下一次重连会重试（视图未被改动，内容不丢）
@@ -412,7 +480,12 @@ export class SessionManager {
       if (this.followControllers.get(sessionId) === controller) {
         this.followControllers.delete(sessionId);
       }
-      if (!wasAborted && err instanceof RemoteStreamError && err.code === "session/not-found") {
+      if (
+        !wasAborted &&
+        this.sessionFollowEpoch.get(sessionId) === followEpoch &&
+        err instanceof RemoteStreamError &&
+        err.code === "session/not-found"
+      ) {
         if (this.currentId === sessionId) {
           this.currentId = undefined;
         }

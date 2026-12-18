@@ -113,7 +113,7 @@ export class DshSettingTab extends PluginSettingTab {
       : null;
     if (isStale()) return;
     if (detected !== null) {
-      await this.plugin.applyBaseUrl(detected, this.plugin.runtime.i18n, { notify: false });
+      await this.plugin.applyBaseUrl(detected, this.plugin.runtime.i18n, { notify: false, autoDiscovered: true });
       if (seq !== this.diagnosisSeq) return;
       new Notice(t("settings.dshUrlDetected", { url: detected }));
       return;

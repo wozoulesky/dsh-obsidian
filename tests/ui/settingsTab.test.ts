@@ -133,7 +133,7 @@ describe("诊断连接按钮", () => {
   it("诊断发现新端口后立即调用 applyBaseUrl 热切换并提示无需重启", async () => {
     mockNotices.length = 0;
     resetMockSettingHandlers();
-    const applied: Array<{ url: string; notify?: boolean }> = [];
+    const applied: Array<{ url: string; notify?: boolean; autoDiscovered?: boolean }> = [];
     const plugin = {
       settings: {
         values: {
@@ -151,8 +151,8 @@ describe("诊断连接按钮", () => {
         client: { list: vi.fn(async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:19387"); }) },
       },
       findWorkingDshUrl: vi.fn(async () => "http://127.0.0.1:53123"),
-      applyBaseUrl: vi.fn(async (url: string, _i18n: I18n, opts?: { notify?: boolean }) => {
-        applied.push({ url, notify: opts?.notify });
+      applyBaseUrl: vi.fn(async (url: string, _i18n: I18n, opts?: { notify?: boolean; autoDiscovered?: boolean }) => {
+        applied.push({ url, notify: opts?.notify, autoDiscovered: opts?.autoDiscovered });
       }),
     };
     const tab = new DshSettingTab({} as never, plugin as never);
@@ -160,7 +160,7 @@ describe("诊断连接按钮", () => {
     const diagnoseClick = mockButtonOnClick.at(-1);
     expect(diagnoseClick).toBeDefined();
     await diagnoseClick?.();
-    expect(applied).toEqual([{ url: "http://127.0.0.1:53123", notify: false }]);
+    expect(applied).toEqual([{ url: "http://127.0.0.1:53123", notify: false, autoDiscovered: true }]);
     expect(mockNotices.at(-1)).toContain("53123");
     expect(mockNotices.at(-1)).not.toContain("重启");
   });

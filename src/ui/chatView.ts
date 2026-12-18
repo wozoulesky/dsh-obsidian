@@ -320,7 +320,9 @@ export class DshChatView extends ItemView {
       this.scheduleFrame();
       this.renderHeader();
       this.invalidateCommandsRequest();
-      void this.loadCommands(sessionId); // 命令清单随会话加载（联想与路由都需要）
+      if (this.runtime.manager.currentId === sessionId) {
+        void this.loadCommands(sessionId); // 仅当目标会话仍为当前激活会话时再拉命令清单
+      }
     } catch (err) {
       if (!this.closed && epoch === this.loadingSessionEpoch) {
         this.renderHeader();

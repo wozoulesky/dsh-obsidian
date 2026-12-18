@@ -129,6 +129,7 @@ export default class DshPlugin extends Plugin {
       const validConfiguredUrl = isValidHttpUrl(configuredUrl);
       const tls = validConfiguredUrl ? this.rebuildTlsProvider() : undefined;
       let runtime: DshRuntime;
+      let connectEpoch = 0;
 
       const client = new DshClient({
         baseUrl: configuredUrl,
@@ -154,31 +155,49 @@ export default class DshPlugin extends Plugin {
               // $events 重开会拿新 clientId，approvals 由 ready 帧重新绑定），并使旧斜杠命令缓存失效
               this.globalStreams?.startAll();
               runtime.manager.invalidateCommands();
-              // 重连后独立同步 foreground currentId 与 background inlineEditSessionId，互不阻塞；同服找不到 currentId 时刷新列表
+              // 重连后独立同步 foreground currentId 与 background inlineEditSessionId，互不阻塞；若有在途 openSession 先等其收敛再按需 resync
               const resyncEpoch = this.connectionConfigEpoch;
-              const currentId = runtime.manager.currentId;
-              if (currentId) {
-                void (async () => {
-                  const outcome = await runtime.manager.resyncSession(currentId).catch((err) => {
-                    console.error("[dsh-bridge] 重连同步失败:", err);
-                    return "failed" as const;
-                  });
-                  if (
-                    outcome === "not-found" &&
-                    !this.disposed &&
-                    this.connectionConfigEpoch === resyncEpoch &&
-                    runtime.muxState === "connected" &&
-                    !runtime.manager.currentId
-                  ) {
-                    await runtime.manager.refresh().catch((err) => console.error("[dsh-bridge] 重连后刷新会话列表失败:", err));
-                    if (!this.disposed && this.connectionConfigEpoch === resyncEpoch) {
-                      this.notifyConnectionListeners();
-                    }
+              const connEpoch = ++connectEpoch;
+              void (async () => {
+                const pending = await runtime.manager.waitForPendingOpen();
+                if (
+                  this.disposed ||
+                  this.connectionConfigEpoch !== resyncEpoch ||
+                  connectEpoch !== connEpoch ||
+                  runtime.muxState !== "connected"
+                ) {
+                  return;
+                }
+                if (pending.hadPending && pending.succeeded && runtime.manager.hasActiveFollow(runtime.manager.currentId)) {
+                  return;
+                }
+                const currentId = runtime.manager.currentId;
+                if (!currentId) return;
+                const outcome = await runtime.manager.resyncSession(currentId).catch((err) => {
+                  console.error("[dsh-bridge] 重连同步失败:", err);
+                  return "failed" as const;
+                });
+                if (
+                  outcome === "not-found" &&
+                  !this.disposed &&
+                  this.connectionConfigEpoch === resyncEpoch &&
+                  connectEpoch === connEpoch &&
+                  runtime.muxState === "connected" &&
+                  !runtime.manager.currentId
+                ) {
+                  await runtime.manager.refresh().catch((err) => console.error("[dsh-bridge] 重连后刷新会话列表失败:", err));
+                  if (!this.disposed && this.connectionConfigEpoch === resyncEpoch && connectEpoch === connEpoch) {
+                    this.notifyConnectionListeners();
                   }
-                })();
-              }
+                }
+              })();
               const inlineId = this.settings.values.inlineEditSessionId;
-              if (inlineId && inlineId !== currentId && runtime.store.getView(inlineId)) {
+              if (
+                inlineId &&
+                inlineId !== runtime.manager.currentId &&
+                inlineId !== runtime.manager.pendingOpenSessionId &&
+                runtime.store.getView(inlineId)
+              ) {
                 void runtime.manager.resyncSession(inlineId).catch((err) => {
                   console.error("[dsh-bridge] 内联会话重连同步失败:", err);
                 });
