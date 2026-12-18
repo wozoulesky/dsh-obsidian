@@ -277,10 +277,191 @@ export class DshInputBox {
   }
 
   private syncComposerOrderAfterEdit(): void {
-    if (this.textarea.value.trim().length === 0 && this.pendingImages.length === 0) {
+    this.reconcileComposerSegments();
+  }
+
+  private reconcileComposerSegments(): Array<{ order: number; text: string; images: ReadyImage[] }> {
+    const rawLiveText = this.textarea.value;
+    const liveText = rawLiveText.trim().length > 0 ? rawLiveText : "";
+    if (liveText.length === 0 && this.pendingImages.length === 0) {
       this.composerSegments = [];
       this.renderedSegmentText = "";
+      return [];
     }
+    if (this.composerSegments.length === 0) {
+      return [];
+    }
+    const segments = this.composerSegments.map((s) => ({
+      order: s.order,
+      text: s.text,
+      images: [...s.images],
+    }));
+    const trackedImages = segments.flatMap((s) => s.images);
+    const imagesSynced =
+      trackedImages.length === this.pendingImages.length &&
+      trackedImages.every((img, i) => img === this.pendingImages[i]);
+    if (!imagesSynced) {
+      const fallback = [
+        {
+          order: segments[0].order,
+          text: liveText,
+          images: [...this.pendingImages],
+        },
+      ].filter((s) => s.text.length > 0 || s.images.length > 0);
+      this.composerSegments = fallback;
+      this.renderedSegmentText = liveText;
+      return fallback;
+    }
+    if (rawLiveText === this.renderedSegmentText) {
+      const kept = segments.filter((s) => s.text.length > 0 || s.images.length > 0);
+      this.composerSegments = kept;
+      return kept;
+    }
+    if (liveText.length === 0) {
+      for (const seg of segments) seg.text = "";
+      const kept = segments.filter((s) => s.images.length > 0);
+      this.composerSegments = kept;
+      this.renderedSegmentText = "";
+      return kept;
+    }
+    const textIndices = segments.map((_s, idx) => idx).filter((idx) => segments[idx].text.length > 0);
+    if (textIndices.length === 0) {
+      segments[segments.length - 1].text = rawLiveText;
+      const kept = segments.filter((s) => s.text.length > 0 || s.images.length > 0);
+      this.composerSegments = kept;
+      this.renderedSegmentText = rawLiveText;
+      return kept;
+    }
+    if (textIndices.length === 1) {
+      segments[textIndices[0]].text = rawLiveText;
+      const kept = segments.filter((s) => s.text.length > 0 || s.images.length > 0);
+      this.composerSegments = kept;
+      this.renderedSegmentText = rawLiveText;
+      return kept;
+    }
+
+    const oldText = this.renderedSegmentText;
+    const newText = rawLiveText;
+    const segStarts: number[] = [];
+    const sepPositions: number[] = [];
+    let offset = 0;
+    for (let j = 0; j < textIndices.length; j++) {
+      segStarts.push(offset);
+      offset += segments[textIndices[j]].text.length;
+      if (j < textIndices.length - 1) {
+        sepPositions.push(offset);
+        offset += 1;
+      }
+    }
+
+    let pre = 0;
+    const maxPre = Math.min(oldText.length, newText.length);
+    while (pre < maxPre && oldText.charCodeAt(pre) === newText.charCodeAt(pre)) {
+      pre++;
+    }
+    let suf = 0;
+    const maxSuf = Math.min(oldText.length - pre, newText.length - pre);
+    while (
+      suf < maxSuf &&
+      oldText.charCodeAt(oldText.length - 1 - suf) === newText.charCodeAt(newText.length - 1 - suf)
+    ) {
+      suf++;
+    }
+    const oldChangeEnd = oldText.length - suf;
+    const delta = newText.length - oldText.length;
+    const cursor = this.textarea.selectionStart ?? newText.length;
+
+    const candidateSplits: Array<{ afterPos: number; newSepPos: number }> = [];
+    for (let j = 0; j < sepPositions.length; j++) {
+      const oldSep = sepPositions[j];
+      const shiftedSep = oldSep + delta;
+      const matchesPrefix = oldSep < pre;
+      const matchesSuffix =
+        oldSep >= oldChangeEnd ||
+        (shiftedSep >= 0 &&
+          shiftedSep < newText.length &&
+          oldText.slice(oldSep) === newText.slice(shiftedSep));
+      if (matchesPrefix && matchesSuffix && shiftedSep !== oldSep) {
+        candidateSplits.push({
+          afterPos: j,
+          newSepPos: cursor <= shiftedSep ? shiftedSep : oldSep,
+        });
+      } else if (matchesPrefix) {
+        candidateSplits.push({ afterPos: j, newSepPos: oldSep });
+      } else if (oldSep >= oldChangeEnd) {
+        candidateSplits.push({ afterPos: j, newSepPos: shiftedSep });
+      }
+    }
+
+    const assignSpan = (u: number, v: number, spanText: string): void => {
+      for (let k = u; k <= v; k++) {
+        segments[textIndices[k]].text = "";
+      }
+      if (u === v) {
+        segments[textIndices[u]].text = spanText;
+        return;
+      }
+      const allSingleLine = textIndices
+        .slice(u, v + 1)
+        .every((idx) => !this.composerSegments[idx].text.includes("\n"));
+      if (allSingleLine) {
+        const parts = spanText.split("\n");
+        if (parts.length === v - u + 1 && parts.every((p) => p.length > 0)) {
+          for (let k = 0; k < parts.length; k++) {
+            segments[textIndices[u + k]].text = parts[k];
+          }
+          return;
+        }
+      }
+      if (pre <= segStarts[u] && oldChangeEnd === segStarts[v]) {
+        segments[textIndices[v]].text = spanText;
+      } else {
+        segments[textIndices[u]].text = spanText;
+      }
+    };
+
+    let chunkStart = 0;
+    let groupStart = 0;
+    for (const split of candidateSplits) {
+      if (split.newSepPos >= chunkStart && split.newSepPos < newText.length) {
+        assignSpan(groupStart, split.afterPos, newText.slice(chunkStart, split.newSepPos));
+        chunkStart = split.newSepPos + 1;
+        groupStart = split.afterPos + 1;
+      }
+    }
+    assignSpan(groupStart, textIndices.length - 1, newText.slice(chunkStart));
+
+    const kept = segments.filter((s) => s.text.length > 0 || s.images.length > 0);
+    this.composerSegments = kept;
+    this.renderedSegmentText = kept
+      .map((s) => s.text)
+      .filter((t) => t.length > 0)
+      .join("\n");
+    return kept;
+  }
+
+  private snapshotComposerSegments(): Array<{ order: number; text: string; images: ReadyImage[] }> {
+    const rawLiveText = this.textarea.value;
+    const liveText = rawLiveText.trim().length > 0 ? rawLiveText : "";
+    if (liveText.length === 0 && this.pendingImages.length === 0) {
+      this.composerSegments = [];
+      this.renderedSegmentText = "";
+      return [];
+    }
+    if (this.composerSegments.length === 0) {
+      return [
+        {
+          order: this.draftStore.reserveOrder(),
+          text: liveText,
+          images: [...this.pendingImages],
+        },
+      ];
+    }
+    return this.reconcileComposerSegments().map((s) => ({
+      order: s.order,
+      text: s.text,
+      images: [...s.images],
+    }));
   }
 
   private setComposerSegments(
@@ -312,86 +493,6 @@ export class DshInputBox {
       this.pendingImages = mergedImages;
       this.renderChips();
     }
-  }
-
-  private snapshotComposerSegments(): Array<{ order: number; text: string; images: ReadyImage[] }> {
-    const rawLiveText = this.textarea.value;
-    const liveText = rawLiveText.trim().length > 0 ? rawLiveText : "";
-    if (liveText.length === 0 && this.pendingImages.length === 0) {
-      this.composerSegments = [];
-      this.renderedSegmentText = "";
-      return [];
-    }
-    if (this.composerSegments.length === 0) {
-      return [
-        {
-          order: this.draftStore.reserveOrder(),
-          text: liveText,
-          images: [...this.pendingImages],
-        },
-      ];
-    }
-    const segments = this.composerSegments.map((s) => ({
-      order: s.order,
-      text: s.text,
-      images: [...s.images],
-    }));
-    const trackedImages = segments.flatMap((s) => s.images);
-    const imagesSynced =
-      trackedImages.length === this.pendingImages.length &&
-      trackedImages.every((img, i) => img === this.pendingImages[i]);
-    if (!imagesSynced) {
-      return [
-        {
-          order: segments[0].order,
-          text: liveText,
-          images: [...this.pendingImages],
-        },
-      ];
-    }
-    if (rawLiveText === this.renderedSegmentText) {
-      return segments.filter((s) => s.text.length > 0 || s.images.length > 0);
-    }
-    if (liveText.length === 0) {
-      for (const seg of segments) seg.text = "";
-      return segments.filter((s) => s.images.length > 0);
-    }
-    const textIndices = segments.map((_s, idx) => idx).filter((idx) => segments[idx].text.length > 0);
-    if (textIndices.length === 0) {
-      segments[segments.length - 1].text = liveText;
-      return segments.filter((s) => s.text.length > 0 || s.images.length > 0);
-    }
-    if (textIndices.length === 1) {
-      segments[textIndices[0]].text = liveText;
-      return segments.filter((s) => s.text.length > 0 || s.images.length > 0);
-    }
-    let startPos = 0;
-    let endPos = liveText.length;
-    let left = 0;
-    let right = textIndices.length - 1;
-    while (left < right) {
-      const prefix = `${segments[textIndices[left]].text}\n`;
-      if (endPos - startPos > prefix.length && liveText.startsWith(prefix, startPos)) {
-        startPos += prefix.length;
-        left++;
-      } else {
-        break;
-      }
-    }
-    while (right > left) {
-      const suffix = `\n${segments[textIndices[right]].text}`;
-      if (endPos - startPos > suffix.length && liveText.slice(startPos, endPos).endsWith(suffix)) {
-        endPos -= suffix.length;
-        right--;
-      } else {
-        break;
-      }
-    }
-    segments[textIndices[left]].text = liveText.slice(startPos, endPos);
-    for (let k = left + 1; k <= right; k++) {
-      segments[textIndices[k]].text = "";
-    }
-    return segments.filter((s) => s.text.length > 0 || s.images.length > 0);
   }
 
   private removePendingImageAt(flatIndex: number): void {
@@ -623,10 +724,22 @@ export class DshInputBox {
           return;
         }
       }
-      // 提交瞬间独立认领本批文本与图片，避免重叠发送重复带图或彼此误清附件
+      // 提交瞬间独立认领本批文本与图片（保留完整分段与序号快照），避免重叠发送重复带图或失败后塌缩顺序
       const currentSegments = this.snapshotComposerSegments();
-      const submissionOrder =
-        currentSegments.length > 0 ? currentSegments[0].order : this.draftStore.reserveOrder();
+      const submissionSegments: Array<{ order: number; text: string; images: ReadyImage[] }> =
+        currentSegments.length > 0
+          ? currentSegments.map((s) => ({
+              order: s.order,
+              text: s.text,
+              images: [...s.images],
+            }))
+          : [
+              {
+                order: this.draftStore.reserveOrder(),
+                text: rawText,
+                images: [...sentImages],
+              },
+            ];
       this.composerSegments = [];
       this.renderedSegmentText = "";
       this.textarea.value = "";
@@ -643,7 +756,7 @@ export class DshInputBox {
         ok = false;
       }
       if (!ok) {
-        this.recoverFailedSubmission(rawText, sentImages, submissionOrder);
+        this.recoverFailedSubmission(sentImages, submissionSegments);
       }
       return;
     }
@@ -728,22 +841,31 @@ export class DshInputBox {
     const start = startMatch ? before.length - startMatch[0].length : Math.max(before.lastIndexOf("@"), before.lastIndexOf("/"));
     const insert = this.suggestKind === "mention" ? item : item.split(" — ")[0];
     this.textarea.value = before.slice(0, start) + insert + value.slice(cursor);
+    this.syncComposerOrderAfterEdit();
     this.closeSuggest();
     this.textarea.focus();
   }
 
-  private recoverFailedSubmission(rawText: string, sentImages: ReadyImage[], submissionOrder: number): void {
-    const normalizedText = rawText.trim().length > 0 ? rawText : "";
-    if (this.disposed) {
-      if (normalizedText.length > 0 || sentImages.length > 0) {
-        this.draftStore.insert(
-          {
-            text: normalizedText,
-            images: [...sentImages],
-          },
-          submissionOrder
-        );
+  private recoverFailedSubmission(
+    sentImages: ReadyImage[],
+    submissionSegments: readonly { order: number; text: string; images: readonly ReadyImage[] }[]
+  ): void {
+    const stashSegments = (): void => {
+      for (const seg of submissionSegments) {
+        const normalizedText = seg.text.trim().length > 0 ? seg.text : "";
+        if (normalizedText.length > 0 || seg.images.length > 0) {
+          this.draftStore.insert(
+            {
+              text: normalizedText,
+              images: [...seg.images],
+            },
+            seg.order
+          );
+        }
       }
+    };
+    if (this.disposed) {
+      stashSegments();
       return;
     }
     const inputOccupied = this.textarea.value.length > 0 || this.pendingImages.length > 0;
@@ -754,25 +876,11 @@ export class DshInputBox {
         : null;
 
     if (!inputOccupied && directRejection === null) {
-      this.setComposerSegments([
-        {
-          order: submissionOrder,
-          text: rawText,
-          images: [...sentImages],
-        },
-      ]);
+      this.setComposerSegments(submissionSegments);
       return;
     }
 
-    if (normalizedText.length > 0 || sentImages.length > 0) {
-      this.draftStore.insert(
-        {
-          text: normalizedText,
-          images: [...sentImages],
-        },
-        submissionOrder
-      );
-    }
+    stashSegments();
   }
 
   private renderStashedDraft(): void {

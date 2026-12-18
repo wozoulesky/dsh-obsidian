@@ -1281,6 +1281,202 @@ describe("图片附件（TASK-030）", () => {
         expect.stringContaining("c.png"),
       ]);
     }
+
+    // H. 恢复 A+C 后先后分别修改 A→A! 与 C→C!，随后 B 失败并恢复 / 关窗重开：分段边界不丢失，保持 A!→B→C!
+    {
+      let resolveA!: (ok: boolean) => void;
+      let resolveB!: (ok: boolean) => void;
+      let resolveC!: (ok: boolean) => void;
+      let call = 0;
+      const { box, container, runtime, textarea, attachBtn, chips } = attachSetup(undefined, () =>
+        new Promise<boolean>((resolve) => {
+          const idx = call++;
+          if (idx === 0) resolveA = resolve;
+          else if (idx === 1) resolveB = resolve;
+          else resolveC = resolve;
+        })
+      );
+
+      pickMock
+        .mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 5 } })
+        .mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "B", byteLength: 5 } })
+        .mockResolvedValueOnce({ ok: true, image: { path: "c.png", mediaType: "image/png", data: "C", byteLength: 5 } });
+
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("消息A");
+      textarea.pressEnter();
+
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("消息B");
+      textarea.pressEnter();
+
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("消息C");
+      textarea.pressEnter();
+
+      resolveA(false);
+      resolveC(false);
+      await flush();
+
+      // 恢复 A+C 后先后分别改写两段文本（两端均已相对最初快照发生变化）
+      container.children[2].children[1].dispatch("click");
+      textarea.type("消息A!\n消息C");
+      textarea.type("消息A!\n消息C!");
+
+      // 随后 B 失败并恢复：B 仍必须准确插入到 A! 与 C! 之间
+      resolveB(false);
+      await flush();
+      container.children[2].children[1].dispatch("click");
+      expect(textarea.value).toBe("消息A!\n消息B\n消息C!");
+      expect(chips.children.map((c) => c.children[0].text)).toEqual([
+        expect.stringContaining("a.png"),
+        expect.stringContaining("b.png"),
+        expect.stringContaining("c.png"),
+      ]);
+
+      // 关窗重开再恢复，仍保持 A!→B→C!
+      box.dispose();
+      const container2 = new FakeEl();
+      new DshInputBox(container2 as unknown as HTMLElement, runtime, () => undefined, async () => true, () => undefined);
+      container2.children[2].children[1].dispatch("click");
+      expect(container2.children[0].children[0].value).toBe("消息A!\n消息B\n消息C!");
+      expect(container2.children[1].children[0].children.map((c) => c.children[0].text)).toEqual([
+        expect.stringContaining("a.png"),
+        expect.stringContaining("b.png"),
+        expect.stringContaining("c.png"),
+      ]);
+    }
+
+    // I. 合并草稿 A+C 重发失败（含空闲回填与占用/关窗暂存两条路径），随后仍在途的 B 失败并恢复：保持 A→B→C 顺序
+    {
+      // I1. 空闲回填路径：A+C 重发失败直接回填编辑区后，B 再失败并恢复 → A→B→C
+      let resolveA!: (ok: boolean) => void;
+      let resolveB!: (ok: boolean) => void;
+      let resolveC!: (ok: boolean) => void;
+      let resolveResend!: (ok: boolean) => void;
+      let call = 0;
+      const { box, container, runtime, textarea, attachBtn, chips } = attachSetup(undefined, () =>
+        new Promise<boolean>((resolve) => {
+          const idx = call++;
+          if (idx === 0) resolveA = resolve;
+          else if (idx === 1) resolveB = resolve;
+          else if (idx === 2) resolveC = resolve;
+          else resolveResend = resolve;
+        })
+      );
+
+      pickMock
+        .mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 5 } })
+        .mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "B", byteLength: 5 } })
+        .mockResolvedValueOnce({ ok: true, image: { path: "c.png", mediaType: "image/png", data: "C", byteLength: 5 } });
+
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("消息A");
+      textarea.pressEnter();
+
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("消息B");
+      textarea.pressEnter();
+
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("消息C");
+      textarea.pressEnter();
+
+      resolveA(false);
+      resolveC(false);
+      await flush();
+
+      // 恢复 A+C 并直接重发（此时 B 仍在途）
+      container.children[2].children[1].dispatch("click");
+      expect(textarea.value).toBe("消息A\n消息C");
+      textarea.pressEnter();
+
+      // 重发失败回填编辑区，接着 B 也失败并恢复
+      resolveResend(false);
+      await flush();
+      expect(textarea.value).toBe("消息A\n消息C");
+
+      resolveB(false);
+      await flush();
+      container.children[2].children[1].dispatch("click");
+      expect(textarea.value).toBe("消息A\n消息B\n消息C");
+      expect(chips.children.map((c) => c.children[0].text)).toEqual([
+        expect.stringContaining("a.png"),
+        expect.stringContaining("b.png"),
+        expect.stringContaining("c.png"),
+      ]);
+      expect(box.unsentDraft).toBeNull();
+      box.dispose();
+      runtime.unsentDrafts?.dispose();
+    }
+
+    {
+      // I2. 占用/关窗暂存路径：A+C 重发在途期间用户关窗（或在编辑区输入 D），重发与 B 先后失败 → 恢复保持 A→B→C(→D)
+      let resolveA!: (ok: boolean) => void;
+      let resolveB!: (ok: boolean) => void;
+      let resolveC!: (ok: boolean) => void;
+      let resolveResend!: (ok: boolean) => void;
+      let call = 0;
+      const { box, container, runtime, textarea, attachBtn } = attachSetup(undefined, () =>
+        new Promise<boolean>((resolve) => {
+          const idx = call++;
+          if (idx === 0) resolveA = resolve;
+          else if (idx === 1) resolveB = resolve;
+          else if (idx === 2) resolveC = resolve;
+          else resolveResend = resolve;
+        })
+      );
+
+      pickMock
+        .mockResolvedValueOnce({ ok: true, image: { path: "a.png", mediaType: "image/png", data: "A", byteLength: 5 } })
+        .mockResolvedValueOnce({ ok: true, image: { path: "b.png", mediaType: "image/png", data: "B", byteLength: 5 } })
+        .mockResolvedValueOnce({ ok: true, image: { path: "c.png", mediaType: "image/png", data: "C", byteLength: 5 } });
+
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("消息A");
+      textarea.pressEnter();
+
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("消息B");
+      textarea.pressEnter();
+
+      attachBtn.dispatch("click");
+      await flush();
+      textarea.type("消息C");
+      textarea.pressEnter();
+
+      resolveA(false);
+      resolveC(false);
+      await flush();
+
+      container.children[2].children[1].dispatch("click");
+      textarea.pressEnter();
+
+      // A+C 重发在途且 B 也在途：用户输入新草稿 D 后关窗，重发与 B 随后分别失败
+      textarea.type("新草稿D");
+      box.dispose();
+      resolveResend(false);
+      resolveB(false);
+      await flush();
+
+      const container2 = new FakeEl();
+      new DshInputBox(container2 as unknown as HTMLElement, runtime, () => undefined, async () => true, () => undefined);
+      container2.children[2].children[1].dispatch("click");
+      expect(container2.children[0].children[0].value).toBe("消息A\n消息B\n消息C\n新草稿D");
+      expect(container2.children[1].children[0].children.map((c) => c.children[0].text)).toEqual([
+        expect.stringContaining("a.png"),
+        expect.stringContaining("b.png"),
+        expect.stringContaining("c.png"),
+      ]);
+    }
   });
 
   it("只有图片没有文本也能发送（正文为空串，由 content 组装层决定不发空文本块）", async () => {
