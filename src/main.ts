@@ -155,9 +155,28 @@ export default class DshPlugin extends Plugin {
               // $events 重开会拿新 clientId，approvals 由 ready 帧重新绑定），并使旧斜杠命令缓存失效
               this.globalStreams?.startAll();
               runtime.manager.invalidateCommands();
-              // 重连后独立同步 foreground currentId 与 background inlineEditSessionId，互不阻塞；若有在途 openSession 先等其收敛再按需 resync
+              // 重连后独立同步 foreground currentId 与 background inlineEditSessionId，互不阻塞；若有在途 openSession 先等其收敛再按需补齐内联与前台同步
               const resyncEpoch = this.connectionConfigEpoch;
               const connEpoch = ++connectEpoch;
+              let inlineResyncLaunched = false;
+              const maybeResyncInline = (): void => {
+                if (inlineResyncLaunched) return;
+                const inlineId = this.settings.values.inlineEditSessionId;
+                if (
+                  !inlineId ||
+                  inlineId === runtime.manager.currentId ||
+                  inlineId === runtime.manager.pendingOpenSessionId ||
+                  !runtime.store.getView(inlineId)
+                ) {
+                  return;
+                }
+                inlineResyncLaunched = true;
+                void runtime.manager.resyncSession(inlineId, { inline: true }).catch((err) => {
+                  console.error("[dsh-bridge] 内联会话重连同步失败:", err);
+                });
+              };
+
+              maybeResyncInline();
               void (async () => {
                 const pending = await runtime.manager.waitForPendingOpen();
                 if (
@@ -168,6 +187,7 @@ export default class DshPlugin extends Plugin {
                 ) {
                   return;
                 }
+                maybeResyncInline();
                 if (pending.hadPending && pending.succeeded && runtime.manager.hasActiveFollow(runtime.manager.currentId)) {
                   return;
                 }
@@ -191,17 +211,6 @@ export default class DshPlugin extends Plugin {
                   }
                 }
               })();
-              const inlineId = this.settings.values.inlineEditSessionId;
-              if (
-                inlineId &&
-                inlineId !== runtime.manager.currentId &&
-                inlineId !== runtime.manager.pendingOpenSessionId &&
-                runtime.store.getView(inlineId)
-              ) {
-                void runtime.manager.resyncSession(inlineId).catch((err) => {
-                  console.error("[dsh-bridge] 内联会话重连同步失败:", err);
-                });
-              }
             }
             this.notifyConnectionListeners();
           },

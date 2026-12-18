@@ -1240,4 +1240,39 @@ describe("DshChatView 体验打磨与生命周期回归", () => {
 
     await view.onClose();
   });
+
+  it("openSession 因并发代次提前退出未切换 currentId 时，不加载目标会话命令且标题下拉回正", async () => {
+    const { view, manager, store } = createChatViewHarness({
+      sessions: [
+        { sessionId: "s1", updatedAt: 2 },
+        { sessionId: "s2", updatedAt: 1 },
+      ],
+      currentId: "s1",
+    });
+    store.applyFollowSnapshot("s1", {
+      type: "snapshot",
+      header: { version: 1, id: "s1", createdAt: 1 },
+      cursor: 0,
+      records: [],
+      hasMore: false,
+      projections: { asOfSeq: 1, values: { title: "会话一" } },
+    });
+
+    await view.onOpen();
+    manager.loadCommands.mockClear();
+
+    // 模拟 openSession("s2") 返回时实际 currentId 仍停留在 "s1"（例如在途打开被竞态取消）
+    manager.openSession.mockResolvedValueOnce(undefined);
+    const select = (view.contentEl as unknown as MockElement).findAll("select")[0];
+    select.value = "s2";
+    select.dispatch("change");
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(manager.openSession).toHaveBeenCalledWith("s2");
+    expect(manager.loadCommands).not.toHaveBeenCalled();
+    expect(manager.currentId).toBe("s1");
+    expect(select.value).toBe("s1");
+
+    await view.onClose();
+  });
 });

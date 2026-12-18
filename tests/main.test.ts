@@ -1416,7 +1416,7 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
 
       expect(invalidateCmdSpy).toHaveBeenCalledTimes(1);
       expect(resyncSpy).toHaveBeenCalledWith("gone-s1");
-      expect(resyncSpy).toHaveBeenCalledWith("inline-hang");
+      expect(resyncSpy).toHaveBeenCalledWith("inline-hang", { inline: true });
       expect(refreshSpy).toHaveBeenCalledTimes(1);
       expect(onConn.mock.calls.length).toBeGreaterThanOrEqual(2);
     } finally {
@@ -1613,6 +1613,55 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
 
       expect(plugin.runtime.manager.currentId).toBe("s-b");
       expect(resyncSpy).toHaveBeenCalledWith("s-b");
+    } finally {
+      plugin.onunload();
+    }
+  });
+
+  it("inlineEditSessionId 与旧 currentId 重合时：openSession('s-b') 与重连交错完成后仍补齐原内联会话重同步", async () => {
+    const plugin = new DshPlugin(null as never, null as never);
+    try {
+      vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(true);
+      state.initialSettings = { dshUrl: "http://127.0.0.1:3080", inlineEditSessionId: "s-a" };
+      await plugin.onload();
+      await flush();
+
+      await plugin.runtime.manager.openSession("s-a");
+      expect(plugin.runtime.manager.currentId).toBe("s-a");
+
+      let releaseSB!: () => void;
+      const sbGate = new Promise<void>((r) => (releaseSB = r));
+      vi.spyOn(plugin.runtime.client, "openStream").mockImplementationOnce(async () => ({
+        async *[Symbol.asyncIterator]() {
+          await sbGate;
+          yield {
+            type: "snapshot",
+            header: { version: 1, id: "s-b", createdAt: 2 },
+            cursor: 0,
+            records: [],
+            hasMore: false,
+            projections: { asOfSeq: 1, values: { title: "会话 B" } },
+          };
+          await new Promise<void>(() => {});
+        },
+      }));
+      const resyncSpy = vi.spyOn(plugin.runtime.manager, "resyncSession");
+
+      const openB = plugin.runtime.manager.openSession("s-b");
+      await flush();
+      state.muxInstances[0].onState?.("connected");
+      await flush();
+      // 刚连上时 inlineId === currentId("s-a")，不抢跑；也不取消 s-b
+      expect(resyncSpy).not.toHaveBeenCalled();
+
+      releaseSB();
+      await openB;
+      await flush();
+      await flush();
+
+      expect(plugin.runtime.manager.currentId).toBe("s-b");
+      expect(resyncSpy).toHaveBeenCalledTimes(1);
+      expect(resyncSpy).toHaveBeenCalledWith("s-a", { inline: true });
     } finally {
       plugin.onunload();
     }

@@ -116,6 +116,7 @@
   "inline.noResult": "DSH 没有产生可用的替换文本",
   "inline.timeout": "内联编辑超时（{seconds}s），已放弃",
   "inline.connectionChanged": "DSH 连接配置已变更，本次内联编辑已中止",
+  "inline.followFailed": "无法建立内联编辑会话事件流，请检查 DSH 连接后重试",
   "inline.doneTitle": "内联编辑完成",
   "inline.largeDiffConfirm": "内容较大，已跳过词级预览。确认替换所选内容？",
   "diff.title": "内联编辑预览",

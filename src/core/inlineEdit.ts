@@ -105,6 +105,7 @@ export class InlineEditService {
       this.assertEpoch(epoch);
       return extractLastAssistantText(done, sinceSeq, this.deps.t);
     } finally {
+      this.deps.manager.setActiveInlineSession?.(undefined);
       this.busy = false;
     }
   }
@@ -114,13 +115,18 @@ export class InlineEditService {
     const stored = this.deps.settings.values.inlineEditSessionId;
     if (stored && (await this.deps.manager.exists(stored))) {
       this.assertEpoch(epoch);
+      this.deps.manager.setActiveInlineSession?.(stored);
       // 新契约没有全会话广播：内联编辑专用会话的 follow 需主动开（0.1.4 靠 events.mux 兜底，0.1.2 已删除）。
       // resyncSession 不改变 currentId，只重建该会话视图并挂 follow 消费循环（事件源）。
-      const outcome = await this.deps.manager.resyncSession(stored).catch(() => "failed" as const);
+      const outcome = await this.deps.manager.resyncSession(stored, { inline: true }).catch(() => "failed" as const);
       this.assertEpoch(epoch);
-      if (outcome !== "not-found") {
+      if (outcome === "ok" || (outcome as unknown) === undefined) {
         return stored;
       }
+      if (outcome === "failed") {
+        throw new Error(this.tr("inline.followFailed"));
+      }
+      this.deps.manager.setActiveInlineSession?.(undefined);
     }
     this.assertEpoch(epoch);
     const id = await this.deps.manager.newSession();
@@ -128,20 +134,35 @@ export class InlineEditService {
     this.deps.settings.values.inlineEditSessionId = id;
     await this.deps.settings.save().catch(() => undefined); // 保存失败不阻塞（下次重建即可）
     this.assertEpoch(epoch);
-    await this.deps.manager.resyncSession(id).catch(() => undefined);
+    this.deps.manager.setActiveInlineSession?.(id);
+    const createdOutcome = await this.deps.manager.resyncSession(id, { inline: true }).catch(() => "failed" as const);
     this.assertEpoch(epoch);
+    if (createdOutcome === "failed" || createdOutcome === "not-found") {
+      throw new Error(this.tr("inline.followFailed"));
+    }
     return id;
   }
 
-  /** 轮询 store，直到该会话的新回合出现确定性结果；错误立即抛出，连接变更/超时抛错。 */
+  /** 轮询 store，直到该会话的新回合出现确定性结果；错误立即抛出，断流按需重连，连接变更/超时抛错。 */
   private async waitForTurnEnd(sessionId: string, sinceSeq: number, timeoutMs: number, epoch: number): Promise<SessionView> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       this.assertEpoch(epoch);
-      const view = this.deps.store.getView(sessionId);
-      const state = classifyTurnState(view, sinceSeq, this.deps.t);
+      let state = classifyTurnState(this.deps.store.getView(sessionId), sinceSeq, this.deps.t);
       if (state.kind === "ready") return state.view;
       if (state.kind === "error") throw new Error(state.message);
+      if (typeof this.deps.manager.hasActiveFollow === "function" && !this.deps.manager.hasActiveFollow(sessionId)) {
+        const recovered = await this.deps.manager.resyncSession(sessionId, { inline: true }).catch(() => "failed" as const);
+        this.assertEpoch(epoch);
+        if (recovered === "not-found") {
+          throw new Error(this.tr("inline.followFailed"));
+        }
+        if (recovered === "ok") {
+          state = classifyTurnState(this.deps.store.getView(sessionId), sinceSeq, this.deps.t);
+          if (state.kind === "ready") return state.view;
+          if (state.kind === "error") throw new Error(state.message);
+        }
+      }
       await sleep(500);
       this.assertEpoch(epoch);
     }

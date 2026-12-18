@@ -156,6 +156,7 @@ export const DEFAULT_STRINGS: Record<string, string> = {
   "inline.noResult": "DSH 没有产生可用的替换文本",
   "inline.timeout": "内联编辑超时（{seconds}s），已放弃",
   "inline.connectionChanged": "DSH 连接配置已变更，本次内联编辑已中止",
+  "inline.followFailed": "无法建立内联编辑会话事件流，请检查 DSH 连接后重试",
   "inline.doneTitle": "内联编辑完成",
   "inline.largeDiffConfirm": "内容较大，已跳过词级预览。确认替换所选内容？",
 
@@ -362,6 +363,7 @@ export const EN_STRINGS: Record<string, string> = {
   "inline.noResult": "DSH didn't produce usable replacement text",
   "inline.timeout": "Inline edit timed out after {seconds}s and was abandoned",
   "inline.connectionChanged": "DSH connection settings changed, so this inline edit was cancelled",
+  "inline.followFailed": "Couldn't open the inline edit event stream. Check the DSH connection and try again",
   "inline.doneTitle": "Inline edit finished",
   "inline.largeDiffConfirm": "The content is large, so the word-level preview was skipped. Replace the selected content?",
 

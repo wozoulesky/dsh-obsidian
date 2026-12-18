@@ -138,6 +138,7 @@ export class SessionManager {
     this.openEpoch += 1;
     this.activeOpen = null;
     this.sessionFollowEpoch.clear();
+    this.activeInlineSessionId = undefined;
     this.abortAllFollows();
     this.currentId = undefined;
     this.items = [];
@@ -244,6 +245,7 @@ export class SessionManager {
     sessionId: string;
     promise: Promise<{ epoch: number; sessionId: string; succeeded: boolean }>;
   } | null = null;
+  private activeInlineSessionId: string | undefined;
   /** 每个会话的活跃 follow 句柄（AbortController）；切换/重开/resync 时 abort 旧代。 */
   private followControllers = new Map<string, AbortController>();
   /** 每个会话独立的 follow 代次：防止滞后 resync 与新 openSession / 新 resync 互相覆盖。 */
@@ -261,6 +263,20 @@ export class SessionManager {
 
   hasActiveFollow(sessionId: string | undefined): boolean {
     return sessionId !== undefined && this.followControllers.has(sessionId);
+  }
+
+  /** 标记当前正在执行内联编辑的会话，避免切换前台会话时误断其结果事件流；结束时若非前台会话则回收后台流。 */
+  setActiveInlineSession(sessionId: string | undefined): void {
+    const prev = this.activeInlineSessionId;
+    this.activeInlineSessionId = sessionId;
+    if (
+      prev &&
+      prev !== sessionId &&
+      prev !== this.currentId &&
+      prev !== this.activeOpen?.sessionId
+    ) {
+      this.abortFollow(prev);
+    }
   }
 
   /** 等待当前在途的 openSession 收敛（若无在途打开则立即返回 hadPending=false）。 */
@@ -288,7 +304,18 @@ export class SessionManager {
     }
   }
 
-  /** 切换当前会话：中止全部旧 follow（防泄漏，与旧「仅当前会话实时」语义一致）。 */
+  /** 切换当前会话：中止除在途内联编辑外的前台 follow（防泄漏，同时保护并行内联编辑接收结果）。 */
+  private abortForegroundFollows(nextSessionId: string): void {
+    for (const [id, controller] of Array.from(this.followControllers.entries())) {
+      if (id === this.activeInlineSessionId && id !== nextSessionId) {
+        continue;
+      }
+      controller.abort();
+      this.followControllers.delete(id);
+    }
+  }
+
+  /** 切换服务端等全局清理场景：中止全部 follow。 */
   private abortAllFollows(): void {
     for (const controller of this.followControllers.values()) controller.abort();
     this.followControllers.clear();
@@ -355,7 +382,7 @@ export class SessionManager {
       resolveOpen = r;
     });
     this.activeOpen = { epoch, sessionId, promise: openDone };
-    this.abortAllFollows();
+    this.abortForegroundFollows(sessionId);
     const controller = new AbortController();
     this.followControllers.set(sessionId, controller);
     let succeeded = false;
@@ -439,11 +466,20 @@ export class SessionManager {
   }
 
   /** 重连后重新拉取尾页并重建视图（用于 current 会话与内联编辑会话）；不取消在途 openSession，同服找不到时清理失效状态。 */
-  async resyncSession(sessionId: string): Promise<"ok" | "not-found" | "failed"> {
+  async resyncSession(sessionId: string, opts?: { inline?: boolean }): Promise<"ok" | "not-found" | "failed"> {
     const inlineId = this.deps.settings.values.inlineEditSessionId;
-    const isInlineSession = Boolean(inlineId) && sessionId === inlineId && this.currentId !== sessionId;
+    const isInlineSession =
+      opts?.inline === true ||
+      this.activeInlineSessionId === sessionId ||
+      (Boolean(inlineId) && sessionId === inlineId && (this.currentId !== sessionId || this.activeOpen !== null));
     if (this.activeOpen?.sessionId === sessionId) {
-      return "failed";
+      if (!isInlineSession) {
+        return "failed";
+      }
+      const pending = await this.waitForPendingOpen();
+      if (this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
+        return "ok";
+      }
     }
     if (!isInlineSession && (this.activeOpen !== null || (this.currentId !== undefined && this.currentId !== sessionId))) {
       return "failed";
@@ -463,6 +499,12 @@ export class SessionManager {
       ) {
         controller.abort();
         void iterator.return?.().catch(() => undefined);
+        if (isInlineSession && this.activeOpen?.sessionId === sessionId) {
+          const pending = await this.waitForPendingOpen();
+          if (this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
+            return "ok";
+          }
+        }
         return "failed";
       }
       if (first.done || first.value.type !== "snapshot") {
@@ -479,6 +521,12 @@ export class SessionManager {
       controller.abort();
       if (this.followControllers.get(sessionId) === controller) {
         this.followControllers.delete(sessionId);
+      }
+      if (wasAborted && isInlineSession && this.activeOpen?.sessionId === sessionId) {
+        const pending = await this.waitForPendingOpen();
+        if (this.currentId === sessionId && pending.succeeded && this.hasActiveFollow(sessionId)) {
+          return "ok";
+        }
       }
       if (
         !wasAborted &&

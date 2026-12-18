@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { classifyTurnState, extractLastAssistantText, InlineEditService, renderInlineEditPrompt, sleep } from "../../src/core/inlineEdit";
 import { createSessionView, foldEvent } from "../../src/core/eventFold";
 import { SessionStore } from "../../src/core/store";
-import type { SessionManager } from "../../src/core/sessionManager";
+import { SessionManager } from "../../src/core/sessionManager";
+import type { DshClient } from "../../src/transport/client";
+import type { SessionFollowFrame } from "../../src/transport/types";
 import type { DshSettings } from "../../src/settings";
 import { DEFAULT_STRINGS } from "../../src/i18n";
 
@@ -297,6 +299,188 @@ describe("InlineEditService 跨服/连接代次隔离", () => {
       manager.connectionEpoch = 1;
       releasePrompt({ ok: true, value: { accepted: true } });
       await expect(p).rejects.toThrow(DEFAULT_STRINGS["inline.connectionChanged"]);
+    }
+  });
+
+  it("resyncSession 返回 failed 时立即拒绝并抛出 inline.followFailed，绝不发送无流 prompt", async () => {
+    const store = new SessionStore();
+    const manager = {
+      connectionEpoch: 0,
+      exists: vi.fn(async () => true),
+      resyncSession: vi.fn(async () => "failed" as const),
+      setActiveInlineSession: vi.fn(),
+      hasActiveFollow: vi.fn(() => false),
+      newSession: vi.fn(async () => "n1"),
+      prompt: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
+    };
+    const settings = { values: { inlineEditSessionId: "s-inline", inlineEditTimeoutSec: 30 }, save: vi.fn(async () => {}) } as unknown as DshSettings;
+    const svc = new InlineEditService({ manager: manager as unknown as SessionManager, store, settings });
+
+    await expect(svc.edit("选区", "notes/a.md", "润色")).rejects.toThrow(DEFAULT_STRINGS["inline.followFailed"]);
+    expect(manager.prompt).not.toHaveBeenCalled();
+    expect(manager.setActiveInlineSession).toHaveBeenLastCalledWith(undefined);
+  });
+
+  it("当前会话 s-a 与内联会话重合时，打开 s-b 在途且随后切至 s-c 仍保留内联事件流并完成编辑", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const makeControllableStream = () => {
+        const queue: Array<IteratorResult<SessionFollowFrame>> = [];
+        const waiters: Array<() => void> = [];
+        let closed = false;
+        const push = (frame: SessionFollowFrame) => {
+          if (closed) return;
+          queue.push({ done: false, value: frame });
+          for (const w of waiters.splice(0)) w();
+        };
+        const iterator: AsyncIterator<SessionFollowFrame> = {
+          next: () =>
+            new Promise<IteratorResult<SessionFollowFrame>>((resolve) => {
+              const take = () => {
+                if (queue.length > 0) {
+                  resolve(queue.shift()!);
+                  return;
+                }
+                if (closed) {
+                  resolve({ done: true, value: undefined as never });
+                  return;
+                }
+                waiters.push(take);
+              };
+              take();
+            }),
+          return: async () => {
+            closed = true;
+            queue.length = 0;
+            for (const w of waiters.splice(0)) w();
+            return { done: true, value: undefined as never };
+          },
+        };
+        return {
+          push,
+          isClosed: () => closed,
+          iterable: { [Symbol.asyncIterator]: () => iterator } as AsyncIterable<SessionFollowFrame>,
+        };
+      };
+
+      const streamsBySession = new Map<string, Array<ReturnType<typeof makeControllableStream>>>();
+      const client = {
+        openStream: async (_ep: string, args?: { request?: { address?: { sessionId?: string } } }, signal?: AbortSignal) => {
+          const sid = args?.request?.address?.sessionId ?? "s-a";
+          const st = makeControllableStream();
+          signal?.addEventListener("abort", () => void st.iterable[Symbol.asyncIterator]().return?.(), { once: true });
+          const list = streamsBySession.get(sid) ?? [];
+          list.push(st);
+          streamsBySession.set(sid, list);
+          return st.iterable;
+        },
+        prompt: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
+      } as unknown as DshClient;
+
+      const store = new SessionStore();
+      const settings = {
+        values: { historyPageSize: 20, inlineEditSessionId: "s-a", inlineEditTimeoutSec: 30 },
+        save: async () => {},
+      } as unknown as DshSettings;
+      const manager = new SessionManager({
+        client,
+        store,
+        vaultPath: "/vault",
+        settings,
+        t: (k) => k,
+      });
+      const svc = new InlineEditService({ manager, store, settings });
+
+      // 1) 打开前景会话 s-a（与 inlineEditSessionId 重合）
+      const openA = manager.openSession("s-a");
+      streamsBySession.get("s-a")![0].push({
+        type: "snapshot",
+        header: { version: 1, id: "s-a", createdAt: 1 },
+        cursor: 1,
+        records: [],
+        hasMore: false,
+        projections: { asOfSeq: 1, values: {} },
+      });
+      await openA;
+      expect(manager.currentId).toBe("s-a");
+
+      // 2) 用户切换打开 s-b（中止了 s-a 旧流，s-b 首帧仍在等待），同时触发内联编辑（使用 s-a）
+      const openB = manager.openSession("s-b");
+      expect(streamsBySession.get("s-a")![0].isClosed()).toBe(true);
+
+      const editPromise = svc.edit("原文", "notes/a.md", "润色");
+      await vi.waitFor(() => expect(streamsBySession.get("s-a")?.length).toBeGreaterThanOrEqual(2));
+      // 1) exists("s-a") 探测流推送 snapshot，放行到 resyncSession("s-a", { inline: true })
+      streamsBySession.get("s-a")![1].push({
+        type: "snapshot",
+        header: { version: 1, id: "s-a", createdAt: 1 },
+        cursor: 1,
+        records: [],
+        hasMore: false,
+        projections: { asOfSeq: 1, values: {} },
+      });
+      await vi.waitFor(() => expect(streamsBySession.get("s-a")?.length).toBeGreaterThanOrEqual(3));
+      // 2) resyncSession("s-a", { inline: true }) 推送 snapshot，建立内联结果流后发 prompt
+      streamsBySession.get("s-a")![2].push({
+        type: "snapshot",
+        header: { version: 1, id: "s-a", createdAt: 1 },
+        cursor: 1,
+        records: [],
+        hasMore: false,
+        projections: { asOfSeq: 1, values: {} },
+      });
+      await vi.waitFor(() => expect((client.prompt as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1));
+
+      // 3) s-b 首帧到达并随后再切到 s-c：s-a 的在途内联 follow 流必须始终存活
+      streamsBySession.get("s-b")![0].push({
+        type: "snapshot",
+        header: { version: 1, id: "s-b", createdAt: 2 },
+        cursor: 1,
+        records: [],
+        hasMore: false,
+        projections: { asOfSeq: 1, values: {} },
+      });
+      await openB;
+      expect(manager.currentId).toBe("s-b");
+      expect(manager.hasActiveFollow("s-a")).toBe(true);
+
+      const openC = manager.openSession("s-c");
+      streamsBySession.get("s-c")![0].push({
+        type: "snapshot",
+        header: { version: 1, id: "s-c", createdAt: 3 },
+        cursor: 1,
+        records: [],
+        hasMore: false,
+        projections: { asOfSeq: 1, values: {} },
+      });
+      await openC;
+      expect(manager.currentId).toBe("s-c");
+      expect(manager.hasActiveFollow("s-a")).toBe(true);
+
+      // 4) 内联编辑结果事件到达 s-a 后台流，edit() 成功返回且随后回收 s-a 后台流
+      const inlineFollow = streamsBySession.get("s-a")!.at(-1)!;
+      inlineFollow.push({ type: "event", event: { type: "turn/start", seq: 2, time: 2, data: { turn: 1 } } });
+      inlineFollow.push({
+        type: "event",
+        event: {
+          type: "assistant/message",
+          seq: 3,
+          time: 3,
+          data: {
+            turn: 1,
+            step: 1,
+            message: { id: "am-inline", role: "assistant", content: [{ type: "text", text: "润色后内容" }], source: { kind: "model", provider: "p", model: "m" } },
+          },
+        },
+      });
+      inlineFollow.push({ type: "event", event: { type: "turn/end", seq: 4, time: 4, data: { turn: 1, reason: { kind: "completed" } } } });
+
+      await vi.advanceTimersByTimeAsync(600);
+      await expect(editPromise).resolves.toBe("润色后内容");
+      expect(manager.currentId).toBe("s-c");
+      expect(manager.hasActiveFollow("s-a")).toBe(false);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });
