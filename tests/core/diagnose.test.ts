@@ -635,6 +635,35 @@ describe("0.2.2 零外部命令多级端口发现与人话错误格式化", () =
     expect(urls).toEqual(["http://127.0.0.1:53123"]);
   });
 
+  const listenOnPort = (srv: http.Server, port: number): Promise<boolean> =>
+    new Promise<boolean>((resolve) => {
+      const onErr = () => {
+        srv.off("listening", onListening);
+        resolve(false);
+      };
+      const onListening = () => {
+        srv.off("error", onErr);
+        resolve(true);
+      };
+      srv.once("error", onErr);
+      srv.once("listening", onListening);
+      srv.listen(port, "127.0.0.1");
+    });
+
+  const listenAdjacentPair = async (
+    srvA: http.Server,
+    srvB: http.Server,
+    start: number,
+    end: number
+  ): Promise<[number, number]> => {
+    for (let p = start; p < end; p++) {
+      if (!(await listenOnPort(srvA, p))) continue;
+      if (await listenOnPort(srvB, p + 1)) return [p, p + 1];
+      await new Promise<void>((r) => srvA.close(() => r()));
+    }
+    throw new Error(`No adjacent free loopback ports found in ${start}-${end}`);
+  };
+
   it("discoverDshUrls：真实端口扫描 + 默认 fingerprintDshPort 端到端过滤掉非 DSH 端口", async () => {
     const dshServer = http.createServer((_req, res) => {
       res.writeHead(401, { "cache-control": "no-store" });
@@ -644,18 +673,9 @@ describe("0.2.2 零外部命令多级端口发现与人话错误格式化", () =
       res.writeHead(200, { "cache-control": "no-store" });
       res.end("not dsh");
     });
-    await new Promise<void>((resolve) => dshServer.listen(0, "127.0.0.1", resolve));
-    const addr1 = dshServer.address();
-    const dshPort = typeof addr1 === "object" && addr1 ? addr1.port : 0;
-    const preferredOther = dshPort < 65535 ? dshPort + 1 : dshPort - 1;
-    await new Promise<void>((resolve) => {
-      otherServer.once("error", () => otherServer.listen(0, "127.0.0.1", resolve));
-      otherServer.listen(preferredOther, "127.0.0.1", resolve);
-    });
-    const addr2 = otherServer.address();
-    const otherPort = typeof addr2 === "object" && addr2 ? addr2.port : 0;
-    const first = Math.max(1024, Math.min(dshPort, otherPort));
-    const last = Math.min(65535, Math.max(dshPort, otherPort));
+    const [dshPort, otherPort] = await listenAdjacentPair(dshServer, otherServer, 20200, 21200);
+    const first = dshPort;
+    const last = otherPort;
     try {
       const urls = await discoverDshUrls({
         platform: "darwin",
@@ -680,18 +700,9 @@ describe("0.2.2 零外部命令多级端口发现与人话错误格式化", () =
     const hangingServer = http.createServer((_req, _res) => {
       // intentionally never responds
     });
-    await new Promise<void>((resolve) => dshServer.listen(0, "127.0.0.1", resolve));
-    const addr1 = dshServer.address();
-    const dshPort = typeof addr1 === "object" && addr1 ? addr1.port : 0;
-    const preferredHanging = dshPort < 65535 ? dshPort + 1 : dshPort - 1;
-    await new Promise<void>((resolve) => {
-      hangingServer.once("error", () => hangingServer.listen(0, "127.0.0.1", resolve));
-      hangingServer.listen(preferredHanging, "127.0.0.1", resolve);
-    });
-    const addr2 = hangingServer.address();
-    const hangingPort = typeof addr2 === "object" && addr2 ? addr2.port : 0;
-    const first = Math.max(1024, Math.min(dshPort, hangingPort));
-    const last = Math.min(65535, Math.max(dshPort, hangingPort));
+    const [dshPort, hangingPort] = await listenAdjacentPair(dshServer, hangingServer, 21200, 22200);
+    const first = dshPort;
+    const last = hangingPort;
     try {
       const startedAt = Date.now();
       const urls = await discoverDshUrls({
@@ -775,15 +786,16 @@ describe("0.2.2 零外部命令多级端口发现与人话错误格式化", () =
       await new Promise<void>((resolve) => dshServer.listen(0, "127.0.0.1", resolve));
       return (dshServer.address() as { port: number }).port;
     };
-    const dshPort = await listenPreferred(20000);
+    const dshPort = await listenPreferred(15000);
     try {
       const startedAt = Date.now();
       const urls = await discoverDshUrls({
         platform: "darwin",
         cookieFilePaths: [],
         scan: true,
-        // 从 dshPort 扫到 65535（>45,000 端口）必然在 120ms 内触发超时截断
-        scanRange: { first: dshPort, last: 65535 },
+        // 从 dshPort 扫到 32000（~17,000 个非临时端口），避开 Linux 32768+ 与 macOS 49152+ 临时端口段
+        scanRange: { first: dshPort, last: 32000 },
+        fingerprintPort: (port) => (port === dshPort ? fingerprintDshPort(port) : Promise.resolve(false)),
         maxScanMs: 120,
       });
       expect(urls).toEqual([`http://127.0.0.1:${dshPort}`]);

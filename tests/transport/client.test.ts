@@ -38,6 +38,11 @@ function sendJson(res: import("http").ServerResponse, status: number, value: unk
 
 beforeAll(async () => {
   server = createServer((req: IncomingMessage, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {

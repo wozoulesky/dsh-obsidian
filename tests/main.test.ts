@@ -215,7 +215,7 @@ vi.mock("../src/core/diagnose", async (importOriginal) => {
   return {
     ...actual,
     discoverDshUrls: (opts?: Parameters<typeof actual.discoverDshUrls>[0]) =>
-      state.discoverOverride ? state.discoverOverride(opts) : actual.discoverDshUrls(opts),
+      state.discoverOverride ? state.discoverOverride(opts) : Promise.resolve([]),
   };
 });
 
