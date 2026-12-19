@@ -5,7 +5,7 @@
  * 批 3/4 交付物，届时补回。服务不可达/凭据不可读时整组 skip。
  */
 import { afterAll, beforeAll, describe, expect, it, type TestContext } from "vitest";
-import { DshClient, TransportFailure } from "../../src/transport/client";
+import { DshClient, TRANSPORT_ERROR_CODES, TransportFailure } from "../../src/transport/client";
 import { DshCookieAuth, DshAuthError } from "../../src/transport/auth";
 import { DshTlsCaProvider } from "../../src/transport/tls";
 
@@ -13,14 +13,22 @@ const BASE = process.env.DSH_URL ?? "http://127.0.0.1:3080";
 const CA_CERT_PATH = process.env.DSH_CA_CERT_PATH || undefined;
 const EXTRA_CA_CERTS = process.env.NODE_EXTRA_CA_CERTS || undefined;
 const CREDENTIALS_PATH = process.env.DSH_CREDENTIALS_PATH || undefined;
+/** 显式传入任一目标连接/CA/凭据环境变量时，失败必须直接报错，不得静默 skip 掩盖回归。 */
+const EXPLICIT_TARGET = Boolean(process.env.DSH_URL || process.env.DSH_CA_CERT_PATH || process.env.DSH_CREDENTIALS_PATH);
+/** 单次 RPC 超时压缩至 5s，避免与 Vitest 默认 15s hookTimeout/testTimeout 竞态。 */
+const RPC_TIMEOUT_MS = 5000;
 
 let alive = false;
 let client: DshClient | undefined;
 let tlsProvider: DshTlsCaProvider | undefined;
 
 /** 服务不可达时跳过本用例（TestContext.skip 在部分 vitest 版本类型缺失，做一次窄化）。 */
+function skipWith(ctx: TestContext, reason: string): void {
+  (ctx as unknown as { skip(reason?: string): void }).skip(reason);
+}
+
 function skipIfDead(ctx: TestContext): void {
-  if (!alive) (ctx as unknown as { skip(reason?: string): void }).skip("本地 DSH 服务不可达");
+  if (!alive) skipWith(ctx, "本地 DSH 服务不可达");
 }
 
 beforeAll(async () => {
@@ -31,19 +39,29 @@ beforeAll(async () => {
     });
     const auth = new DshCookieAuth({ baseUrl: BASE, credentialsPath: CREDENTIALS_PATH });
     await auth.cookieHeader();
-    client = new DshClient({ baseUrl: BASE, timeoutMs: 15000, auth, tls: tlsProvider });
+    client = new DshClient({ baseUrl: BASE, timeoutMs: RPC_TIMEOUT_MS, auth, tls: tlsProvider });
     const res = await client.list();
-    alive = res.ok === true;
-    if (!alive && !res.ok) {
-      console.warn(`[live-server] DSH 探测失败（业务错误 ${res.error.code}），跳过集成冒烟`);
+    if (!res.ok) {
+      throw new Error(`[live-server] DSH 探测失败（业务错误 ${res.error.code}）: ${res.error.message}`);
     }
+    alive = true;
   } catch (err) {
     alive = false;
+    if (EXPLICIT_TARGET) {
+      throw err;
+    }
     if (err instanceof DshAuthError) {
       console.warn(`[live-server] DSH 凭据不可读（${err.message}），跳过集成冒烟`);
-    } else {
-      console.warn(`[live-server] DSH 不可达（${err instanceof TransportFailure ? err.code : "other"}），跳过集成冒烟`);
+      return;
     }
+    if (
+      err instanceof TransportFailure &&
+      (err.code === TRANSPORT_ERROR_CODES.connectionFailed || err.code === TRANSPORT_ERROR_CODES.timeout)
+    ) {
+      console.warn(`[live-server] 本地 DSH 不可达（${err.code}），跳过集成冒烟`);
+      return;
+    }
+    throw err;
   }
 });
 
@@ -74,10 +92,18 @@ describe("live DSH server", () => {
   it("session/page 对 throughSeq:-1 返回合法空页形状（records 数组 + hasMore 布尔）", async (ctx: TestContext) => {
     skipIfDead(ctx);
     const list = await client!.list();
-    if (!list.ok || list.value.items.length === 0) return;
+    expect(list.ok).toBe(true);
+    if (!list.ok) return;
+    if (list.value.items.length === 0) {
+      skipWith(ctx, "DSH 暂无会话可供分页探测");
+      return;
+    }
     // 只对普通会话探测（subagent / side 会话的 page 形态或生命周期不同于普通对话）
     const regular = list.value.items.find((s) => s.origin !== "subagent" && s.origin !== "side");
-    if (!regular) return;
+    if (!regular) {
+      skipWith(ctx, "DSH 暂无普通会话可供分页探测");
+      return;
+    }
     const res = await client!.page({ address: { kind: "session", sessionId: regular.sessionId }, throughSeq: -1, maxMessages: 3 });
     expect(res.ok).toBe(true);
     if (!res.ok) return;
@@ -96,6 +122,9 @@ describe("live DSH server", () => {
       const first = await iter.next();
       expect(first.done).toBe(false);
       expect(first.value).toMatchObject({ type: "ready" });
+      const ready = first.value as { clientId?: unknown };
+      expect(typeof ready.clientId).toBe("string");
+      expect((ready.clientId as string).length).toBeGreaterThan(0);
     } finally {
       clearTimeout(timer);
       ac.abort();

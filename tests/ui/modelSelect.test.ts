@@ -276,14 +276,22 @@ describe("syncEffortSelect（平铺档位下拉）", () => {
 });
 
 describe("畸形 modelCatalog 防御", () => {
-  it("groups 或 models 非数组/含空项时安全返回 [] / undefined，不抛错（避免打崩 chatView.renderNow）", () => {
+  it("groups 或 models 非数组或含空项/缺字段项时安全跳过，不抛错（避免打崩 chatView.renderNow）", () => {
     const missingGroups = { providers: [] } as unknown as Parameters<typeof modelOptions>[0];
-    const badEntries = { groups: [null, { id: "p", name: "P", models: null }] } as unknown as Parameters<typeof modelOptions>[0];
-    const selection = { provider: "p", model: "m" };
+    const badEntries = {
+      groups: [
+        null,
+        { id: "p", name: "P", models: null },
+        { id: "p-null", name: "PN", models: [null, { id: "missing-name" }] },
+        { id: "p2", name: "P2", models: [null, { id: "m1", name: "M1" }] },
+      ],
+    } as unknown as Parameters<typeof modelOptions>[0];
 
     expect(modelOptions(missingGroups)).toEqual([]);
-    expect(modelOptions(badEntries)).toEqual([]);
-    expect(findCatalogModel(missingGroups, selection)).toBeUndefined();
-    expect(findCatalogModel(badEntries, selection)).toBeUndefined();
+    expect(modelOptions(badEntries)).toEqual([{ value: "p2\u0000m1", label: "M1 · P2", group: "P2" }]);
+    expect(findCatalogModel(missingGroups, { provider: "p", model: "m" })).toBeUndefined();
+    expect(findCatalogModel(badEntries, { provider: "p", model: "m" })).toBeUndefined();
+    expect(findCatalogModel(badEntries, { provider: "p-null", model: "x" })).toBeUndefined();
+    expect(findCatalogModel(badEntries, { provider: "p2", model: "m1" })).toEqual({ id: "m1", name: "M1" });
   });
 });

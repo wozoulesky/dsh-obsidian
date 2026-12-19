@@ -1876,22 +1876,9 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     const rootCaPath = join(dir, "rootCA.pem");
     const leafOnlyPath = join(dir, "leaf-cert.pem");
     const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
-    writeFileSync(
-      credsPath,
-      [
-        "records:",
-        "  client-connection/browser-session:",
-        "    kind: grant",
-        "    payload:",
-        "      version: 1",
-        `      secret: ${secretB64}`,
-        "",
-      ].join("\n")
-    );
-    writeFileSync(rootCaPath, TEST_ROOT_CA_PEM, "utf8");
-    writeFileSync(leafOnlyPath, TEST_LEAF_CERT_PEM, "utf8");
-
+    let localHttpRequests = 0;
     const httpSrv = createServer((req, res) => {
+      localHttpRequests += 1;
       let body = "";
       req.on("data", (c) => (body += String(c)));
       req.on("end", () => {
@@ -1922,32 +1909,74 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
         );
       });
     });
-    await new Promise<void>((r) => httpSrv.listen(0, "127.0.0.1", r));
-    await new Promise<void>((r) => httpsSrv.listen(0, "127.0.0.1", r));
-    const localHttpUrl = `http://127.0.0.1:${(httpSrv.address() as { port: number }).port}`;
-    const httpsUrl = `https://127.0.0.1:${(httpsSrv.address() as { port: number }).port}`;
+    const listenLoopback = (srv: ReturnType<typeof createServer> | ReturnType<typeof createHttpsServer>) =>
+      new Promise<void>((resolve, reject) => {
+        const onErr = (err: Error) => {
+          srv.off("listening", onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          srv.off("error", onErr);
+          resolve();
+        };
+        srv.once("error", onErr);
+        srv.once("listening", onListening);
+        srv.listen(0, "127.0.0.1");
+      });
+    const closeIfListening = async (srv: ReturnType<typeof createServer> | ReturnType<typeof createHttpsServer>) => {
+      if (!srv.listening) return;
+      await new Promise<void>((r) => srv.close(() => r()));
+    };
 
     const plugin = new DshPlugin(null as never, null as never);
     try {
-      state.discoverOverride = async () => [localHttpUrl];
+      writeFileSync(
+        credsPath,
+        [
+          "records:",
+          "  client-connection/browser-session:",
+          "    kind: grant",
+          "    payload:",
+          "      version: 1",
+          `      secret: ${secretB64}`,
+          "",
+        ].join("\n")
+      );
+      writeFileSync(rootCaPath, TEST_ROOT_CA_PEM, "utf8");
+      writeFileSync(leafOnlyPath, TEST_LEAF_CERT_PEM, "utf8");
+
+      await listenLoopback(httpSrv);
+      await listenLoopback(httpsSrv);
+      const localHttpUrl = `http://127.0.0.1:${(httpSrv.address() as { port: number }).port}`;
+      const httpsUrl = `https://127.0.0.1:${(httpsSrv.address() as { port: number }).port}`;
+
+      let discoverCalls = 0;
+      state.discoverOverride = async () => {
+        discoverCalls += 1;
+        return [localHttpUrl];
+      };
       state.initialSettings = {
         dshUrl: "https://100.64.0.10:3080",
         dshCredentialsPath: credsPath,
         dshCaCertPath: "",
       };
       const probeSpy = vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(false);
+      const findSpy = vi.spyOn(plugin, "findWorkingDshUrl");
       await plugin.onload();
       await flush();
 
       const tab = new DshSettingTab(plugin.app, plugin);
       const runDiag = () => (tab as unknown as { runDiagnosis(): Promise<void> }).runDiagnosis();
 
-      // Phase A：Tailscale 非回环 HTTPS 地址在连续拒绝与诊断失败后均不触发本机发现、不被本机 HTTP 覆盖
+      // Phase A：Tailscale 非回环 HTTPS 地址在启动、连续拒绝与诊断失败后均不触发本机发现、不被本机 HTTP 覆盖
       const mux = state.muxInstances[0];
       for (let i = 0; i < REFIND_FAILURES; i++) mux.onRefused?.();
       await flush();
       expect(plugin.settings.values.dshUrl).toBe("https://100.64.0.10:3080");
       expect(mux.rebindCalls).toEqual([]);
+      expect(discoverCalls).toBe(0);
+      expect(findSpy).not.toHaveBeenCalled();
+      expect(localHttpRequests).toBe(0);
 
       vi.spyOn(plugin.runtime.client, "list").mockRejectedValueOnce(
         Object.assign(new Error("self-signed certificate in certificate chain"), {
@@ -1957,6 +1986,9 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       await runDiag();
       expect(plugin.settings.values.dshUrl).toBe("https://100.64.0.10:3080");
       expect(state.notices.at(-1)).toContain(DEFAULT_STRINGS["diag.tlsFailed"]);
+      expect(discoverCalls).toBe(0);
+      expect(findSpy).not.toHaveBeenCalled();
+      expect(localHttpRequests).toBe(0);
       probeSpy.mockRestore();
 
       // Phase B：不重启插件，经设置面板直连真实 fullchain HTTPS 服务
@@ -1966,6 +1998,9 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       expect(plugin.settings.values.dshUrl).toBe(httpsUrl);
       expect(state.notices.at(-1)).toContain(DEFAULT_STRINGS["diag.tlsFailed"]);
       expect(state.notices.at(-1)).toContain("SELF_SIGNED_CERT_IN_CHAIN");
+      expect(discoverCalls).toBe(0);
+      expect(findSpy).not.toHaveBeenCalled();
+      expect(localHttpRequests).toBe(0);
 
       // 2) 误填叶子证书 cert.pem -> 报 caInvalid（transport/ca-invalid）
       tab.setControlValue("dshCaCertPath", leafOnlyPath);
@@ -1980,8 +2015,8 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       expect((await plugin.runtime.client.list()).ok).toBe(true);
     } finally {
       plugin.onunload();
-      await new Promise<void>((r) => httpSrv.close(() => r()));
-      await new Promise<void>((r) => httpsSrv.close(() => r()));
+      await closeIfListening(httpSrv);
+      await closeIfListening(httpsSrv);
       rmSync(dir, { recursive: true, force: true });
     }
   });
