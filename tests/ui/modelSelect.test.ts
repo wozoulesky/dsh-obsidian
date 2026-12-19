@@ -274,3 +274,16 @@ describe("syncEffortSelect（平铺档位下拉）", () => {
     expect(options).toHaveLength(0);
   });
 });
+
+describe("畸形 modelCatalog 防御", () => {
+  it("groups 或 models 非数组/含空项时安全返回 [] / undefined，不抛错（避免打崩 chatView.renderNow）", () => {
+    const missingGroups = { providers: [] } as unknown as Parameters<typeof modelOptions>[0];
+    const badEntries = { groups: [null, { id: "p", name: "P", models: null }] } as unknown as Parameters<typeof modelOptions>[0];
+    const selection = { provider: "p", model: "m" };
+
+    expect(modelOptions(missingGroups)).toEqual([]);
+    expect(modelOptions(badEntries)).toEqual([]);
+    expect(findCatalogModel(missingGroups, selection)).toBeUndefined();
+    expect(findCatalogModel(badEntries, selection)).toBeUndefined();
+  });
+});

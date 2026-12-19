@@ -48,9 +48,10 @@ export interface ModelOption {
 
 /** 把目录展平成下拉项（保持 groups 顺序与组内顺序，即服务端给出的顺序）。 */
 export function modelOptions(catalog: ModelCatalog | undefined): ModelOption[] {
-  if (!catalog) return [];
+  if (!catalog || !Array.isArray(catalog.groups)) return [];
   const out: ModelOption[] = [];
   for (const group of catalog.groups) {
+    if (!group || !Array.isArray(group.models)) continue;
     for (const model of group.models) {
       out.push({
         value: encodeSelectionValue({ provider: group.id, model: model.id }),
@@ -64,9 +65,9 @@ export function modelOptions(catalog: ModelCatalog | undefined): ModelOption[] {
 
 /** 在目录里按 provider+model 找模型项；找不到 → undefined（会话选的是目录外的路由）。 */
 export function findCatalogModel(catalog: ModelCatalog | undefined, selection: ModelSelection | undefined): ModelCatalogModel | undefined {
-  if (!catalog || !selection) return undefined;
+  if (!catalog || !Array.isArray(catalog.groups) || !selection) return undefined;
   for (const group of catalog.groups) {
-    if (group.id !== selection.provider) continue;
+    if (!group || group.id !== selection.provider || !Array.isArray(group.models)) continue;
     const model = group.models.find((m) => m.id === selection.model);
     if (model) return model;
   }

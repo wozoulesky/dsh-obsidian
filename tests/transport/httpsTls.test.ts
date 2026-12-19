@@ -10,7 +10,7 @@ import { classifyDshFailure, probeDshConnection } from "../../src/core/diagnose"
 import { DshCookieAuth, cookieName, encodeBase64Url } from "../../src/transport/auth";
 import { DshClient, TRANSPORT_ERROR_CODES, TransportFailure } from "../../src/transport/client";
 import { RemoteMuxTransport, RemoteStreamCarrierError } from "../../src/transport/muxStream";
-import { DshTlsCaProvider } from "../../src/transport/tls";
+import { DshTlsCaProvider, readExtraCaCertsEnv } from "../../src/transport/tls";
 import {
   OTHER_ROOT_CA_PEM,
   TEST_LEAF_CERT_PEM,
@@ -510,6 +510,171 @@ describe("HTTPS + WSS 自定义 CA 端到端链路", () => {
       provider.dispose();
       rogueCheckProvider.dispose();
       await closeServer(ssSrv.server, ssSrv.wss);
+    }
+  });
+
+  it("Issue #7 复现：服务端挂 fullchain（leaf+CA）未传 CA 时 HTTPS 与 WSS 均触发真实 SELF_SIGNED_CERT_IN_CHAIN，传入 rootCA.pem 或 fullchain.pem 后全部连通", async () => {
+    const fullchainPem = `${TEST_LEAF_CERT_PEM}\n${TEST_ROOT_CA_PEM}`;
+    const fullchainPath = join(dir, "fullchain.pem");
+    writeFileSync(fullchainPath, fullchainPem, "utf8");
+
+    const fcSrv = createTestServer(fullchainPem, TEST_LEAF_KEY_PEM);
+    const fcPort = await listen(fcSrv.server);
+    const baseUrl = `https://127.0.0.1:${fcPort}`;
+    const auth = new DshCookieAuth({ baseUrl, readCredentialsFile: async () => CREDS_YAML });
+    const bareClient = new DshClient({
+      baseUrl,
+      auth,
+      timeoutMs: 2000,
+      transportOptions: { backoffBaseMs: 500, backoffMaxMs: 500 },
+    });
+    const bareMux = new RemoteMuxTransport(baseUrl, {
+      auth,
+      backoffBaseMs: 500,
+      backoffMaxMs: 500,
+    });
+    const rootProvider = new DshTlsCaProvider({ caCertPath: rootCaPath });
+    const rootClient = new DshClient({ baseUrl, auth, tls: rootProvider, timeoutMs: 2000 });
+    const fullchainProvider = new DshTlsCaProvider({ caCertPath: fullchainPath });
+    const fullchainClient = new DshClient({ baseUrl, auth, tls: fullchainProvider, timeoutMs: 2000 });
+
+    try {
+      try {
+        await bareClient.list();
+        throw new Error("expected fullchain HTTPS failure without CA");
+      } catch (err) {
+        expect(err).toBeInstanceOf(TransportFailure);
+        const failure = err as TransportFailure;
+        expect(failure.code).toBe(TRANSPORT_ERROR_CODES.connectionFailed);
+        expect(failure.message).toContain("SELF_SIGNED_CERT_IN_CHAIN");
+        expect(classifyDshFailure(failure.message)).toBe("tlsFailed");
+      }
+
+      const iter = bareMux.open("$events", {})[Symbol.asyncIterator]();
+      let wsErr: unknown;
+      try {
+        await iter.next();
+        throw new Error("expected fullchain WSS failure without CA");
+      } catch (err) {
+        wsErr = err;
+      }
+      expect(wsErr).toBeInstanceOf(RemoteStreamCarrierError);
+      expect((wsErr as RemoteStreamCarrierError).code).toBe("SELF_SIGNED_CERT_IN_CHAIN");
+      const outcome = await probeDshConnection(async () => {
+        throw wsErr;
+      });
+      expect(outcome).toMatchObject({ ok: false, kind: "tlsFailed", hintKey: "diag.tlsFailed" });
+
+      expect((await rootClient.list()).ok).toBe(true);
+      const rootFrames: unknown[] = [];
+      for await (const frame of await rootClient.openStream("$events", {})) rootFrames.push(frame);
+      expect(rootFrames).toEqual([{ type: "ready", clientId: "tls-c1" }]);
+
+      expect((await fullchainClient.list()).ok).toBe(true);
+      const fcFrames: unknown[] = [];
+      for await (const frame of await fullchainClient.openStream("$events", {})) fcFrames.push(frame);
+      expect(fcFrames).toEqual([{ type: "ready", clientId: "tls-c1" }]);
+    } finally {
+      bareClient.mux.stop();
+      bareMux.stop();
+      rootClient.mux.stop();
+      fullchainClient.mux.stop();
+      rootProvider.dispose();
+      fullchainProvider.dispose();
+      await closeServer(fcSrv.server, fcSrv.wss);
+    }
+  });
+
+  it("Issue #7 建议 1：dshCaCertPath 留空时仅靠 NODE_EXTRA_CA_CERTS 环境变量兜底，HTTPS RPC 与 WSS 端到端连通", async () => {
+    const g = window as unknown as Record<string, unknown>;
+    const prevProcess = g.process;
+    const baseUrl = `https://127.0.0.1:${port}`;
+    g.process = { env: { NODE_EXTRA_CA_CERTS: rootCaPath } };
+    const provider = new DshTlsCaProvider({ caCertPath: "", extraCaCertsEnv: readExtraCaCertsEnv() });
+    const client = new DshClient({
+      baseUrl,
+      auth: new DshCookieAuth({ baseUrl, readCredentialsFile: async () => CREDS_YAML }),
+      tls: provider,
+      timeoutMs: 2000,
+    });
+    try {
+      expect((await client.list()).ok).toBe(true);
+      const frames: unknown[] = [];
+      for await (const frame of await client.openStream("$events", {})) frames.push(frame);
+      expect(frames).toEqual([{ type: "ready", clientId: "tls-c1" }]);
+    } finally {
+      g.process = prevProcess;
+      client.mux.stop();
+      provider.dispose();
+    }
+  });
+
+  it("Issue #7 误配置排障：误填 mkcert 叶子 cert.pem、私钥 key.pem 或不存在路径时，HTTPS 与 WSS 均返回对应 CA 错误码并归类为 caInvalid", async () => {
+    const leafOnlyPath = join(dir, "leaf-only.pem");
+    const keyPath = join(dir, "leaf-key.pem");
+    const missingPath = join(dir, "does-not-exist-ca.pem");
+    writeFileSync(leafOnlyPath, TEST_LEAF_CERT_PEM, "utf8");
+    writeFileSync(keyPath, TEST_LEAF_KEY_PEM, "utf8");
+
+    const cases: Array<[string, string]> = [
+      [leafOnlyPath, TRANSPORT_ERROR_CODES.caInvalid],
+      [keyPath, TRANSPORT_ERROR_CODES.caInvalid],
+      [missingPath, TRANSPORT_ERROR_CODES.caUnreadable],
+    ];
+    const baseUrl = `https://127.0.0.1:${port}`;
+    for (const [caPath, expectedCode] of cases) {
+      const provider = new DshTlsCaProvider({ caCertPath: caPath });
+      const client = new DshClient({
+        baseUrl,
+        auth: new DshCookieAuth({ baseUrl, readCredentialsFile: async () => CREDS_YAML }),
+        tls: provider,
+        timeoutMs: 2000,
+        transportOptions: { backoffBaseMs: 500, backoffMaxMs: 500 },
+      });
+      try {
+        await expect(client.list()).rejects.toMatchObject({
+          name: "TransportFailure",
+          code: expectedCode,
+        });
+        const probe = await probeDshConnection(() => client.list());
+        expect(probe).toMatchObject({ ok: false, kind: "caInvalid", hintKey: "diag.caInvalid" });
+
+        const iter = client.mux.open("$events", {})[Symbol.asyncIterator]();
+        let wsErr: unknown;
+        try {
+          await iter.next();
+          throw new Error(`expected WSS CA failure for ${caPath}`);
+        } catch (err) {
+          wsErr = err;
+        }
+        expect(wsErr).toBeInstanceOf(RemoteStreamCarrierError);
+        const carrierErr = wsErr as RemoteStreamCarrierError;
+        expect(carrierErr.code).toBe(expectedCode);
+        expect(classifyDshFailure(carrierErr.message)).toBe("caInvalid");
+      } finally {
+        client.mux.stop();
+        provider.dispose();
+      }
+    }
+  });
+
+  it("Issue #7 Windows 路径兼容：外层双引号包裹的 CA 路径经规范化后在真实 HTTPS + WSS 下正常生效", async () => {
+    const baseUrl = `https://127.0.0.1:${port}`;
+    const provider = new DshTlsCaProvider({ caCertPath: `  "${rootCaPath}"  ` });
+    const client = new DshClient({
+      baseUrl,
+      auth: new DshCookieAuth({ baseUrl, readCredentialsFile: async () => CREDS_YAML }),
+      tls: provider,
+      timeoutMs: 2000,
+    });
+    try {
+      expect((await client.list()).ok).toBe(true);
+      const frames: unknown[] = [];
+      for await (const frame of await client.openStream("$events", {})) frames.push(frame);
+      expect(frames).toEqual([{ type: "ready", clientId: "tls-c1" }]);
+    } finally {
+      client.mux.stop();
+      provider.dispose();
     }
   });
 });
