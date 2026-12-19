@@ -14,7 +14,11 @@ const CA_CERT_PATH = process.env.DSH_CA_CERT_PATH || undefined;
 const EXTRA_CA_CERTS = process.env.NODE_EXTRA_CA_CERTS || undefined;
 const CREDENTIALS_PATH = process.env.DSH_CREDENTIALS_PATH || undefined;
 /** 显式传入任一目标连接/CA/凭据环境变量时，失败必须直接报错，不得静默 skip 掩盖回归。 */
-const EXPLICIT_TARGET = Boolean(process.env.DSH_URL || process.env.DSH_CA_CERT_PATH || process.env.DSH_CREDENTIALS_PATH);
+const EXPLICIT_TARGET = [
+  process.env.DSH_URL,
+  process.env.DSH_CA_CERT_PATH,
+  process.env.DSH_CREDENTIALS_PATH,
+].some((value) => value !== undefined);
 /** 单次 RPC 超时压缩至 5s，避免与 Vitest 默认 15s hookTimeout/testTimeout 竞态。 */
 const RPC_TIMEOUT_MS = 5000;
 
@@ -38,7 +42,6 @@ beforeAll(async () => {
       extraCaCertsEnv: EXTRA_CA_CERTS,
     });
     const auth = new DshCookieAuth({ baseUrl: BASE, credentialsPath: CREDENTIALS_PATH });
-    await auth.cookieHeader();
     client = new DshClient({ baseUrl: BASE, timeoutMs: RPC_TIMEOUT_MS, auth, tls: tlsProvider });
     const res = await client.list();
     if (!res.ok) {

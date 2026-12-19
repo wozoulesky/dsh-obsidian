@@ -57,13 +57,26 @@ function createTestServer(cert: string, key: string) {
 }
 
 async function listen(server: HttpsServer): Promise<number> {
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve, reject) => {
+    const onErr = (err: Error) => {
+      server.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off("error", onErr);
+      resolve();
+    };
+    server.once("error", onErr);
+    server.once("listening", onListening);
+    server.listen(0, "127.0.0.1");
+  });
   return (server.address() as { port: number }).port;
 }
 
 async function closeServer(server: HttpsServer, wss: WebSocketServer): Promise<void> {
   for (const client of wss.clients) client.terminate();
   await new Promise<void>((resolve) => wss.close(() => resolve()));
+  if (!server.listening) return;
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
@@ -539,7 +552,7 @@ describe("HTTPS + WSS 自定义 CA 端到端链路", () => {
     const fullchainPath = join(dir, "fullchain.pem");
     writeFileSync(fullchainPath, fullchainPem, "utf8");
 
-    const fcSrv = createTestServer(fullchainPem, TEST_LEAF_KEY_PEM);
+    let fcSrv: ReturnType<typeof createTestServer> | undefined;
     let bareClient: DshClient | undefined;
     let bareMux: RemoteMuxTransport | undefined;
     let rootClient: DshClient | undefined;
@@ -548,6 +561,7 @@ describe("HTTPS + WSS 自定义 CA 端到端链路", () => {
     let fullchainProvider: DshTlsCaProvider | undefined;
 
     try {
+      fcSrv = createTestServer(fullchainPem, TEST_LEAF_KEY_PEM);
       const fcPort = await listen(fcSrv.server);
       const baseUrl = `https://127.0.0.1:${fcPort}`;
       const auth = new DshCookieAuth({ baseUrl, readCredentialsFile: async () => CREDS_YAML });
@@ -611,7 +625,7 @@ describe("HTTPS + WSS 自定义 CA 端到端链路", () => {
       fullchainClient?.mux.stop();
       rootProvider?.dispose();
       fullchainProvider?.dispose();
-      await closeServer(fcSrv.server, fcSrv.wss);
+      if (fcSrv) await closeServer(fcSrv.server, fcSrv.wss);
     }
   });
 

@@ -46,14 +46,26 @@ export interface ModelOption {
   group: string;
 }
 
+function isValidCatalogGroup(group: unknown): group is ModelCatalog["groups"][number] {
+  if (!group || typeof group !== "object") return false;
+  const g = group as Record<string, unknown>;
+  return typeof g.id === "string" && g.id.length > 0 && typeof g.name === "string" && Array.isArray(g.models);
+}
+
+function isValidCatalogModel(model: unknown): model is ModelCatalogModel {
+  if (!model || typeof model !== "object") return false;
+  const m = model as Record<string, unknown>;
+  return typeof m.id === "string" && m.id.length > 0 && typeof m.name === "string";
+}
+
 /** 把目录展平成下拉项（保持 groups 顺序与组内顺序，即服务端给出的顺序）。 */
 export function modelOptions(catalog: ModelCatalog | undefined): ModelOption[] {
   if (!catalog || !Array.isArray(catalog.groups)) return [];
   const out: ModelOption[] = [];
   for (const group of catalog.groups) {
-    if (!group || typeof group.id !== "string" || typeof group.name !== "string" || !Array.isArray(group.models)) continue;
+    if (!isValidCatalogGroup(group)) continue;
     for (const model of group.models) {
-      if (!model || typeof model.id !== "string" || typeof model.name !== "string") continue;
+      if (!isValidCatalogModel(model)) continue;
       out.push({
         value: encodeSelectionValue({ provider: group.id, model: model.id }),
         label: `${model.name} · ${group.name}`,
@@ -68,8 +80,8 @@ export function modelOptions(catalog: ModelCatalog | undefined): ModelOption[] {
 export function findCatalogModel(catalog: ModelCatalog | undefined, selection: ModelSelection | undefined): ModelCatalogModel | undefined {
   if (!catalog || !Array.isArray(catalog.groups) || !selection) return undefined;
   for (const group of catalog.groups) {
-    if (!group || group.id !== selection.provider || !Array.isArray(group.models)) continue;
-    const model = group.models.find((m) => Boolean(m) && typeof m.id === "string" && m.id === selection.model);
+    if (!isValidCatalogGroup(group) || group.id !== selection.provider) continue;
+    const model = group.models.find((m) => isValidCatalogModel(m) && m.id === selection.model);
     if (model) return model;
   }
   return undefined;

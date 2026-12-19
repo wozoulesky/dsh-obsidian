@@ -276,22 +276,44 @@ describe("syncEffortSelect（平铺档位下拉）", () => {
 });
 
 describe("畸形 modelCatalog 防御", () => {
-  it("groups 或 models 非数组或含空项/缺字段项时安全跳过，不抛错（避免打崩 chatView.renderNow）", () => {
+  it("groups 或 models 非数组或含空项/缺字段/空 ID/重复 ID 畸形项时安全跳过且展示与查找一致（避免打崩 chatView.renderNow）", () => {
     const missingGroups = { providers: [] } as unknown as Parameters<typeof modelOptions>[0];
     const badEntries = {
       groups: [
         null,
+        { id: "", name: "EmptyProvider", models: [{ id: "m0", name: "M0" }] },
         { id: "p", name: "P", models: null },
-        { id: "p-null", name: "PN", models: [null, { id: "missing-name" }] },
-        { id: "p2", name: "P2", models: [null, { id: "m1", name: "M1" }] },
+        { id: "p-null", name: "PN", models: [null, { id: "missing-name" }, { id: "", name: "EmptyModel" }] },
+        {
+          id: "p2",
+          name: "P2",
+          models: [
+            null,
+            { id: "", name: "EmptyId" },
+            { id: "m1", reasoning: { defaultEffort: "low" } },
+            { id: "m1", name: "M1", reasoning: { defaultEffort: "high" } },
+          ],
+        },
       ],
     } as unknown as Parameters<typeof modelOptions>[0];
 
     expect(modelOptions(missingGroups)).toEqual([]);
-    expect(modelOptions(badEntries)).toEqual([{ value: "p2\u0000m1", label: "M1 · P2", group: "P2" }]);
+    const opts = modelOptions(badEntries);
+    expect(opts).toEqual([{ value: "p2\u0000m1", label: "M1 · P2", group: "P2" }]);
+    for (const opt of opts) {
+      expect(decodeSelectionValue(opt.value)).not.toBeNull();
+    }
     expect(findCatalogModel(missingGroups, { provider: "p", model: "m" })).toBeUndefined();
+    expect(findCatalogModel(badEntries, { provider: "", model: "m0" })).toBeUndefined();
     expect(findCatalogModel(badEntries, { provider: "p", model: "m" })).toBeUndefined();
-    expect(findCatalogModel(badEntries, { provider: "p-null", model: "x" })).toBeUndefined();
-    expect(findCatalogModel(badEntries, { provider: "p2", model: "m1" })).toEqual({ id: "m1", name: "M1" });
+    expect(findCatalogModel(badEntries, { provider: "p-null", model: "missing-name" })).toBeUndefined();
+    expect(findCatalogModel(badEntries, { provider: "p-null", model: "" })).toBeUndefined();
+    expect(findCatalogModel(badEntries, { provider: "p2", model: "" })).toBeUndefined();
+    expect(findCatalogModel(badEntries, { provider: "p2", model: "m1" })).toEqual({
+      id: "m1",
+      name: "M1",
+      reasoning: { defaultEffort: "high" },
+    });
+    expect(effortForModel(badEntries, { provider: "p2", model: "m1" })).toBe("high");
   });
 });

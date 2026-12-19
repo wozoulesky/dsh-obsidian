@@ -1877,38 +1877,10 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
     const leafOnlyPath = join(dir, "leaf-cert.pem");
     const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
     let localHttpRequests = 0;
-    const httpSrv = createServer((req, res) => {
-      localHttpRequests += 1;
-      let body = "";
-      req.on("data", (c) => (body += String(c)));
-      req.on("end", () => {
-        const parsed = JSON.parse(body || "{}") as { rpcId?: string };
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            type: "server-response",
-            rpcId: parsed.rpcId ?? "",
-            result: { ok: true, value: { items: [] } },
-          })
-        );
-      });
-    });
-    const fullchainPem = `${TEST_LEAF_CERT_PEM}\n${TEST_ROOT_CA_PEM}`;
-    const httpsSrv = createHttpsServer({ cert: fullchainPem, key: TEST_LEAF_KEY_PEM }, (req, res) => {
-      let body = "";
-      req.on("data", (c) => (body += String(c)));
-      req.on("end", () => {
-        const parsed = JSON.parse(body || "{}") as { rpcId?: string };
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            type: "server-response",
-            rpcId: parsed.rpcId ?? "",
-            result: { ok: true, value: { items: [] } },
-          })
-        );
-      });
-    });
+    let httpsRequests = 0;
+    let httpSrv: ReturnType<typeof createServer> | undefined;
+    let httpsSrv: ReturnType<typeof createHttpsServer> | undefined;
+    let plugin: DshPlugin | undefined;
     const listenLoopback = (srv: ReturnType<typeof createServer> | ReturnType<typeof createHttpsServer>) =>
       new Promise<void>((resolve, reject) => {
         const onErr = (err: Error) => {
@@ -1928,8 +1900,42 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       await new Promise<void>((r) => srv.close(() => r()));
     };
 
-    const plugin = new DshPlugin(null as never, null as never);
     try {
+      httpSrv = createServer((req, res) => {
+        localHttpRequests += 1;
+        let body = "";
+        req.on("data", (c) => (body += String(c)));
+        req.on("end", () => {
+          const parsed = JSON.parse(body || "{}") as { rpcId?: string };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              type: "server-response",
+              rpcId: parsed.rpcId ?? "",
+              result: { ok: true, value: { items: [] } },
+            })
+          );
+        });
+      });
+      const fullchainPem = `${TEST_LEAF_CERT_PEM}\n${TEST_ROOT_CA_PEM}`;
+      httpsSrv = createHttpsServer({ cert: fullchainPem, key: TEST_LEAF_KEY_PEM }, (req, res) => {
+        httpsRequests += 1;
+        let body = "";
+        req.on("data", (c) => (body += String(c)));
+        req.on("end", () => {
+          const parsed = JSON.parse(body || "{}") as { rpcId?: string };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              type: "server-response",
+              rpcId: parsed.rpcId ?? "",
+              result: { ok: true, value: { items: [] } },
+            })
+          );
+        });
+      });
+      plugin = new DshPlugin(null as never, null as never);
+
       writeFileSync(
         credsPath,
         [
@@ -1983,7 +1989,9 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
           code: "SELF_SIGNED_CERT_IN_CHAIN",
         })
       );
+      const noticeBeforeA = state.notices.length;
       await runDiag();
+      expect(state.notices).toHaveLength(noticeBeforeA + 1);
       expect(plugin.settings.values.dshUrl).toBe("https://100.64.0.10:3080");
       expect(state.notices.at(-1)).toContain(DEFAULT_STRINGS["diag.tlsFailed"]);
       expect(discoverCalls).toBe(0);
@@ -1992,9 +2000,14 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       probeSpy.mockRestore();
 
       // Phase B：不重启插件，经设置面板直连真实 fullchain HTTPS 服务
+      const listSpy = vi.spyOn(plugin.runtime.client, "list");
       // 1) 留空 CA -> 真实 TLS 握手报 SELF_SIGNED_CERT_IN_CHAIN，归类为 tlsFailed 且不降级本机 HTTP
       tab.setControlValue("dshUrl", httpsUrl);
+      const noticeBeforeB1 = state.notices.length;
       await runDiag();
+      expect(state.notices).toHaveLength(noticeBeforeB1 + 1);
+      expect(listSpy).toHaveBeenCalledTimes(1);
+      expect(httpsRequests).toBe(0);
       expect(plugin.settings.values.dshUrl).toBe(httpsUrl);
       expect(state.notices.at(-1)).toContain(DEFAULT_STRINGS["diag.tlsFailed"]);
       expect(state.notices.at(-1)).toContain("SELF_SIGNED_CERT_IN_CHAIN");
@@ -2004,19 +2017,27 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
 
       // 2) 误填叶子证书 cert.pem -> 报 caInvalid（transport/ca-invalid）
       tab.setControlValue("dshCaCertPath", leafOnlyPath);
+      const noticeBeforeB2 = state.notices.length;
       await runDiag();
+      expect(state.notices).toHaveLength(noticeBeforeB2 + 1);
+      expect(listSpy).toHaveBeenCalledTimes(2);
+      expect(httpsRequests).toBe(0);
       expect(state.notices.at(-1)).toContain(DEFAULT_STRINGS["diag.caInvalid"]);
       expect(state.notices.at(-1)).toContain("transport/ca-invalid");
 
       // 3) 填入引号包裹的 rootCA.pem -> 热同步无需重启即诊断通过
       tab.setControlValue("dshCaCertPath", `"${rootCaPath}"`);
+      const noticeBeforeB3 = state.notices.length;
       await runDiag();
+      expect(state.notices).toHaveLength(noticeBeforeB3 + 1);
+      expect(listSpy).toHaveBeenCalledTimes(3);
+      expect(httpsRequests).toBeGreaterThanOrEqual(1);
       expect(state.notices.at(-1)).toContain(DEFAULT_STRINGS["settings.diagnoseOk"]);
       expect((await plugin.runtime.client.list()).ok).toBe(true);
     } finally {
-      plugin.onunload();
-      await closeIfListening(httpSrv);
-      await closeIfListening(httpsSrv);
+      plugin?.onunload();
+      if (httpSrv) await closeIfListening(httpSrv);
+      if (httpsSrv) await closeIfListening(httpsSrv);
       rmSync(dir, { recursive: true, force: true });
     }
   });
