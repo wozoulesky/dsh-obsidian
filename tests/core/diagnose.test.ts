@@ -167,6 +167,8 @@ describe("candidateDshUrls", () => {
 
   it("非 loopback 地址不给候选：远端地址不该被本地端口顶掉", () => {
     expect(candidateDshUrls("http://192.168.1.5:3080")).toEqual([]);
+    expect(candidateDshUrls("http://100.64.0.10:3080")).toEqual([]);
+    expect(candidateDshUrls("https://100.64.0.10:3080")).toEqual([]);
     expect(candidateDshUrls("https://dsh.example.com")).toEqual([]);
   });
 

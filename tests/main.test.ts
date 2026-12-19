@@ -1869,4 +1869,176 @@ describe("DshPlugin 生命周期、非阻塞启动、热切换、切窗自愈与
       plugin.onunload();
     }
   });
+
+  it("Issue #7 完整复现链路：非回环 HTTPS 不触发本机发现；fullchain 缺 CA 报 tlsFailed 且不降级本机 HTTP → 误填叶子证书报 caInvalid → 填入引号包裹 rootCA.pem 热同步后诊断通过", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsh-main-issue7-e2e-"));
+    const credsPath = join(dir, ".credentials.yaml");
+    const rootCaPath = join(dir, "rootCA.pem");
+    const leafOnlyPath = join(dir, "leaf-cert.pem");
+    const secretB64 = encodeBase64Url(Buffer.from("0123456789abcdef0123456789abcdef"));
+    let localHttpRequests = 0;
+    let httpsRequests = 0;
+    let httpSrv: ReturnType<typeof createServer> | undefined;
+    let httpsSrv: ReturnType<typeof createHttpsServer> | undefined;
+    let plugin: DshPlugin | undefined;
+    const listenLoopback = (srv: ReturnType<typeof createServer> | ReturnType<typeof createHttpsServer>) =>
+      new Promise<void>((resolve, reject) => {
+        const onErr = (err: Error) => {
+          srv.off("listening", onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          srv.off("error", onErr);
+          resolve();
+        };
+        srv.once("error", onErr);
+        srv.once("listening", onListening);
+        srv.listen(0, "127.0.0.1");
+      });
+    const closeIfListening = async (srv: ReturnType<typeof createServer> | ReturnType<typeof createHttpsServer>) => {
+      if (!srv.listening) return;
+      await new Promise<void>((r) => srv.close(() => r()));
+    };
+
+    try {
+      httpSrv = createServer((req, res) => {
+        localHttpRequests += 1;
+        let body = "";
+        req.on("data", (c) => (body += String(c)));
+        req.on("end", () => {
+          const parsed = JSON.parse(body || "{}") as { rpcId?: string };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              type: "server-response",
+              rpcId: parsed.rpcId ?? "",
+              result: { ok: true, value: { items: [] } },
+            })
+          );
+        });
+      });
+      const fullchainPem = `${TEST_LEAF_CERT_PEM}\n${TEST_ROOT_CA_PEM}`;
+      httpsSrv = createHttpsServer({ cert: fullchainPem, key: TEST_LEAF_KEY_PEM }, (req, res) => {
+        httpsRequests += 1;
+        let body = "";
+        req.on("data", (c) => (body += String(c)));
+        req.on("end", () => {
+          const parsed = JSON.parse(body || "{}") as { rpcId?: string };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              type: "server-response",
+              rpcId: parsed.rpcId ?? "",
+              result: { ok: true, value: { items: [] } },
+            })
+          );
+        });
+      });
+      plugin = new DshPlugin(null as never, null as never);
+
+      writeFileSync(
+        credsPath,
+        [
+          "records:",
+          "  client-connection/browser-session:",
+          "    kind: grant",
+          "    payload:",
+          "      version: 1",
+          `      secret: ${secretB64}`,
+          "",
+        ].join("\n")
+      );
+      writeFileSync(rootCaPath, TEST_ROOT_CA_PEM, "utf8");
+      writeFileSync(leafOnlyPath, TEST_LEAF_CERT_PEM, "utf8");
+
+      await listenLoopback(httpSrv);
+      await listenLoopback(httpsSrv);
+      const localHttpUrl = `http://127.0.0.1:${(httpSrv.address() as { port: number }).port}`;
+      const httpsUrl = `https://127.0.0.1:${(httpsSrv.address() as { port: number }).port}`;
+
+      let discoverCalls = 0;
+      state.discoverOverride = async () => {
+        discoverCalls += 1;
+        return [localHttpUrl];
+      };
+      state.initialSettings = {
+        dshUrl: "https://100.64.0.10:3080",
+        dshCredentialsPath: credsPath,
+        dshCaCertPath: "",
+      };
+      const probeSpy = vi.spyOn(plugin, "probeDshUrl").mockResolvedValue(false);
+      const findSpy = vi.spyOn(plugin, "findWorkingDshUrl");
+      await plugin.onload();
+      await flush();
+
+      const tab = new DshSettingTab(plugin.app, plugin);
+      const runDiag = () => (tab as unknown as { runDiagnosis(): Promise<void> }).runDiagnosis();
+
+      // Phase A：Tailscale 非回环 HTTPS 地址在启动、连续拒绝与诊断失败后均不触发本机发现、不被本机 HTTP 覆盖
+      const mux = state.muxInstances[0];
+      for (let i = 0; i < REFIND_FAILURES; i++) mux.onRefused?.();
+      await flush();
+      expect(plugin.settings.values.dshUrl).toBe("https://100.64.0.10:3080");
+      expect(mux.rebindCalls).toEqual([]);
+      expect(discoverCalls).toBe(0);
+      expect(findSpy).not.toHaveBeenCalled();
+      expect(localHttpRequests).toBe(0);
+
+      vi.spyOn(plugin.runtime.client, "list").mockRejectedValueOnce(
+        Object.assign(new Error("self-signed certificate in certificate chain"), {
+          code: "SELF_SIGNED_CERT_IN_CHAIN",
+        })
+      );
+      const noticeBeforeA = state.notices.length;
+      await runDiag();
+      expect(state.notices).toHaveLength(noticeBeforeA + 1);
+      expect(plugin.settings.values.dshUrl).toBe("https://100.64.0.10:3080");
+      expect(state.notices.at(-1)).toContain(DEFAULT_STRINGS["diag.tlsFailed"]);
+      expect(discoverCalls).toBe(0);
+      expect(findSpy).not.toHaveBeenCalled();
+      expect(localHttpRequests).toBe(0);
+      probeSpy.mockRestore();
+
+      // Phase B：不重启插件，经设置面板直连真实 fullchain HTTPS 服务
+      const listSpy = vi.spyOn(plugin.runtime.client, "list");
+      // 1) 留空 CA -> 真实 TLS 握手报 SELF_SIGNED_CERT_IN_CHAIN，归类为 tlsFailed 且不降级本机 HTTP
+      tab.setControlValue("dshUrl", httpsUrl);
+      const noticeBeforeB1 = state.notices.length;
+      await runDiag();
+      expect(state.notices).toHaveLength(noticeBeforeB1 + 1);
+      expect(listSpy).toHaveBeenCalledTimes(1);
+      expect(httpsRequests).toBe(0);
+      expect(plugin.settings.values.dshUrl).toBe(httpsUrl);
+      expect(state.notices.at(-1)).toContain(DEFAULT_STRINGS["diag.tlsFailed"]);
+      expect(state.notices.at(-1)).toContain("SELF_SIGNED_CERT_IN_CHAIN");
+      expect(discoverCalls).toBe(0);
+      expect(findSpy).not.toHaveBeenCalled();
+      expect(localHttpRequests).toBe(0);
+
+      // 2) 误填叶子证书 cert.pem -> 报 caInvalid（transport/ca-invalid）
+      tab.setControlValue("dshCaCertPath", leafOnlyPath);
+      const noticeBeforeB2 = state.notices.length;
+      await runDiag();
+      expect(state.notices).toHaveLength(noticeBeforeB2 + 1);
+      expect(listSpy).toHaveBeenCalledTimes(2);
+      expect(httpsRequests).toBe(0);
+      expect(state.notices.at(-1)).toContain(DEFAULT_STRINGS["diag.caInvalid"]);
+      expect(state.notices.at(-1)).toContain("transport/ca-invalid");
+
+      // 3) 填入引号包裹的 rootCA.pem -> 热同步无需重启即诊断通过
+      tab.setControlValue("dshCaCertPath", `"${rootCaPath}"`);
+      const noticeBeforeB3 = state.notices.length;
+      await runDiag();
+      expect(state.notices).toHaveLength(noticeBeforeB3 + 1);
+      expect(listSpy).toHaveBeenCalledTimes(3);
+      expect(httpsRequests).toBeGreaterThanOrEqual(1);
+      expect(state.notices.at(-1)).toContain(DEFAULT_STRINGS["settings.diagnoseOk"]);
+      expect((await plugin.runtime.client.list()).ok).toBe(true);
+    } finally {
+      plugin?.onunload();
+      if (httpSrv) await closeIfListening(httpSrv);
+      if (httpsSrv) await closeIfListening(httpsSrv);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
