@@ -101,7 +101,7 @@ cookie header: dsh-auth-…=v1.eyJ2ZXJzaW9uIjoxLCJ… (len 226)
 
 | 流 | 实测结果 |
 |---|---|
-| `$events` | 首帧 `{"type":"ready","clientId":"…","host":{"home":"/Users/sky"}}`——`clientId` 可正常取到，审批应答（`$events/result`）的前提成立 |
+| `$events` | 首帧 `{"type":"ready","clientId":"…","host":{"home":"/Users/<user>"}}`——`clientId` 可正常取到，审批应答（`$events/result`）的前提成立 |
 | `session/control` | 首帧 `type=baseline`，随后 `type=projection` 帧 |
 | `session/follow` | 首帧 keys = `type,header,cursor,records,hasMore,projections`——与 `types.ts` 的 `SessionFollowFrame` snapshot 形状逐字段一致 |
 

@@ -49,9 +49,9 @@
 | asar 内 `package.json` | `@deepseek-ai/dsh-desktop` / `0.2.1-rc.2` / `dshDesktopAppId: com.deepseek.dsh` | asar 解析 |
 | 安装时间 | `2026-10-17 17:39`（app.asar mtime） | `ls -ld` |
 | 升级包 | `~/Library/Caches/@deepseek-aidsh-desktop-updater/pending/deepseek-harness-0.2.1-rc.2-mac-arm64.zip` | 存在即本次升级 |
-| 桌面 Electron 主进程 PID | `55936` | `SingletonLock` 符号链接 → `skydeMacBook-Air.local-55936` |
+| 桌面 Electron 主进程 PID | `55936` | `SingletonLock` 符号链接 → `<hostname>-55936` |
 | DSH Host 子进程 PID | `55960` | `lsof -c DeepSeek -iTCP -sTCP:LISTEN` |
-| Host 子进程 cwd | `/Users/sky/.dsh/profiles/desktop` | `lsof -p 55960 -d cwd` |
+| Host 子进程 cwd | `~/.dsh/profiles/desktop` | `lsof -p 55960 -d cwd` |
 | 监听端口 | `127.0.0.1:56516` | 同上 |
 | Obsidian | `1.13.7`，插件 `dsh-bridge` 0.1.9 | `Info.plist` / `manifest.json` |
 | 插件已保存地址 | `http://127.0.0.1:19387` | `obsidian-warehouse/.obsidian/plugins/dsh-bridge/data.json` |
@@ -453,7 +453,7 @@ sysctl net.inet.ip.portrange.first net.inet.ip.portrange.last
 ```bash
 lsof -nP -a -c DeepSeek -iTCP -sTCP:LISTEN
 # COMMAND     PID USER   FD   TYPE ... NAME
-# DeepSeek  55960  sky   21u  IPv4 ... TCP 127.0.0.1:56516 (LISTEN)
+# DeepSeek  55960  <user> 21u  IPv4 ... TCP 127.0.0.1:56516 (LISTEN)
 ```
 
 ### 8.3 19387 / 3080 已死
@@ -510,11 +510,11 @@ const probe=(host,port,signed)=>new Promise(r=>{const b=JSON.stringify({type:"cl
 ### 8.6 用插件自己的代码复现 onload 判定
 
 ```bash
-cd /Users/sky/Develop/dsh-obsidian
+cd /path/to/dsh-obsidian
 cat > /tmp/symptom-entry.ts <<'EOF'
-export { candidateDshUrls, firstReachableDshUrl } from "/Users/sky/Develop/dsh-obsidian/src/core/diagnose";
-export { DshClient } from "/Users/sky/Develop/dsh-obsidian/src/transport/client";
-export { DshCookieAuth } from "/Users/sky/Develop/dsh-obsidian/src/transport/auth";
+export { candidateDshUrls, firstReachableDshUrl } from "/path/to/dsh-obsidian/src/core/diagnose";
+export { DshClient } from "/path/to/dsh-obsidian/src/transport/client";
+export { DshCookieAuth } from "/path/to/dsh-obsidian/src/transport/auth";
 EOF
 node_modules/.bin/esbuild /tmp/symptom-entry.ts --bundle --platform=node --format=cjs \
   --outfile=/tmp/symptom-bundle.cjs --log-level=error

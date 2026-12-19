@@ -166,7 +166,7 @@ goals 全生命周期（create → edit → pause → resume → complete → cl
 ### 3.5 真机：三条 WS 流全通
 
 ```
-$events 首帧      {"type":"ready","clientId":"e194e5a9-...","host":{"home":"/Users/sky"}}
+$events 首帧      {"type":"ready","clientId":"e194e5a9-...","host":{"home":"/Users/<user>"}}
 session/control   baseline, projection 两帧
 session/follow    first type=snapshot keys=type,header,cursor,records,hasMore,projections
                   （records=33，projections=obj{asOfSeq,values}）
@@ -483,7 +483,7 @@ body: "dsh web authentication required; reopen the URL printed by dsh web."
 | 1 | **上下文压力可视化** | 已随 `session/control` 的 `projection` 帧免费下发：`contextPressure {pressureTokens, projectedTokens, contextWindow}`、`contextBreakdown {systemTokens, toolsTokens, messageTokens}` | ✅ 实测 `pressureTokens:96799, contextWindow:262144` | 侧边栏显示「上下文 xx%」进度条，长对话时提示压缩。**零新增请求**——只要修好 P0，数据本来就到了 |
 | 2 | **`/compact` 手动压缩** | `commands/execute {agentId, line:"/compact", submittedAttachments:[]}`；命令清单里已出现 | ✅ 命令清单实测含 `/compact /export /feedback /goal /permission /plan` | 输入框加「压缩上下文」按钮，直接复用已实现的 `executeCommand` |
 | 3 | **权限模式展示/切换** | 投影 `permissions {currentValue:"workspace-write"}`；`permissionPresets/catalog {}` → `{options, defaultOptions, defaultPreset}` | ✅ 均实测 | 状态栏显示当前权限档位；`/permission` 命令可切 |
-| 4 | **工作目录显示** | 投影 `workingDirectory`（string \| null） | ✅ 实测 `/Users/sky/Develop/dsh-obsidian` | 面板标题旁显示当前 cwd，避免「DSH 在别的目录干活」的困惑 |
+| 4 | **工作目录显示** | 投影 `workingDirectory`（string \| null） | ✅ 实测 `/path/to/dsh-obsidian` | 面板标题旁显示当前 cwd，避免「DSH 在别的目录干活」的困惑 |
 | 5 | **待办清单** | 投影 `todos: [{content, status}]` | ✅ 投影键存在 | 插件 `narrowTodos` 已在消费（`store.ts`），修好 P0 后即可实时刷新 |
 
 ### P2 —— 体验增强

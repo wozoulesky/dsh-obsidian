@@ -1,6 +1,6 @@
 # 仓库改进审计：缺陷隐患 + 测试盲区 + 体验缺口
 
-> 审计对象：`/Users/sky/Develop/dsh-obsidian`（Obsidian 插件 **DSH Bridge** v0.1.9）
+> 审计对象：`dsh-obsidian`（Obsidian 插件 **DSH Bridge** v0.1.9）
 > 审计时间：2026-10-17
 > 审计范围：`src/` 全部 37 个 TS 文件（7,517 行）、`tests/` 38 个测试文件、`README.zh.md`、CI 配置、仓库产物
 > 定位：**只读审计**。除本文档外未改动 `src/`、`README*`、`main.js` 中的任何字节。
