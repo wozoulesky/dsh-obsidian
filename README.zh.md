@@ -11,8 +11,8 @@
 - **原生，不是套壳**——聊天、工具卡片、审批、计划模式都是真正的 Obsidian 界面：跟随你的主题、字体与快捷键。
 - **内联编辑带词级 diff**——选中文本、给一句指令、看 diff、应用；`Cmd+Z` 即可撤销。
 - **审批就落在你眼前**——DSH 的写文件/执行确认与追问都在面板内弹出，不用切窗口，断线重连后也不会丢。
-- **连接诊断**——`401` / `404` / 连接被拒会被翻译成一句可执行的结论（设置 →「诊断连接」）。
-- **经得起长期使用**——800+ 个单元测试、TypeScript 严格构建、产物字节可复现、已上架社区插件库。
+- **连接诊断**——`401` / `404` / 连接被拒 / TLS 与自定义 CA 故障会被翻译成一句可执行的结论（设置 →「诊断连接」）。
+- **经得起长期使用**——890+ 个单元测试、TypeScript 严格构建、产物字节可复现、已上架社区插件库。
 
 插件是客户端而非运行时：它需要一个本地 DSH 来对话（见「前置条件」）。出问题时，诊断按钮会告诉你到底是哪一边的问题。
 
@@ -110,14 +110,14 @@ npm test       # 单元测试
 
 ## 架构
 
-- **传输层**：一元 RPC 走 Node `http`（`POST /api/<namespace>/<method>` + `{args}` 载荷 + 自签 browser-session cookie）；实时事件流走打包内置的 `ws` WebSocket（`/api/remote.mux` — `session/follow`、`session/control`、`$events`）。核心层把会话事件折叠为视图模型；UI 层渲染侧边栏与弹窗。
+- **传输层**：一元 RPC 走 Node `http`/`https`（`POST /api/<namespace>/<method>` + `{args}` 载荷 + 自签 browser-session cookie）；实时事件流走打包内置的 `ws` WebSocket（`/api/remote.mux` — `session/follow`、`session/control`、`$events`），并支持将自定义 CA 证书追加到默认信任库同时用于 `https` 与 `wss`。核心层把会话事件折叠为视图模型；UI 层渲染侧边栏与弹窗。
 - **零外部命令多级端口发现与运行期自愈**（适配 DSH 0.2.1+ 随机端口与 DSH 0.2.2+ 无磁盘 Cookie）：启动非阻塞，后台按「已保存地址 → Linux `/proc/net/tcp` 与兼容 0.2.1 的 Cookie 库 → 静态候选（`19387` / `3080`）→ 256 并发回环临时端口扫描（`HEAD /` 401 指纹 + 重签 `session/list` 校验）」定位并原地热切换；运行中遇到断线会按退避冷却重新探测，并在切回窗口（分级节流）、点击重试或「诊断连接」时立即触发。
 
 ### DSH 版本兼容性
 
 | DSH 版本线 | 插件版本 | 状态 |
 | --- | --- | --- |
-| **0.3.0 线**（已在 `0.3.0-rc.1` 验证） | 0.3.1+ | ✅ **Obsidian 1.15.1 真机实测通过**（2026-12-12）：零外部命令随机端口探测与热切换、Session Format V4 `tool/result` 正文与失败状态展示、真实 `approval/request` 弹窗（本地化 `displayReason` 与 `$events/result` 应答）、`subagent` 会话过滤（`session/list`）、`models/catalog` 主端点加载，以及固定 `nonce` 缓存与按地址复用认证实例（启动仅登记 1 台设备、交互期间 `~/.dsh/.credentials.yaml` `deviceId` 零增长）；`user/message`（`retry` / `user-question-reply`）、401 注销恢复、HTTPS 双 Cookie、`side` 过滤与对齐后的 `ImageAttachmentRef` 由单测覆盖 |
+| **0.3.0 线**（已在 `0.3.0-rc.1` 验证） | 0.3.1+ | ✅ **Obsidian 1.15.1 真机实测通过**（2026-12-12）：零外部命令随机端口探测与热切换、Session Format V4 `tool/result` 正文与失败状态展示、真实 `approval/request` 弹窗（本地化 `displayReason` 与 `$events/result` 应答）、`subagent` 会话过滤（`session/list`）、`models/catalog` 主端点加载，以及固定 `nonce` 缓存与按地址复用认证实例（启动仅登记 1 台设备、交互期间 `~/.dsh/.credentials.yaml` `deviceId` 零增长）；`user/message`（`retry` / `user-question-reply`）、401 注销恢复、HTTPS 双 Cookie、`side` 过滤与对齐后的 `ImageAttachmentRef` 由单测覆盖。`0.3.2+` 另于 Obsidian 1.15.1 真机（2026-12-19）通过非回环 `https://` + `wss://` 完整证书链与自定义 CA 热同步验证 |
 | **0.2.3 线**（对照 `0.2.3-alpha.4` 核查） | 0.3.0+ | ✅ **兼容**（默认优先请求 `models/catalog` 并自动回退 `session/modelCatalog`；尚未单独在 0.2.3 桌面端真机实测） |
 | **0.2.2 线**（已在 `0.2.2-rc.5` 验证） | 0.3.0+ | ✅ **Obsidian 1.15.1 真机实测通过**（2026-12-06）：无磁盘 Cookie 端口自动发现（~0.8s）+ DSH 重启自动热切、批量 `projection.changes`、`session/follow` `activate`、流式对话、滚动锚定翻页、审批弹窗、连接诊断、内联编辑 diff、实时切换语言全部实测通过；`ImageAttachmentRef` 与 `corrupt-record` 降级由单测覆盖 |
 | **0.2.0 / 0.2.1 线**（已在 `0.2.0-rc.2` 验证） | 0.1.8+ | ✅ **Obsidian 1.13.7 真机实测通过**（2026-10-01）：认证、18 个 RPC 端点、三条事件流、@提及、审批、内联编辑与随机端口探测（Cookie 库 + 回环扫描）。详细记录见 [docs/dsh-0.2-compat-audit-2026-10-01.md](docs/dsh-0.2-compat-audit-2026-10-01.md) |

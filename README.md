@@ -11,8 +11,8 @@ Most Obsidian ↔ agent bridges wrap a web UI or shell out to a CLI. This one is
 - **Native, not embedded** — chat, tool cards, approvals and plan mode are real Obsidian UI: your theme, your fonts, your hotkeys.
 - **Inline edit with a word-level diff** — select text, give an instruction, review the diff, apply; `Cmd+Z` undoes it.
 - **Approvals land where you are** — DSH's write/exec confirmations and its questions appear inside the panel, no window switching, and they survive a reconnect.
-- **Connection diagnosis** — `401` / `404` / connection-refused are translated into an actionable conclusion (Settings → *Diagnose connection*).
-- **Engineered to last** — 800+ unit tests, strict TypeScript build, byte-reproducible artifacts, listed in the community directory.
+- **Connection diagnosis** — `401` / `404` / connection-refused / TLS & custom CA errors are translated into an actionable conclusion (Settings → *Diagnose connection*).
+- **Engineered to last** — 890+ unit tests, strict TypeScript build, byte-reproducible artifacts, listed in the community directory.
 
 The plugin is a client, not a runtime: it needs a local DSH to talk to (see Prerequisites). If something looks wrong, the diagnose button will tell you which of the two it is.
 
@@ -110,14 +110,14 @@ npm test       # unit tests
 
 ## Architecture
 
-- **Transport**: Unary RPC over Node `http` (`POST /api/<namespace>/<method>` with `{args}` payload + self-signed browser-session cookie); live streams over a bundled `ws` WebSocket (`/api/remote.mux` — `session/follow`, `session/control`, `$events`). A core layer folds session events into view models; a UI layer renders the sidebar and modals.
+- **Transport**: Unary RPC over Node `http`/`https` (`POST /api/<namespace>/<method>` with `{args}` payload + self-signed browser-session cookie); live streams over a bundled `ws` WebSocket (`/api/remote.mux` — `session/follow`, `session/control`, `$events`), with optional custom CA certificates appended to the default trust store for both `https` and `wss`. A core layer folds session events into view models; a UI layer renders the sidebar and modals.
 - **Zero-command port discovery & self-healing** (for DSH 0.2.1+ random ports and DSH 0.2.2+ without disk cookies): startup is non-blocking, while background discovery probes saved URL → Linux `/proc/net/tcp` and legacy 0.2.1 Cookie DB → static candidates (`19387` / `3080`) → 256-concurrency loopback ephemeral port scan (`HEAD /` 401 fingerprint + re-signed `session/list`), then saves and hot-switches in place. While running, reconnect failures trigger backoff cooldown discovery, waking immediately on Obsidian window focus (tiered throttling), panel retry, or Settings → *Diagnose connection*.
 
 ### DSH compatibility
 
 | DSH version line | Plugin version | Status |
 | --- | --- | --- |
-| **0.3.0 line** (verified on `0.3.0-rc.1`) | 0.3.1+ | ✅ **Verified end-to-end in Obsidian 1.15.1** (2026-12-12): zero-command port discovery & hot-switch onto ephemeral DSH ports, Session Format V4 `tool/result` bodies & error states, live `approval/request` modal with localized `displayReason` & `$events/result` response, `subagent` session filtering (`session/list`), `models/catalog` primary endpoint, and fixed-nonce cookie caching / per-URL auth reuse without `~/.dsh/.credentials.yaml` `deviceId` churn; `user/message` (`retry` / `user-question-reply`), 401 revocation recovery, HTTPS dual cookies, `side` origin filtering, and aligned `ImageAttachmentRef` covered by unit tests |
+| **0.3.0 line** (verified on `0.3.0-rc.1`) | 0.3.1+ | ✅ **Verified end-to-end in Obsidian 1.15.1** (2026-12-12): zero-command port discovery & hot-switch onto ephemeral DSH ports, Session Format V4 `tool/result` bodies & error states, live `approval/request` modal with localized `displayReason` & `$events/result` response, `subagent` session filtering (`session/list`), `models/catalog` primary endpoint, and fixed-nonce cookie caching / per-URL auth reuse without `~/.dsh/.credentials.yaml` `deviceId` churn; `user/message` (`retry` / `user-question-reply`), 401 revocation recovery, HTTPS dual cookies, `side` origin filtering, and aligned `ImageAttachmentRef` covered by unit tests. `0.3.2+` also verified in Obsidian 1.15.1 (2026-12-19) against a non-loopback `https://` + `wss://` server with fullchain TLS and custom CA hot-sync |
 | **0.2.3 line** (audited on `0.2.3-alpha.4`) | 0.3.0+ | ✅ **Compatible** (via `models/catalog` primary with automatic `session/modelCatalog` fallback; not separately live-tested on a `0.2.3` desktop binary) |
 | **0.2.2 line** (verified on `0.2.2-rc.5`) | 0.3.0+ | ✅ **Verified end-to-end in Obsidian 1.15.1** (2026-12-06): zero-command port discovery without disk cookies (~0.8s) + live DSH restart auto-hot-switch, batched `projection.changes`, `session/follow` `activate`, streaming chat, scroll-anchored pagination, approvals, diagnosis, inline-edit diff, and live language switching; `ImageAttachmentRef` and `corrupt-record` fallback covered by unit tests |
 | **0.2.0 / 0.2.1 line** (verified on `0.2.0-rc.2`) | 0.1.8+ | ✅ **Verified end-to-end in Obsidian 1.13.7** (2026-10-01): auth, all 18 RPC endpoints, 3 mux streams, @-mentions, approvals, inline-edit diff, and random port auto-detection (Cookie DB + loopback scan). Detailed record: [docs/dsh-0.2-compat-audit-2026-10-01.md](docs/dsh-0.2-compat-audit-2026-10-01.md) |
